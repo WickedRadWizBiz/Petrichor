@@ -212,9 +212,24 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   hiss re-excite the modes: +15-25 dB over the natural decay within 1-2 s) and wind fuse timbre (+-2-6 dB in the bass);
   the rumble force is < 0.2 dB. New item B17 (plan 2.10): every fused storm effect becomes level-neutral modulation.
 
+- B17 (Opus 5.5 high, own worktree), 2 rounds. Round 1: rumble force removed (sag 20 cents and darkening 0.45 x
+  D m(t), D = mix (0.6 + 0.4 d) w); rain drops/hiss/patter AM removed (40 ms detune kicks per drop, in band); wind
+  timbre and darkening held to open-loop predicted cluster power. Director's independent harness (2 s of weather
+  first, gust length 2 in the max set) failed K1: 1.25 dB defaults, 2.99 dB max, all from the wind timbre. Round 2:
+  the hold was on 0.5(L^2 + R^2), not the mono sum; now separate mid/side gains (side clamped to mid x [0.5, 2]);
+  wind bend onset a 250 ms smoothstep. Director re-ran from a clean build: 0 warnings; 1547 checks 0 failures;
+  K1 (director k1v, 14 keys x 3 vel, 300 ms frames) defaults 0.84 / 0.86 dB (strike off/on), max 1.05 / 1.08 dB;
+  K2 rumble A1 v80 sag 4.2 cents (partial 1 5.0), > 8 f1 -3.5 dB, mix 1 x2.00/x2.12, keys 60/72/84 bit-identical
+  to mix 0; rain 1.35/1.24/0.63 cents RMS (A1/A2/A3); wind pitch 9.17 vs 9.18 cents RMS; K3 24 bare WAVs (I and II)
+  byte-identical; ids/ranges/defaults unchanged (params.js desc/long only); web build OK, played headless.
+  Swell harness before -> after (A1 / C4 v80): rain fuse +24.7 / +27.3 dB -> 0.4 / 0.1 dB; wind +-4.4 / +-1.8 ->
+  +-0.6 / +-0.4 dB. Verdict: pass, merged (de9fb4e). Carried: the overlay layers (audible rain/wind; rain "Piano
+  Follow" rises with each note) still make the tail louder at defaults (by design, not the note); referenceEnergy
+  has no reader (B16 cleanup); rain kicks against the unbent K modes cost A6 v120 -0.66 dB in its first frame at max.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
   velocity). B11 (release, dampers, pedal; Opus 5.5 high) started in its own worktree from b241ddc: new modules
-  release.py/pedal.py, RELS/PEDL sections appended in blob.py, no edits to strike.py/body.py/build_model.py. B17 (storm fuse: character, not level; Opus 5.5 high) started in its own worktree from 8729b43. User decisions
+  release.py/pedal.py, RELS/PEDL sections appended in blob.py, no edits to strike.py/body.py/build_model.py. B17 merged (de9fb4e); web test build updated (artifact version 3). User decisions
   pending: key balance (recorded by default).
