@@ -262,6 +262,7 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
     {
         lastCentre = lastEmphasis = -1.0f;
         lastTilt = lastDarken = 0.0f;
+        gainMid = gainSide = 1.0f;
         updateCoefficients();
     }
 
@@ -1192,8 +1193,9 @@ void PianoVoice::startReference (bool continuing) noexcept
     clusterAge = 1 << 20; // recompute before the next use
 }
 
-// Each cluster's predicted output power at weight 1: 0.5 (|sum cL0 s_ref|^2 + |sum cR0 s_ref|^2), cL0 and cR0
-// the unweighted output coefficients.
+// Each cluster's predicted output power at weight 1, of the mid (L + R) / 2 and of the side (L - R) / 2:
+// |sum m_i s_ref|^2 and |sum d_i s_ref|^2, m = (cL0 + cR0) / 2 and d = (cL0 - cR0) / 2 from the unweighted output
+// coefficients (L^2 + R^2 = 2 (mid^2 + side^2), so holding both holds the mono sum and the channels).
 // The control periods the reference has not been turned by yet: refStep^k (binary powers) x the damper's
 // decay over them, applied only when the reference is read.
 void PianoVoice::flushReference() noexcept
@@ -1229,28 +1231,28 @@ void PianoVoice::updateClusterPower() noexcept
 {
     flushReference();
     const float W = stereoWidth, pl = panL, pr = panR;
+    const float pm = 0.5f * (pl + pr), pd = 0.5f * (pl - pr);
     for (int c = 0; c < clusterCount; ++c)
-        clusterRe[0][c] = clusterRe[1][c] = clusterRe[2][c] = clusterRe[3][c] = clusterPower[c] = 0.0f;
+        clusterRe[0][c] = clusterRe[1][c] = clusterRe[2][c] = clusterRe[3][c] = 0.0f;
     for (int i = 0; i < numModes; ++i)
     {
         const int c = clusterOf[i];
         if (c < 0)
             continue;
-        const float lr = mIr[i] + W * sIr[i] + pl * mIIr[i] + W * sIIr[i];
-        const float li = mIi[i] + W * sIi[i] + pl * mIIi[i] + W * sIIi[i];
-        const float rr = mIr[i] - W * sIr[i] + pr * mIIr[i] - W * sIIr[i];
-        const float ri = mIi[i] - W * sIi[i] + pr * mIIi[i] - W * sIIi[i];
+        const float mr = mIr[i] + pm * mIIr[i], mi = mIi[i] + pm * mIIi[i];
+        const float dr = W * sIr[i] + pd * mIIr[i] + W * sIIr[i], di = W * sIi[i] + pd * mIIi[i] + W * sIIi[i];
         const float sr = refRe[i], si = refIm[i];
-        clusterRe[0][c] += lr * sr - li * si;
-        clusterRe[1][c] += lr * si + li * sr;
-        clusterRe[2][c] += rr * sr - ri * si;
-        clusterRe[3][c] += rr * si + ri * sr;
+        clusterRe[0][c] += mr * sr - mi * si;
+        clusterRe[1][c] += mr * si + mi * sr;
+        clusterRe[2][c] += dr * sr - di * si;
+        clusterRe[3][c] += dr * si + di * sr;
     }
     for (int c = 0; c < clusterCount; ++c)
     {
-        const float p = clusterPower[c] + 0.5f * (clusterRe[0][c] * clusterRe[0][c] + clusterRe[1][c] * clusterRe[1][c]
-                                                + clusterRe[2][c] * clusterRe[2][c] + clusterRe[3][c] * clusterRe[3][c]);
-        clusterPower[c] = std::isfinite (p) ? p : 0.0f;
+        const float m = clusterRe[0][c] * clusterRe[0][c] + clusterRe[1][c] * clusterRe[1][c];
+        const float d = clusterRe[2][c] * clusterRe[2][c] + clusterRe[3][c] * clusterRe[3][c];
+        clusterPower[c] = std::isfinite (m) ? m : 0.0f;
+        clusterSide[c] = std::isfinite (d) ? d : 0.0f;
     }
     clusterAge = 0;
 }
@@ -1467,22 +1469,31 @@ void PianoVoice::updateWeights (float centreHz, float emphasis, float tilt, floa
 
     // Character, not level: the recolouring keeps the open-loop predicted output power (startReference()),
     // each cluster at its strongest mode's weight, so the note's level holds while its spectrum moves.
-    // Nothing to keep when nothing moves (the weights are then exactly 1, as they always were).
+    // Nothing to keep when nothing moves (the weights and both gains are then exactly 1, as they always were).
+    // The mid and the side are held apart: clusters differ in how much of their sound is side (the recorded
+    // stereo), so one gain on L and R would hold the channels' power but let the mono sum move (by up to 3 dB
+    // under fast gusts, A2); the price is a stereo width that breathes slightly with the recolouring.
+    gainMid = gainSide = 1.0f;
     if (emphasis != 0.0f || tilt != 0.0f || thunderOn)
     {
         if (clusterAge >= 8) // the reference moves slowly: every 8 control periods (~5 ms) is plenty
             updateClusterPower();
-        float before = 0.0f, after = 0.0f;
+        float midBefore = 0.0f, midAfter = 0.0f, sideBefore = 0.0f, sideAfter = 0.0f;
         for (int c = 0; c < clusterCount; ++c)
         {
-            const float w = weight[clusterLead[c]];
-            before += clusterPower[c];
-            after += clusterPower[c] * w * w;
+            const float w2 = weight[clusterLead[c]] * weight[clusterLead[c]];
+            midBefore += clusterPower[c];
+            midAfter += clusterPower[c] * w2;
+            sideBefore += clusterSide[c];
+            sideAfter += clusterSide[c] * w2;
         }
-        const float g = (after > 1.0e-30f && before > 1.0e-30f) ? std::sqrt (before / after) : 1.0f;
-        if (std::isfinite (g) && g != 1.0f)
-            for (int i = 0; i < numModes; ++i)
-                weight[i] *= g;
+        const float gm = (midAfter > 1.0e-30f && midBefore > 1.0e-30f) ? std::sqrt (midBefore / midAfter) : 1.0f;
+        const float gs = (sideAfter > 1.0e-30f && sideBefore > 1.0e-30f) ? std::sqrt (sideBefore / sideAfter) : gm;
+        if (std::isfinite (gm) && std::isfinite (gs))
+        {
+            gainMid = gm;
+            gainSide = clampf (gs, 0.5f * gm, 2.0f * gm); // the width moves by at most 6 dB
+        }
     }
     lastCentre = centreHz;
     lastEmphasis = emphasis;
@@ -1496,6 +1507,23 @@ void PianoVoice::updateCoefficients() noexcept
     // cL = w (mI + W sI + pl mII + W sII), cR = w (mI - W sI + pr mII - W sII): I's measured mid and side
     // (side x W / 0.7), II's mono Im(s) with the key pan and its prompt-minus-aftersound side.
     const float W = stereoWidth, pl = panL, pr = panR;
+    if (gainMid != 1.0f || gainSide != 1.0f)
+    {
+        // Recoloured: cL = w (gm mid + gs side), cR = w (gm mid - gs side), with mid = mI + (pl + pr)/2 mII and
+        // side = W sI + (pl - pr)/2 mII + W sII (the same coefficients as below when gm = gs = 1).
+        const float pm = 0.5f * (pl + pr), pd = 0.5f * (pl - pr), gm = gainMid, gs = gainSide;
+        for (int i = 0; i < kMaxModes; ++i)
+        {
+            const float w = weight[i];
+            const float mr = gm * (mIr[i] + pm * mIIr[i]), mi = gm * (mIi[i] + pm * mIIi[i]);
+            const float dr = gs * (W * sIr[i] + pd * mIIr[i] + W * sIIr[i]), di = gs * (W * sIi[i] + pd * mIIi[i] + W * sIIi[i]);
+            cLr[i] = w * (mr + dr);
+            cLi[i] = w * (mi + di);
+            cRr[i] = w * (mr - dr);
+            cRi[i] = w * (mi - di);
+        }
+        return;
+    }
     for (int i = 0; i < kMaxModes; ++i)
     {
         const float w = weight[i];
@@ -1602,11 +1630,13 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
         }
     }
 
-    // The wind's bend grows in over the first strike (tau kWindPitchOnset; a re-strike keeps it): the
-    // measured strike modes of the shared body (class K) are not bent, and a string bent away from them from
-    // the first sample loses their phase relation, which moves the attack's level (-1.1 dB in the first
-    // 300 ms at A6).
-    const float onset = 1.0f - std::exp (-windAge / kWindPitchOnset);
+    // The wind's bend grows in over the first strike (a smoothstep over kWindPitchOnset; a re-strike keeps
+    // it): the measured strike modes of the shared body (class K) are not bent, and a string bent away from
+    // them during the attack loses their phase relation, which moves the attack's level (-1.1 dB in the first
+    // 300 ms at A6 by default; +1.5 dB in the first 100 ms at C6 in a full gale with an exponential onset).
+    // The smoothstep keeps the phase the bend accumulates there small (it grows as t^3).
+    const float u = std::min (windAge / kWindPitchOnset, 1.0f);
+    const float onset = u * u * (3.0f - 2.0f * u);
     const float bend = std::exp (pitchDepth * lnLocal * onset) * sag;
     const float ratio = bend * glide;
 

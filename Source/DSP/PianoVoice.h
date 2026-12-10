@@ -169,9 +169,9 @@ public:
         thunder's rumble spectrum |HP1 LP2|(f) / |HP1 LP2|(f1) that darkens each mode's weight. */
     static constexpr float kRumbleSagCents = 20.0f;
     static constexpr float kRumbleDarken   = 0.45f;
-    /** Fused wind: its pitch bend grows in over a voice's first strike with this time constant (s), so the
-        strings stay in phase with the body's unbent strike modes (class K) through the attack. */
-    static constexpr float kWindPitchOnset = 0.12f;
+    /** Fused wind: its pitch bend grows in over a voice's first strike, a smoothstep over this time (s), so
+        the strings stay in phase with the body's unbent strike modes (class K) through the attack. */
+    static constexpr float kWindPitchOnset = 0.25f;
     /** Fused rain: a drop's detune kick decays with this time constant (s). */
     static constexpr float kRainKickSeconds = 0.04f;
     static constexpr float kCentsPerFraction = 1731.2340f; // 1200 / ln 2: a small frequency fraction in cents
@@ -226,8 +226,8 @@ private:
     // leave in each mode (refRe/Im, never the live state), turning at the mode's base pole once per
     // 32-sample control period (refStep = z0^32); modes within 4 Hz form a cluster (a partial's unison and
     // its fitted components, which can nearly cancel), whose output adds coherently, and clusters add as
-    // powers (clusterPower, at weight 1). Also thunder's darkening shape ln(|H_r(f_i)| / |H_r(f1)|) and
-    // fused rain's detune (fraction of the mode's frequency).
+    // powers (clusterPower: the mid's, clusterSide: the side's, at weight 1). Also thunder's darkening shape
+    // ln(|H_r(f_i)| / |H_r(f1)|) and fused rain's detune (fraction of the mode's frequency).
     alignas (32) float refRe[kMaxModes] {};
     alignas (32) float refIm[kMaxModes] {};
     alignas (32) float refStepRe[kMaxModes] {};
@@ -236,7 +236,10 @@ private:
     alignas (32) float detune[kMaxModes] {};
     alignas (32) float clusterOmega[kMaxModes] {}; // the mode's cluster centre (rad/sample): storm bends move a cluster as a whole
     int   clusterOf[kMaxModes] {}, clusterLead[kMaxModes] {};
-    float clusterPower[kMaxModes] {}, clusterRe[4][kMaxModes] {};
+    float clusterPower[kMaxModes] {}, clusterSide[kMaxModes] {}, clusterRe[4][kMaxModes] {};
+    // The recolouring's level hold: one gain on the output's mid (L + R) / 2 and one on its side (L - R) / 2,
+    // so the mono sum and both channels keep their predicted power (1 and 1 when nothing is recoloured).
+    float gainMid = 1.0f, gainSide = 1.0f;
     int   clusterCount = 0, clusterAge = 1 << 20;
     int   refPending = 0;   // control periods the reference has not been turned by yet (flushReference())
     float refDamp = 1.0f;   // and the damper's decay over them
