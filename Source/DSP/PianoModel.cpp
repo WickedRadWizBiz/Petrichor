@@ -21,6 +21,20 @@ namespace
     constexpr std::size_t kMaxModesPerAnchor = 4096;   // far above any real table; a bound against corrupt counts
     constexpr std::size_t kMaxAnchors = 128;
 
+    /** The Salamander SFZ's velocity gain (linear): 1 + t ((v / 127)^2 - 1), amp_veltrack t = 0.73 (model.sfz_gain). */
+    double sfzGain (double velocity) noexcept
+    {
+        const double v = std::min (std::max (velocity, 1.0e-3), 127.0) / 127.0;
+        return 1.0 + 0.73 * (v * v - 1.0);
+    }
+
+    double wrapPi (double x) noexcept
+    {
+        while (x > kPi) x -= 2.0 * kPi;
+        while (x <= -kPi) x += 2.0 * kPi;
+        return x;
+    }
+
     /** Bounds-checked little-endian reader over a byte range. Reads past the end set `ok` false and return 0. */
     struct Reader
     {
@@ -422,7 +436,7 @@ PianoModel::LayerBlend PianoModel::layerBlend (float velocity) const noexcept
     const float c0 = (float) centres[0], cN = (float) centres[kLayers - 1];
     if (v <= c0)
     {
-        b.scale = std::max (v, 1.0e-3f) / c0;           // below layer 1: 20 log10 (v / v1)
+        b.scale = (float) (sfzGain (v) / sfzGain (c0));   // below layer 1: the SFZ's velocity gain re its centre
         return b;
     }
     if (v >= cN)
@@ -504,7 +518,9 @@ PianoModel::BodyBlend PianoModel::bodyBlend (float velocity) const noexcept
     auto centre = [&] (int i) noexcept { return (float) centres[(rank1 ? i + 1 : glob.layers[i]) - 1]; };
     if (v <= centre (0))
     {
-        b.scale = std::max (v, 1.0e-3f) / centre (0);
+        // below the first stored centre: x v / v_first down to layer 1's centre, the SFZ's gain below it (model.py)
+        const float c0 = (float) centres[0];
+        b.scale = v >= c0 ? v / centre (0) : (float) (c0 / centre (0) * sfzGain (v) / sfzGain (c0));
         return b;
     }
     if (count == 1 || v >= centre (count - 1))
@@ -608,7 +624,7 @@ PianoModel::StrikeBlend PianoModel::strikeBlend (float velocity) const noexcept
     const int count = strk.stored;
     if (v <= centre (0))
     {
-        b.weight[0] = std::max (v, 1.0e-3f) / centre (0);
+        b.weight[0] = (float) (sfzGain (v) / sfzGain (centre (0)));   // below layer 1, as the strings
         return b;
     }
     if (count == 1 || v >= centre (count - 1))
@@ -633,10 +649,28 @@ PianoModel::StrikeBlend PianoModel::strikeBlend (float velocity) const noexcept
 
 std::complex<float> PianoModel::strikeAmplitudeAt (int a, int i, const StrikeBlend& b, int ch) const noexcept
 {
-    std::complex<float> out = strikeAmplitude (a, i, b.index[0], ch) * b.weight[0];
-    if (b.count == 2)
-        out += strikeAmplitude (a, i, b.index[1], ch) * b.weight[1];
-    return out;
+    if (b.count == 1)
+        return strikeAmplitude (a, i, b.index[0], ch) * b.weight[0];
+    // The rule of every class (model.py strike_modes): log-magnitude linear and the shortest arc in the anchor's common
+    // frame. K is stored at each mode's own start t_l = onset_l - pre + delay, which moves with the onset, so in closed
+    // form |B(v)| = |B_j|^(1-a) |B_j+1|^a and arg B(v) = arg B_j + a (wrap(arg B_j+1 - arg B_j - w dt) + w dt),
+    // w = 2 pi f, dt = onset_j+1 - onset_j.
+    const std::complex<float> b0 = strikeAmplitude (a, i, b.index[0], ch);
+    const std::complex<float> b1 = strikeAmplitude (a, i, b.index[1], ch);
+    const bool s0 = std::norm (b0) <= 0.0f, s1 = std::norm (b1) <= 0.0f;
+    if (s0 && s1)
+        return { 0.0f, 0.0f };
+    constexpr double kSilentLog = -690.7755278982137;     // ln(1e-300), as model.py's floor
+    const double w1 = (double) b.weight[1];
+    const double l0 = s0 ? kSilentLog : std::log ((double) std::abs (b0));
+    const double l1 = s1 ? kSilentLog : std::log ((double) std::abs (b1));
+    const double ph0 = s0 ? 0.0 : (double) std::arg (b0);
+    const double wdt = 2.0 * kPi * (double) strikeFreq (a, i)
+                     * ((double) onset (a, strk.layers[b.index[1]] - 1) - (double) onset (a, strk.layers[b.index[0]] - 1));
+    const double d = (s0 || s1 ? 0.0 : wrapPi ((double) std::arg (b1) - ph0 - wdt)) + wdt;
+    const double mag = std::exp ((1.0 - w1) * l0 + w1 * l1);
+    const double ph = ph0 + w1 * d;
+    return { (float) (mag * std::cos (ph)), (float) (mag * std::sin (ph)) };
 }
 
 //==============================================================================

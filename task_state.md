@@ -292,6 +292,24 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   recording (6.1 dB at 1 s, 14 dB at 3 s) to B19/B13; --calibrate 0 spread -45.5 to -24.8 dB to B13. Merged
   (958b8e3). B19 to merge main; if its refit changes G, re-splice RELS/PEDL (pole indices) and re-run R1/R2.
 
+- B18 (Opus 5.5 high, own worktree from fcbb825) started. Plan item written: the reference is the SFZ's release
+  protocol (the note's 1 s ampeg_release, or 4-5 s from key 89, plus rel<n> plus harm* by rule), not harmL alone.
+  Model: harm* as modal tables in a HARM blob section under the 2 % rule, injected through KeyRelease; the damper
+  rates are re-measured if they double-count harm. Pass: R3 mean <= 3.0 dB, worst <= 4.5 dB. Runs beside B19 at one
+  heavy job.
+
+- B19 (Opus 5.5 high, own worktree) stopped at the round cap. Fixed: bounded soft-layer fits (A1 layer 1 +56 ->
+  -0.2 dB), one velocity rule for S, G and K with the SFZ gain below layer 1, no exact-zero G gains, room lines kept
+  out of S and a T60 cap (V3 pass), freshness and empty-section asserts, deterministic reduction (V4 pass), a wider
+  null test. Open: between-centre K cancellation, off-anchor K (G#7 / A#7 peaks +7.5 dB), F#7 / C8 layer-1 centres,
+  soft-layer piano-cell attack 2.06, and the strict velocity test cannot pass its 1 dB level rule on A7. Director,
+  independently: clean build, 0 warnings; 1573 checks, 0 failures; audit PASS; gate 1.71 / 1.90 / 0.57 / 0.2
+  (B6r2 1.70 / 1.93 / 0.59); R1 2.75, R2 2.93 dB; k1v 0.67 / 0.68 dB; Piano II bit-identical (own harness); CPU
+  8.56 s vs 8.53 s back to back; every velocity on 8 keys against main: the blow-ups are gone and nothing is worse.
+  A7's recorded L3->4 slope is 1.41 dB per velocity step (from the FLACs). Decisions: merge as a net gain
+  (f1e63a5); the level rule takes a forced limit max(1.0, forced + 0.5) dB; the remainder is B20. Web test build
+  to be republished with B19.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,

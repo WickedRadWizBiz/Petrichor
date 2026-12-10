@@ -571,6 +571,62 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   stretch tolerance) and a physical T60 cap on S, justified by measurement; V4 freshness asserts, audit fails on
   empty or oversized GLOB/STRK, deterministic reduction (two builds of 3 keys byte-identical); V5 null_test adds
   layer-midpoint velocities, two non-anchor keys and a peak ceiling, and passes; V6 tests 0 failures, audit, web.
+- Director additions (2026-12-10): below layer 1 (centre V14) the level follows the Salamander SFZ's velocity gain
+  (amp_veltrack 73 %: 1 + 0.73 ((v / 127)^2 - 1)) re layer 1's centre, within 1 dB; above V14 the recorded layer levels
+  (no veltrack). The engine test testPianoVelocityContinuity (B12's, keys 21, 33, 60, 96, 105) checks V1..127:
+  adjacent level steps <= 1 dB; third-octave band steps <= max(1.5 dB, forced + 0.5 dB), forced = |band(L+1) -
+  band(L)| / (velocity steps between the centres) from the engine's own layer-centre renders (bands within 50 dB of
+  the top); the level falls only inside a segment whose centres fall, by no more than the centres' fall + 0.1 dB in
+  total or in one step; layer centres exact (0.1 dB, null < -40 dB). It prints the forced value beside each failure
+  and must fail on the B6r2 blob. The forced values come from the recordings themselves (layer_level_db and the
+  third-octave bands of the 16 layers): A0 L3->4 1.86 dB per velocity step, C4 L5->6 2.47 dB per step, and C4's level
+  falls 0.15 dB at L14->15 and 0.40 dB at L15->16 - so a blanket 1.5 dB band limit or "no decrease anywhere" would
+  fail on the recordings.
+- Open (B19 report): the level rule is not met by the recordings either. A7's layers 3 -> 4 (V36 -> V40) rise
+  1.41 dB per velocity step (layer_level_db; 4.36 dB over the four steps in the test's own 0.5 s measure of the
+  model, which holds the centres), A5's 1.04 dB, so with exact centres one step there must exceed 1 dB. The test
+  therefore cannot pass on key 105 under any blend rule and is kept out of the suite until the director decides
+  (a forced level limit as for the bands, or other keys). The log/arc rule leaves 8 failures (keys 33, 60, 96, 105:
+  band steps after a centre, C7's K attack cancellation between centres); a crossfade of the two layers' whole
+  models (complex-linear in the common frame, K from each layer's own start, weight (r^a - 1) / (r - 1) on the
+  layers' amplitude ratio r) passes keys 60 and 96 and leaves 1-4 band failures on 21, 33, 105 (Python replica).
+- Tools: Tools/hybrid/check_velocity.py (V1, engine and Python), Tools/hybrid/scan_velocity.py (B12's level scan).
+- Director (2026-12-10): merged at the round cap (f1e63a5) as a net gain, with the rest moved to B20. Re-run
+  independently: clean build, 0 warnings; 1573 checks, 0 failures; audit PASS; gate attack 1.71 early 1.90 partials
+  0.57 spread 0.2; R1 2.75, R2 2.93 dB; k1v 0.67 / 0.68 dB; Piano II bit-identical to main through releases, pedal
+  and resonance; CPU unchanged (8.56 s vs main's 8.53 s, back to back). Level at 1..127 on keys 21, 33, 60, 84, 90,
+  96, 104, 105 against main: the soft-layer blow-ups are gone (A1 v1-v26 at -6..-13 dB on main, now -40 dB and
+  monotone; A7 v14 -20.9 -> -67.3 dB; G#7 v14 -13.3 -> -66.8 dB), and the between-centre steps that remain are no
+  larger than main's (C6 3.6 dB at V40, F#6 2.4 dB at V31). Measured from the FLACs (layer_level_db): A7 L3->4
+  rises 1.41 dB per velocity step, A5 1.04, so the level rule takes a forced limit like the bands (B20). The strict
+  test is kept at research/b19-velocity/strict_velocity_test.patch.
+
+**B20 Between the layers and off the anchors.** Opus. Depends: B19. [director, 2026-12-10]
+- Findings (B19, director-confirmed in the engine, 0.5 s level over every velocity): between layer centres the
+  strike modes (K), fitted per layer to cancel strings + body (S+G) in the attack, lose that cancellation: C6
+  +2.5 dB at V37 then -3.6 dB at V40, F#6 +2.5 / -2.4 dB at V31-36, C7 +1.9 dB at V38, peaks up to +5.6 dB between
+  centres (A5 V121). Off the anchors S is transposed and K is not (2.5), so the cancellation breaks there too: G#7
+  (104) and A#7 (106) peak 7.4 / 7.5 dB over the transposed recording at V124 (-1.0 dBFS against A7's -8.5). F#7
+  and C8 miss their layer-1 centres by -2.55 / -3.08 dB. Piano cells over all 16 layers of the 8 gate keys: attack
+  2.06 (C6 v1-v2, A7 v1, soft layers where the room dominates the recording).
+- Lead (B19, Python replica): crossfade the two neighbouring layers' whole models, complex-linear in the common frame,
+  each layer's K from its own start, weight (r^a - 1) / (r - 1) on the layers' amplitude ratio r. Keys 60 and 96
+  pass; 1-4 band failures are left on 21, 33 and 105. It runs two K sets between centres (PianoBody's K loop); the
+  cost is measured, not assumed.
+- Off the anchors: 2.5's "K is not transposed" assumed K is body; it is also S's attack companion. Transpose K with S
+  on off-anchor keys as the sampler does, or another rule that holds the peak, with B12's off-anchor partials check
+  still passing.
+- Director decision (strict velocity test): level step <= max(1.0, forced + 0.5) dB, forced from the engine's own
+  layer-centre renders as for the bands; the other rules are unchanged. The test (B19's patch) enters the suite with
+  this change and key 104 added once it passes.
+- Checks: the strict test in the suite, 0 failures; V1 (check_velocity.py, the 30 anchors plus 32, 34, 104, 106):
+  centres within 1.0 dB, between within 1.5 dB, drops within 0.5 dB, no peak above the loudest layer's recorded peak
+  + 1.0 dB (the fit's own overshoot is 0.1-0.6 dB); V2 gate not worse than B19 by more than 0.05 (attack 1.71 early
+  1.90 partials 0.57 spread 0.2), piano cells <= 2.0, all 16 layers of the 8 gate keys reported (attack <= 2.0 is the
+  target; if the soft-layer misses come from the gate's level fit on room-dominated layers, show it); null_test
+  passes, with windows whose render is under -100 dBFS scored against that floor instead of their own level; B12's
+  off-anchor partials <= 2.0 dB; R1 and R2 pass; Piano II bit-identical; k1v <= 1.0 / 2.0 dB; CPU no worse than
+  +10 % of B19 on the 64-voice benchmark, measured back to back; audit PASS; deterministic.
 
 **B18 Release string resonance (harm\*).** Opus. Depends: B11. [director, 2026-12-10]
 - The SFZ's release protocol is the reference. At note-off the note sample fades with ampeg_release

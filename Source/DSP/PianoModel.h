@@ -20,8 +20,10 @@ namespace petrichor
 
     Classes read: S strings (anchors, modes, 16 layers x 2 channels), G the global body bank (GLOB: poles shared
     by every key, amplitudes per anchor at the stored layers), K the strike modes (STRK: per anchor, a start
-    delay per mode, complex-linear in velocity) and R the release (RELS: damper rates and release noise per key;
-    PEDL: the sustain pedal's sound).
+    delay per mode) and R the release (RELS: damper rates and release noise per key; PEDL: the sustain pedal's sound).
+    Velocity (B19): one rule for every class - log-magnitude linear and phase by the shortest arc between two layer
+    centres, in the anchor's common frame; below layer 1's centre the SFZ's own velocity gain re that centre
+    (1 + 0.73 ((v / 127)^2 - 1), amp_veltrack 73 %). resynth/model.py is the reference.
     A GLOB, STRK, RELS or PEDL section that is present but malformed invalidates the whole blob (as any corrupt
     section does).
 */
@@ -76,7 +78,7 @@ public:
         int   count = 1;
         int   layer[2] { 0, 0 };
         float weight[2] { 1.0f, 0.0f };   // weight[1] is the interpolation fraction a; weight[0] = 1 - a
-        float scale = 1.0f;               // below layer 1: v / v1 (20 log10 rule), else 1
+        float scale = 1.0f;               // below layer 1: sfzGain(v) / sfzGain(v1), else 1
     };
     /** The MIDI velocity at which a layer is reproduced exactly. */
     int layerCentre (int layer) const noexcept { return layer >= 0 && layer < kLayers ? centres[layer] : 0; }
@@ -92,9 +94,11 @@ public:
     //==========================================================================
     // Class G: the global body bank (soundboard, case, undamped strings), poles shared by every key.
     // Velocity (blob.py, model.py): form 1 "free4" = log-magnitude linear and phase by the shortest arc between the
-    // stored layers' centres, below the first: the first x v / v_first; form 0 "rank1" = the reference layer's
+    // stored layers' centres, below the first: the first x v / v_first (below layer 1's centre: x (v1 / v_first) x
+    // sfzGain(v) / sfzGain(v1)); form 0 "rank1" = the reference layer's
     // amplitude x 10^(gain(v, band) / 20), the gain linear in dB between the 16 layer centres (below layer 1:
-    // gain(layer 1) + 20 log10 (v / v1)). Kind 2 (noise-floor) poles ignore velocity (the reference layer's amplitude).
+    // gain(layer 1) + 20 log10 (sfzGain(v) / sfzGain(v1))). Kind 2 (noise-floor) poles ignore velocity (the reference
+    // layer's amplitude).
     static constexpr int kBodyRank1 = 0, kBodyFree4 = 1;
     static constexpr int kBodyNoiseFloor = 2;       // pole kind: an undamped room-noise line (the engine skips it)
 
@@ -119,7 +123,7 @@ public:
         int   count = 1;
         int   index[2] { 0, 0 };     // stored layer indices (free forms) or layer indices 0..15 (rank1 gains)
         float weight[2] { 1.0f, 0.0f };
-        float scale = 1.0f;          // below the first centre: v / v_first
+        float scale = 1.0f;          // below the first centre (see above)
     };
     BodyBlend bodyBlend (float velocity) const noexcept;
     /** Natural-log magnitude and phase of pole p's amplitude for anchor a, channel ch, at a blend; false when silent.
@@ -132,7 +136,8 @@ public:
     //==========================================================================
     // Class K: strike modes per anchor. Mode i at velocity v: x(t) = Re A_i(v) e^((-decay + j 2 pi f)(t - t_i)) for
     // t >= t_i, t_i = onset(v) - pre + delaySteps_i x step (the anchor's common frame), A at the mode's own start.
-    // Velocity: complex-linear between the stored layers' centres; below the first: the first x v / v_first.
+    // Velocity (B19): log-magnitude linear and the shortest arc in the common frame (each mode's start moves with the
+    // onset, so the arc is taken on arg B - omega x onset); below the first centre: x sfzGain(v) / sfzGain(v1).
     int   strikeModeCount (int a) const noexcept   { return inRange (a) ? anchors[(size_t) a].strikeModes : 0; }
     int   strikeStoredLayers() const noexcept      { return strk.stored; }
     int   strikeStoredLayer (int i) const noexcept { return i >= 0 && i < strk.stored ? strk.layers[i] : 0; }
@@ -145,7 +150,7 @@ public:
     /** Amplitude of strike mode i at stored layer l and channel ch (recording units); 0 when silent. */
     std::complex<float> strikeAmplitude (int a, int i, int l, int ch) const noexcept;
 
-    /** Real weights of the stored layers at a velocity (complex-linear rule, model.strike_weights). */
+    /** The stored layers and the interpolation fraction at a velocity (weight[1]); count 1: weight[0] is the scale. */
     struct StrikeBlend
     {
         int   count = 1;

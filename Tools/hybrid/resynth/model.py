@@ -10,8 +10,8 @@ Every sound is x_ch(t) = Re sum_i A_ch,i exp((-s_i + j 2 pi f_i) t) for t >= t_o
     S strings   per anchor: poles shared by its 16 layers and 2 channels; complex amplitudes per layer and channel
     G global    poles shared by every key (body, case, room, undamped strings, the room's noise floor); amplitudes
                 per anchor (B5, resynth/body.py)
-    K strike    per anchor: poles, onset delay per mode, amplitudes at 4 layers (B6, resynth/strike.py): mode i
-                starts at onset(v) - pre + delay_i (pre = meta strike_pre, 2 ms), its amplitude is given at its start
+    K strike    per anchor: poles, onset delay per mode, amplitudes at all 16 layers (B6, resynth/strike.py): mode
+                i starts at onset(v) - pre + delay_i (pre = meta strike_pre, 2 ms), its amplitude is given at its start
     R release   damper rates, release and pedal modes (B11)
 
 Time base: the common onset frame of the anchor. Layer l's own onset (the gate's 1 % rule) lies at `onset[l]`
@@ -30,10 +30,13 @@ On disk (directory, default build-analysis/model):
                          (gate dB), err_free / err_rank1 / rel_err (fit information)
 Writing the engine blob from this is B7's job (Tools/hybrid/resynth/blob.py).
 
-Velocity (plan 2.5): layer centres are the gate's integer layer velocities (io.layer_centre_velocity). Between two
-centres each mode's log-magnitude is linear in velocity and its phase moves by the shortest arc, per channel; at a
-centre the layer's own fit is returned exactly; below layer 1, layer 1 scaled by v / v1 (20 log10 rule); above layer
-16, layer 16. The onset time is interpolated linearly.
+Velocity (plan 2.5, B19: one rule for every class, log_arc): layer centres are the gate's integer layer velocities
+(io.layer_centre_velocity). Between two centres each mode's log-magnitude is linear in velocity and its phase moves
+by the shortest arc, per channel, in the anchor's common frame (class K's amplitudes, stored at each layer's own
+start, are moved into that frame for the blend: strike_modes); at a centre the layer's own fit is returned exactly;
+below layer 1, layer 1 scaled by the Salamander SFZ's velocity gain re layer 1's centre (sfz_gain, amp_veltrack 73 %;
+the old v / v1 made V1 23 dB below V14, the sampler moves ~1 dB there); above layer 16, layer 16. The onset time is
+interpolated linearly.
 
 Unsampled keys: the nearest anchor in the model (ties to the lower one, as the SFZ zones), transposed by d semitones:
 frequency and decay rate x 2^(d / 12), as resampling does. Class G is NOT transposed (plan 2.5): the nearest
@@ -41,7 +44,8 @@ anchor's amplitudes play on the fixed poles.
 
 Class G velocity (plan 2.3): 'rank1' = the reference layer's (v12) complex amplitudes x a real gain per layer and
 band, the gain interpolated in dB between layer centres (below layer 1: - 20 log10(v1 / v)); 'free4' = free complex
-amplitudes at layers 4, 8, 12, 16, interpolated as the strings between those four centres (below v4: x v / v4).
+amplitudes at layers 4, 8, 12, 16, interpolated as the strings between those four centres (below v4: x v / v4 down
+to layer 1's centre, then the SFZ gain as the strings).
 Noise-floor poles do not depend on velocity (the reference layer's amplitude at every velocity).
 """
 
@@ -57,6 +61,32 @@ FS = rio.FS
 FORMAT_VERSION = 1
 LAYERS = 16
 CENTRES = np.array([rio.layer_centre_velocity(l) for l in range(1, LAYERS + 1)], float)
+SFZ_VELTRACK = 0.73        # the Salamander SFZ's amp_veltrack (100 % - 100 % x curve 2 (1 - x) of set_hdcc99 = 0.73)
+
+
+def sfz_gain(velocity):
+    """The SFZ's velocity gain (linear amplitude) at amp_veltrack t: 1 + t ((v / 127)^2 - 1) (sfz default amp_velcurve,
+    v^2). Below layer 1's centre the model follows it relative to that centre (B19: the sampler's level inside its
+    softest layer moves ~1 dB from V1 to V26; the old 20 log10 (v / v1) taper made V1 23 dB below V14)."""
+    v = min(max(float(velocity), 1e-3), 127.0) / 127.0
+    return 1.0 + SFZ_VELTRACK * (v * v - 1.0)
+
+
+def below_first_scale(velocity):
+    """Amplitude scale of layer 1 below its centre (v < v1): sfz_gain(v) / sfz_gain(v1)."""
+    return sfz_gain(velocity) / sfz_gain(CENTRES[0])
+
+
+def log_arc(A0, A1, a):
+    """THE velocity rule of every class (B19), between two layers' complex amplitudes in the anchor's common frame:
+    log-magnitude linear, phase by the shortest arc (a = 0 at A0). A side that is exactly 0 counts as 1e-300 (with
+    a silent side the phase stays arg A0); both 0 stays 0. PianoModel.cpp mirrors it."""
+    m0, m1 = np.abs(A0), np.abs(A1)
+    lm = (1 - a) * np.log(np.maximum(m0, 1e-300)) + a * np.log(np.maximum(m1, 1e-300))
+    dphi = np.angle(A1 * np.conj(A0))                     # shortest arc, in (-pi, pi]
+    ph = np.angle(A0) + a * dphi
+    out = np.exp(lm) * np.exp(1j * ph)
+    return np.where((m0 == 0) & (m1 == 0), 0, out)
 
 
 def _empty_modes(n_layers):
@@ -112,7 +142,7 @@ class KeyModel:
         """[(layer index, weight, scale)] for a MIDI velocity: one or two layers (see module doc)."""
         v = float(velocity)
         if v <= CENTRES[0]:
-            return [(0, 1.0, max(v, 1e-3) / CENTRES[0])]
+            return [(0, 1.0, below_first_scale(v))]
         if v >= CENTRES[-1]:
             return [(LAYERS - 1, 1.0, 1.0)]
         j = int(np.searchsorted(CENTRES, v, side="right")) - 1
@@ -128,14 +158,7 @@ class KeyModel:
             j, _, scale = w[0]
             return amp[j] * scale, float(self.onset[j])
         (j0, w0, _), (j1, a, _) = w
-        A0, A1 = amp[j0], amp[j1]
-        m0, m1 = np.abs(A0), np.abs(A1)
-        lm = (1 - a) * np.log(np.maximum(m0, 1e-300)) + a * np.log(np.maximum(m1, 1e-300))
-        dphi = np.angle(A1 * np.conj(A0))                     # shortest arc, in (-pi, pi]
-        ph = np.angle(A0) + a * dphi
-        out = np.exp(lm) * np.exp(1j * ph)
-        out[(m0 == 0) & (m1 == 0)] = 0
-        return out, float((1 - a) * self.onset[j0] + a * self.onset[j1])
+        return log_arc(amp[j0], amp[j1], a), float((1 - a) * self.onset[j0] + a * self.onset[j1])
 
     def gain_at(self, gain_db, velocity):
         """(NB,) dB gains at `velocity` from a (16, NB) table: linear in dB between layer centres."""
@@ -181,17 +204,37 @@ class KeyModel:
 
     def strike_modes(self, velocity):
         """(freq, decay, amp (2, K) complex at each mode's own start, start time (K,) in the common frame) of class K
-        at a velocity: amplitudes complex-linear in velocity over the stored layers 4, 8, 12, 16 (strike_weights);
-        mode i starts at onset(v) - pre + delay_i. Not transposed (plan 2.5: the strike and body do not change with
-        the key)."""
+        at a velocity. B19: the rule of every class (log_arc between the layer centres, layer 1 x below_first_scale
+        under its centre), applied in the common frame as the strings' and the body's: layer l's amplitude B_l at its
+        start t_l = onset_l - pre + delay is A_l = B_l exp(-lambda t_l) there, A(v) = log_arc(A_j, A_j+1, a) and
+        B(v) = A(v) exp(lambda t(v)), t(v) = onset(v) - pre + delay. In closed form (as PianoModel.cpp computes it):
+        |B(v)| = |B_j|^(1-a) |B_j+1|^a (the decay terms cancel, onset(v) being linear) and arg B(v) = arg B_j +
+        a (wrap(arg B_j+1 - arg B_j - omega dt) + omega dt), dt = onset_j+1 - onset_j. (Complex-linear in its own
+        start frame until B19: a K mode then slid against the S and G modes it cancels by omega x the onset change,
+        and its fitted cancellation held at the layer centres only.) Mode i starts at onset(v) - pre + delay_i. Not
+        transposed (plan 2.5: the strike and body do not change with the key)."""
         k = self.strike
         if len(k.get("freq", ())) == 0:
             return np.zeros(0), np.zeros(0), np.zeros((2, 0), complex), np.zeros(0)
-        w = strike_weights(velocity, [int(x) for x in k["layers"]])
-        amp = np.tensordot(w, np.asarray(k["amp"]), axes=(0, 0))
+        assert [int(x) for x in k["layers"]] == list(range(1, LAYERS + 1)), "class K must store all 16 layers"
+        B = np.asarray(k["amp"])
+        f = np.asarray(k["freq"], float)
+        w = self.layer_weights(velocity)
+        if len(w) == 1:
+            j, _, scale = w[0]
+            amp = B[j] * scale
+        else:
+            (j0, _, _), (j1, a, _) = w
+            m0, m1 = np.abs(B[j0]), np.abs(B[j1])
+            lm = (1 - a) * np.log(np.maximum(m0, 1e-300)) + a * np.log(np.maximum(m1, 1e-300))
+            wdt = 2 * np.pi * f * (float(self.onset[j1]) - float(self.onset[j0]))
+            d = np.angle(B[j1] * np.conj(B[j0]) * np.exp(-1j * wdt)[None, :])        # wrap(dphi - omega dt)
+            d = np.where((m0 == 0) | (m1 == 0), 0.0, d) + wdt[None, :]
+            amp = np.exp(lm) * np.exp(1j * (np.angle(B[j0]) + a * d))
+            amp = np.where((m0 == 0) & (m1 == 0), 0, amp)
         pre = float(self.meta.get("strike_pre", 0.002))
         start = self.onset_at(velocity) - pre + np.asarray(k["delay"], float)
-        return np.asarray(k["freq"], float), np.asarray(k["decay"], float), amp, start
+        return f, np.asarray(k["decay"], float), amp, start
 
     def string_modes(self, velocity, semitones=0.0):
         """(freq, decay, amp (2, K), onset) of the string modes at a velocity, transposed by `semitones`."""
@@ -210,7 +253,10 @@ class KeyModel4(KeyModel):
         c = CENTRES[[3, 7, 11, 15]]
         v = float(velocity)
         if v <= c[0]:
-            return [(0, 1.0, max(v, 1e-3) / c[0])]
+            # below v4: x v / v4 down to layer 1's centre, then the strings' rule below it (B19)
+            if v >= CENTRES[0]:
+                return [(0, 1.0, v / c[0])]
+            return [(0, 1.0, CENTRES[0] / c[0] * below_first_scale(v))]
         if v >= c[-1]:
             return [(3, 1.0, 1.0)]
         j = int(np.searchsorted(c, v, side="right")) - 1
@@ -218,6 +264,18 @@ class KeyModel4(KeyModel):
             return [(j, 1.0, 1.0)]
         a = (v - c[j]) / (c[j + 1] - c[j])
         return [(j, 1.0 - a, 1.0), (j + 1, a, 1.0)]
+
+
+def strike_inputs(km, body_hash):
+    """Digest of what an anchor's class K was fitted against (B19): its strings fit, the body bank, and its own class
+    G fields (amp, amp_ref, gain_db; the joint stage changes them after a strike pass). blob.build compares it with
+    the digest the strike stage stored, so a blob never pairs K with S or G it was not fitted on."""
+    import hashlib
+    h = hashlib.sha256(f"{km.meta.get('strings_hash')}:{body_hash}".encode())
+    for name in ("amp", "amp_ref", "gain_db"):
+        if name in km.body:
+            h.update(name.encode() + np.ascontiguousarray(np.asarray(km.body[name])).tobytes())
+    return h.hexdigest()[:16]
 
 
 class Model:
@@ -261,6 +319,30 @@ class Model:
         if os.path.exists(g):
             m.global_modes = dict(np.load(g, allow_pickle=False))
         return m
+
+    def check_fresh(self):
+        """Raises AssertionError unless every class was built from the others as they are now (B19): the body bank
+        covers every anchor and was fitted on each anchor's current strings fit; each anchor's class G fields come
+        from this bank; each anchor's class K from its current S and G (strike_inputs)."""
+        classes = self.manifest.get("classes", {})
+        g = self.global_modes
+        gmeta = json.loads(str(g["meta"])) if g is not None and "meta" in g else {}
+        if classes.get("body"):
+            assert g is not None and len(g["freq"]), "manifest says class G is present but global.npz is empty"
+            missing = sorted({km.note for km in self.keys.values()} - set(gmeta.get("anchors", ())))
+            assert not missing, f"body bank fitted without anchors {missing}"
+            hashes = gmeta.get("strings_hashes", {})
+            for km in self.keys.values():
+                assert hashes.get(km.note) == km.meta.get("strings_hash"), \
+                    f"{km.note}: body bank fitted on another strings fit (stale global.npz)"
+                assert km.meta.get("body_hash") == gmeta.get("body_hash"), \
+                    f"{km.note}: class G fields from another body bank"
+        if classes.get("strike"):
+            for km in self.keys.values():
+                assert len(km.strike.get("freq", ())), f"{km.note}: manifest says class K is present but it is empty"
+                want = strike_inputs(km, gmeta.get("body_hash"))
+                assert km.meta.get("strike_inputs") == want, \
+                    f"{km.note}: class K fitted on other S/G fields (stale; rerun the strike stage)"
 
     def save_manifest(self, directory, extra=None):
         os.makedirs(directory, exist_ok=True)

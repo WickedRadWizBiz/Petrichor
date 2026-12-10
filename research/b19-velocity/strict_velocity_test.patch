@@ -1,0 +1,232 @@
+--- a/Tests/EngineTests.cpp
++++ b/Tests/EngineTests.cpp
+@@ -1087,6 +1087,221 @@
+     }
+ }
+ 
++/** Velocity continuity (plans B12, B19): Piano I plays between its sixteen recorded layers by blending them (the
++    log-magnitude and phase of every mode in the anchor's frame), so level and timbre must move smoothly with the MIDI
++    velocity, and the sound at a layer's own velocity must be that layer's model. The limits are relative to what the
++    recordings themselves force: per key and third-octave band, a step between two layer centres may move a band by
++    its centres' difference spread over the velocities between them (+ 0.5 dB), never less than 1.5 dB; the level
++    may fall only where the centres themselves fall (the recordings do: C4 0.15 / 0.40 dB at layers 14-16). Below
++    layer 1 the level follows the Salamander SFZ's velocity gain (amp_veltrack 73 %) re layer 1's centre. */
++void testPianoVelocityContinuity()
++{
++    std::printf ("Piano I: velocity continuity across the recorded layers\n");
++    const auto& pm = PianoModel::instance();
++    CHECK (pm.isValid(), "model loaded");
++    if (! pm.isValid())
++        return;
++
++    // Third-octave band powers (dB) and the total level (dB) of the first 0.5 s of the engine's two channels.
++    constexpr size_t kLen = 24000, kFft = 32768;
++    struct Analysis { double levelDb = -200.0; std::vector<double> bandDb; };
++    auto analyse = [&] (int key, int velocity) {
++        PetrichorEngine e;
++        e.prepare (kFs, 512);
++        EngineParams p = dryParams();
++        p.character = 0.0f;
++        p.resonance = 0.0f;
++        e.setParams (p);
++        std::vector<float> l, r;
++        render (e, 0.5, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, velocity); });
++        Analysis a;
++        double en = 0.0;
++        for (size_t t = 0; t < kLen; ++t) en += (double) l[t] * l[t] + (double) r[t] * r[t];
++        a.levelDb = 10.0 * std::log10 (en + 1.0e-30);
++        std::vector<double> power (kFft / 2, 0.0);
++        for (const auto* ch : { &l, &r })
++        {
++            std::vector<std::complex<double>> x (kFft);
++            for (size_t t = 0; t < kLen; ++t)
++                x[t] = (double) (*ch)[t] * (0.5 - 0.5 * std::cos (2.0 * M_PI * ((double) t + 0.5) / (double) kLen));
++            fft (x);
++            for (size_t k = 0; k < kFft / 2; ++k) power[k] += std::norm (x[k]);
++        }
++        for (int b = 0;; ++b)
++        {
++            const double lo = 31.25 * std::pow (2.0, b / 3.0), hi = 31.25 * std::pow (2.0, (b + 1) / 3.0);
++            if (hi > 16500.0) break;
++            double sum = 0.0;
++            for (size_t k = (size_t) std::ceil (lo * (double) kFft / kFs); k < (size_t) std::ceil (hi * (double) kFft / kFs) && k < power.size(); ++k)
++                sum += power[k];
++            a.bandDb.push_back (10.0 * std::log10 (sum + 1.0e-30));
++        }
++        return a;
++    };
++    // The Salamander SFZ's velocity gain (linear amplitude), amp_veltrack 73 %: 1 + 0.73 ((v / 127)^2 - 1).
++    auto sfzDb = [] (double v) { return 20.0 * std::log10 (1.0 + 0.73 * ((v / 127.0) * (v / 127.0) - 1.0)); };
++
++    int centre[PianoModel::kLayers];
++    for (int l = 0; l < PianoModel::kLayers; ++l)
++        centre[l] = pm.layerCentre (l);
++    // the segment of velocity v (the step v - 1 -> v): -1 below layer 1, kLayers - 1 above the last, else L with
++    // centre[L] < v <= centre[L + 1]
++    auto segmentOf = [&] (int v) {
++        if (v <= centre[0]) return -1;
++        for (int l = 0; l + 1 < PianoModel::kLayers; ++l)
++            if (v <= centre[l + 1]) return l;
++        return PianoModel::kLayers - 1;
++    };
++
++    // A1 and A7 (the soft-layer blow-ups of B19) beside B12's three.
++    const int keys[5] = { 21, 33, 60, 96, 105 };
++    for (int key : keys)
++    {
++        std::vector<Analysis> an (128);
++        for (int v = 1; v <= 127; ++v)
++            an[(size_t) v] = analyse (key, v);
++        const size_t nb = an[1].bandDb.size();
++
++        // forced band step per segment and band: the centres' difference over the velocity steps between them
++        std::vector<std::vector<double>> forced (PianoModel::kLayers, std::vector<double> (nb, 0.0));
++        for (int l = 0; l + 1 < PianoModel::kLayers; ++l)
++            for (size_t i = 0; i < nb; ++i)
++                forced[(size_t) l][i] = std::abs (an[(size_t) centre[l + 1]].bandDb[i] - an[(size_t) centre[l]].bandDb[i])
++                                      / (double) (centre[l + 1] - centre[l]);
++
++        double worstLevel = 0.0, worstBandExcess = -1.0e9, worstBand = 0.0, worstBandForced = 0.0;
++        int worstLevelV = 0, worstBandV = 0, worstBandIndex = 0, badBands = 0, badDecreases = 0, decreases = 0, printed = 0;
++        std::vector<double> fall (PianoModel::kLayers + 1, 0.0);      // summed decreases per segment (index L + 1)
++        for (int v = 2; v <= 127; ++v)
++        {
++            const auto& a = an[(size_t) v - 1];
++            const auto& b = an[(size_t) v];
++            const int seg = segmentOf (v);
++            const double dl = b.levelDb - a.levelDb;
++            if (std::abs (dl) > worstLevel) { worstLevel = std::abs (dl); worstLevelV = v; }
++
++            // bands within 50 dB of the loudest band (as the recording comparison counts them)
++            const double top = std::max (*std::max_element (a.bandDb.begin(), a.bandDb.end()), *std::max_element (b.bandDb.begin(), b.bandDb.end()));
++            for (size_t i = 0; i < nb; ++i)
++            {
++                if (! (a.bandDb[i] > top - 50.0 && b.bandDb[i] > top - 50.0))
++                    continue;
++                const double step = std::abs (b.bandDb[i] - a.bandDb[i]);
++                const double f = seg >= 0 && seg + 1 < PianoModel::kLayers ? forced[(size_t) seg][i] : 0.0;
++                const double limit = std::max (1.5, f + 0.5);
++                if (step - limit > worstBandExcess)
++                {
++                    worstBandExcess = step - limit;
++                    worstBand = step;
++                    worstBandForced = f;
++                    worstBandV = v;
++                    worstBandIndex = (int) i;
++                }
++                if (step > limit)
++                {
++                    ++badBands;
++                    if (printed++ < 8)
++                        std::printf ("    key %d V %d -> %d, band %.0f Hz: %.2f dB vs forced %.2f (limit %.2f)\n", key, v - 1, v,
++                                     31.25 * std::pow (2.0, (double) i / 3.0), step, f, limit);
++                }
++            }
++
++            // direction: a decrease only inside a segment whose centres fall, and within that fall
++            if (dl < 0.0)
++            {
++                ++decreases;
++                const bool falls = seg >= 0 && seg + 1 < PianoModel::kLayers
++                                && an[(size_t) centre[seg + 1]].levelDb < an[(size_t) centre[seg]].levelDb;
++                const double centreFall = falls ? an[(size_t) centre[seg]].levelDb - an[(size_t) centre[seg + 1]].levelDb : 0.0;
++                fall[(size_t) seg + 1] += -dl;
++                if (! falls || -dl > centreFall + 0.1 || fall[(size_t) seg + 1] > centreFall + 0.1)
++                {
++                    ++badDecreases;
++                    if (printed++ < 8)
++                        std::printf ("    key %d V %d -> %d: level falls %.3f dB (segment total %.3f) vs forced %.3f (the centres' fall)\n",
++                                     key, v - 1, v, -dl, fall[(size_t) seg + 1], centreFall);
++                }
++            }
++        }
++
++        // below layer 1: the SFZ's gain re layer 1's centre, within 1 dB
++        double worstSfz = 0.0;
++        int worstSfzV = 0;
++        for (int v = 1; v < centre[0]; ++v)
++        {
++            const double want = sfzDb (v) - sfzDb (centre[0]);
++            const double got = an[(size_t) v].levelDb - an[(size_t) centre[0]].levelDb;
++            if (std::abs (got - want) > worstSfz) { worstSfz = std::abs (got - want); worstSfzV = v; }
++        }
++
++        std::printf ("  key %d: worst level step %.2f dB (V %d -> %d); worst band step %.2f dB vs forced %.2f (band %.0f Hz, V %d -> %d), "
++                     "%d over; %d decreases (%d outside a falling segment or beyond its fall); below layer 1 within %.2f dB of the SFZ gain (V %d)\n",
++                     key, worstLevel, worstLevelV - 1, worstLevelV, worstBand, worstBandForced, 31.25 * std::pow (2.0, worstBandIndex / 3.0),
++                     worstBandV - 1, worstBandV, badBands, decreases, badDecreases, worstSfz, worstSfzV);
++        CHECK (worstLevel <= 1.0, "key %d: adjacent velocities differ by <= 1.0 dB in level (%f dB at V %d)", key, worstLevel, worstLevelV);
++        CHECK (badBands == 0, "key %d: band steps within max(1.5, forced + 0.5) dB (%d over; worst %f dB vs forced %f at V %d)",
++               key, badBands, worstBand, worstBandForced, worstBandV);
++        CHECK (badDecreases == 0, "key %d: the level falls only where the layer centres fall, and no further (%d bad decreases)", key, badDecreases);
++        CHECK (worstSfz <= 1.0, "key %d: below layer 1 the level follows the SFZ gain within 1 dB (%f dB at V %d)", key, worstSfz, worstSfzV);
++    }
++
++    // At each layer's own velocity the voice is that layer's model: the level to 0.1 dB and the waveform nulls.
++    StrikeSettings s;
++    s.crackLevel = 0.0f;
++    s.absorption = 0.0f;
++    s.multipath = 0.0f;
++    s.rumbleLevel = 0.0f;
++    const double gain = std::pow (10.0, PianoVoice::modelGainDb() / 20.0);
++    double worstCentreDb = 0.0, worstNull = -200.0;
++    for (int key : keys)
++        for (int layer = 0; layer < PianoModel::kLayers; ++layer)
++        {
++            const int velocity = pm.layerCentre (layer);
++            PianoVoice v;
++            v.prepare (kFs, 5);
++            v.strike (key, (float) velocity / 127.0f, s);
++            int jitter = 0;
++            while (jitter < v.getForceLength() && v.getForce()[jitter] <= 0.0f)
++                ++jitter;
++            std::vector<float> l ((size_t) kFs, 0.0f), r (l.size(), 0.0f);
++            WindState calm;
++            VoiceWindSettings ws;
++            for (size_t pos = 0; pos < l.size(); pos += 32)
++            {
++                v.controlTick (calm, ws, 0.0f, 32.0f / (float) kFs);
++                v.render (l.data() + pos, r.data() + pos, 32);
++            }
++            const auto m = modelNote (key, (double) velocity);
++            double err = 0.0, sig = 0.0, got = 0.0;
++            for (size_t t = 0; t < l.size(); ++t)
++            {
++                std::complex<double> yl = 0.0, yr = 0.0;
++                if (t >= (size_t) jitter)
++                {
++                    const double time = m.onsetSeconds + (double) (t - (size_t) jitter) / kFs;
++                    for (size_t i = 0; i < m.freq.size(); ++i)
++                    {
++                        const auto e = std::exp (std::complex<double> (-m.decay[i], 2.0 * M_PI * m.freq[i]) * time);
++                        yl += m.left[i] * e;
++                        yr += m.right[i] * e;
++                    }
++                }
++                const double rl = gain * yl.real(), rr = gain * yr.real();
++                err += (l[t] - rl) * (l[t] - rl) + (r[t] - rr) * (r[t] - rr);
++                sig += rl * rl + rr * rr;
++                got += (double) l[t] * l[t] + (double) r[t] * r[t];
++            }
++            const double levelDiff = std::abs (10.0 * std::log10 (std::max (got, 1.0e-30) / std::max (sig, 1.0e-30)));
++            const double nullDb = 10.0 * std::log10 (err / std::max (sig, 1.0e-30));
++            worstCentreDb = std::max (worstCentreDb, levelDiff);
++            worstNull = std::max (worstNull, nullDb);
++            CHECK (levelDiff <= 0.1, "key %d layer %d (V %d): the render's level equals the layer model's (%f dB)", key, layer + 1, velocity, levelDiff);
++        }
++    std::printf ("  layer centres (%d keys x 16): render vs layer model, worst level difference %.3f dB, worst null %.1f dB\n",
++                 (int) (sizeof (keys) / sizeof (keys[0])), worstCentreDb, worstNull);
++    CHECK (worstNull < -40.0, "layer centres null against the layer model (%f dB)", worstNull);
++}
++
+ void testStrouhalLfoRate()
+ {
+     std::printf ("Wind: note-linked Strouhal LFO rate\n");
+@@ -2193,6 +2408,7 @@
+     testThunderRumbleModulates();
+     testPianoIIsSynthesised();
+     testPianoBody();
++    testPianoVelocityContinuity();
+     testRelease();
+     testStrouhalLfoRate();
+     testRainCoupling();
