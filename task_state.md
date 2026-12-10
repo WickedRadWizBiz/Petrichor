@@ -111,6 +111,21 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 
 - B10 started (Opus 5.5 high; code, normal-large, script): rumble aftertouch through the voice's force path.
 
+- B4 round 1 (Opus 5.5 high): pass on its own checks. Director re-ran with render_model.py: gate keys partials 0.60
+  (<= 1.4), worst A7 1.58 (<= 2.5); all 30 partials 1.62 (<= 1.8; 0.75 without C8); B3's six 0.34 (<= 0.8).
+  Third-octave on the gate keys 17.6 (strings only; treble lacks body energy -> B5). 30-key build 604 s.
+  Known gate limitation (not changed): for C8 and the v4 layers of D#7/F#7 the gate's level gain is set by room noise
+  (39-125 Hz) - information keys only; revisit only if it reaches a gate key.
+- Integration B4 x B8 (director): with the 30-anchor blob (0.86 MB, audit PASS) the engine fails one test (crack
+  "heard through the string" onPartials/total > 0.8) and null_test (C2 v124 -40.0, D#5 v124 -34.6 dB). Reproduced in
+  an isolated worktree build (so not B10). Diagnosis so far: residual only in the first 20 ms (-27 dB; after -50 dB);
+  not the soft knee (peaks <= 0.58), not modes > 14 kHz (none), no growing modes, gain fitted; the failing keys are the
+  ones with a strong fast mode (decay > 100/s) that is loud at v16 but near-silent at v8 (C2 3395 Hz, D#5 7295 Hz) -
+  suspect a voice-side rule that judges modes by a soft-layer or v10 reference (trimming/energy). Perf with the 30-key
+  blob: 1.9x real time (more keys at the 320 cap). The committed blob stays 19-anchor until a fix round (after B10,
+  which owns PianoVoice now). B10 was told the working-tree blob was swapped for ~15 min.
+
 ## Next action
-- Wait for B4 and B10; regenerate the blob from B4's model (blob.py write + audit_blob.py), re-run null_test with the treble;
+- Wait for B10; then fix round "B4xB8 integration" (Opus 5.5 high) with the evidence above; then regenerate/commit the
+  30-anchor blob (blob.py write + audit_blob.py), re-run null_test with the treble;
   then B5 (Opus, body bank) and B10 (Opus, rumble aftertouch; depends on B8 only).

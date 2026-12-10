@@ -7,7 +7,8 @@ Builds the Piano I resynthesis model from the Salamander recordings (plans/piano
     python3 Tools/hybrid/build_model.py --stage report --keys C2,C4 [--layers 8,16]
 
 Stages:
-    strings   class S (string partials), plan 2.2, for the keys given (default: the B3 range A0 .. D#5)
+    strings   class S (string partials), plan 2.2, for the keys given (default: all 30 anchors A0 .. C8; 'b3' is
+              the earlier range A0 .. D#5)
     body      class G (B5)            - not implemented yet
     strike    class K (B6)            - not implemented yet
     report    recording-minus-model residual per time window, in the prototype's (research/prototype/hrfit.py) table
@@ -19,7 +20,8 @@ Output (git-ignored, build*/):
                                               options are unchanged (hash in the file), --force recomputes
 
 Deterministic: no random numbers; each worker process runs single-threaded BLAS, so results do not depend on
-scheduling. Uses 4 processes by default (one key per process).
+scheduling. Uses 4 processes by default (one key per process, the slowest keys first). The full 30-key strings stage
+takes about 10 minutes on 4 cores.
 """
 
 import os
@@ -73,6 +75,7 @@ def _strings_job(a):
     km.strings.update(st)
     km.onset = onset
     info["wall_s"] = time.time() - t0
+    info["fade_s"] = audio.fade
     info["layer_level_db"] = [layer_level_db(x) for x in audio.seg]
     km.meta.update(strings_hash=tag, strings_info=info, f1=info["f1"], B=info["B"],
                    level_db=info["layer_level_db"][9])
@@ -190,7 +193,7 @@ def stage_report(args, notes):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", default="strings", choices=["strings", "body", "strike", "report"])
-    ap.add_argument("--keys", default="b3", help="comma-separated anchors (A0,C2,...), 'b3' (A0..D#5) or 'all'")
+    ap.add_argument("--keys", default="all", help="comma-separated anchors (A0,C2,...), 'b3' (A0..D#5) or 'all'")
     ap.add_argument("--samples", default=rio.DEFAULT_SAMPLES)
     ap.add_argument("--out", default=os.path.join(ROOT, "build-analysis"))
     ap.add_argument("--jobs", type=int, default=4)
@@ -206,7 +209,6 @@ def main():
     for n in notes:
         if n not in rio.anchor_notes():
             sys.exit(f"{n} is not a sampled anchor")
-    # heaviest (lowest) keys first for load balance
     notes = sorted(notes, key=rio.note_key)
     if args.stage == "strings":
         opts = dict(strings.DEFAULTS, budget=args.budget)
@@ -216,6 +218,14 @@ def main():
                 sys.exit(f"unknown option {k}")
             opts[k] = type(opts[k])(json.loads(v)) if not isinstance(opts[k], (tuple, list)) else json.loads(v)
         opts["esprit_layers"] = list(opts["esprit_layers"])
+        # slowest keys first for load balance: the peak-picked keys below F#5 (many partials at the treble's high
+        # fixed order), then the inharmonicity-law keys from the bass up, then the top two octaves
+        def cost(n):
+            k = rio.note_key(n)
+            if k >= opts["treble_key"]:
+                return 3.0 if k < 78 else 1.0
+            return 1.5 if k < 50 else 1.0
+        notes = sorted(notes, key=lambda n: (-cost(n), rio.note_key(n)))
         stage_strings(args, notes, opts)
     elif args.stage == "report":
         stage_report(args, notes)

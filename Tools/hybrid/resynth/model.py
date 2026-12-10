@@ -51,9 +51,9 @@ def _empty_modes(n_layers):
 class KeyModel:
     """One anchor key.
 
-    strings: partial (K,) int16, flags (K,) uint8 [bit 0: frequency found in the spectrum], freq (K,) Hz,
-             decay (K,) 1/s, amp (16, 2, K) complex, lifetime (K,) s (expected at layer v10; modes are stored
-             longest first)
+    strings: partial (K,) int16, flags (K,) uint8 [bit 0: frequency found in the spectrum; bit 1: a picked treble
+             line more than 2.5 % off the inharmonicity law], freq (K,) Hz, decay (K,) 1/s, amp (16, 2, K) complex,
+             lifetime (K,) s (expected at layer v10; modes are stored longest first)
     strike:  freq, decay, delay (K,) s, amp (4, 2, K) complex, layers (4,) (filled by B6)
     release: dict of arrays (filled by B11)
     """

@@ -7,22 +7,30 @@ Class S (string partials) analysis for one anchor key, plan section 2.2.
     modes, onsets, info = strings.assemble(res, audio, budget=320)   # -> model.KeyModel.strings, .onset
 
 Steps per anchor:
- 1. Partial frequencies from the loud layers' (v10-v16, both channels) long-window spectrum, guided by
-    f_n = n f0 sqrt(1 + B n^2) with (f0, B) refitted on the peaks found (10 dB above the local median).
- 2. Tracks: each partial is extracted by frequency-domain band selection (flat to 65 % of h, raised-cosine edges) and
-    decimated; half bandwidth h = min(0.45 x distance to the nearer neighbour, max(40 Hz, 6 x decay rate estimated over
-    the first 0.5 s)). The same band operator is applied to every candidate mode in closed form (the DFT of a truncated
-    damped exponential, and its derivative), so modes are fitted against their exact band-limited image: no bias from
-    the band edges, the onset smear or the record end.
+ 0. Input (io.load_key): every layer ends where the recording's fade-out begins (the editor's linear ramp to zero,
+    0.35-9.7 s long depending on the key); inside it a partial looks faster and the noise floor falls.
+ 1. Partial frequencies. Below `treble_key` (A4): from the loud layers' (v10-v16, both channels) long-window
+    spectrum, guided by f_n = n f0 sqrt(1 + B n^2) with (f0, B) refitted on the peaks found (10 dB above the local
+    median). From A4 up (picked_partials): plain peak picking, lines 20 dB above the local median in 20-150 ms and
+    20-500 ms windows (excess averaged over v10-v16), below 16 kHz; lines within max(25 Hz, 0.8 % f) are one group and
+    one band. Picking early keeps the undamped strings' sympathetic ringing (F#6 up), which builds up later, out.
+ 2. Tracks: each partial (or group) is extracted by frequency-domain band selection (flat to 65 % of h, raised-cosine
+    edges) and decimated; half bandwidth h = half the group's width + min(0.45 x distance to the nearer neighbour,
+    max(40 Hz, 6 x decay rate estimated over the first 0.5 s)). The same band operator is applied to every candidate
+    mode in closed form (the DFT of a truncated damped exponential, and its derivative), so modes are fitted against
+    their exact band-limited image: no bias from the band edges, the onset smear or the record end.
  3. Frames and weights: a frame is used when the track's 0.2 s moving average is 6 dB above the track's floor (the
-    smallest 15 %-window median; 20 dB lower if the track still decays at the record end). Weight 1 / (envelope + w0),
-    envelope = 0.2 s running max then mean, w0 = max(floor, layer peak - 75 dB): relative-error weighting (each frame
-    counts in proportion to its error in dB), saturating 75 dB under the note so a fast partial's deep tail cannot
-    outweigh the part that is heard.
+    smallest 15 %-window median; 20 dB lower if the track still decays at the record end; from A4 up not below the
+    floor of the layers whose track did reach the noise, _hybrid_floor). Weight 1 / (envelope + w0), envelope = 0.2 s
+    running max then mean, w0 = max(floor, layer peak - 75 dB): relative-error weighting (each frame counts in
+    proportion to its error in dB), saturating 75 dB under the note so a fast partial's deep tail cannot outweigh the
+    part that is heard.
  4. Poles: ESPRIT on the stacked tracks of layers v6-v16 x 2 channels (each RMS-normalised), in two segments, early
     [20 ms, T_a] and late [T_a, T_floor], T_a = T_floor / 4 within 0.4-2.5 s; in each, a further component (up to 4,
     or 6 for partials 1-8) is kept only if it cuts that segment's weighted error by 30 %. Late poles, plus early poles
-    not already among them, are merged.
+    not already among them, are merged. The whole fit is made twice, the early order chosen on its own and beside the
+    late poles, and the smaller error is kept. From A4 up both segments use ESPRIT order 10 (the lines move 1-2 Hz with
+    velocity, so poles shared by the 16 layers need many components) and elimination decides.
  5. Refinement: variable projection (poles nonlinear and shared over the 32 tracks, amplitudes linear inside, Kaufman's
     analytic Jacobian), scipy least_squares, bounds 0.02-400 1/s and +-h; then backward elimination of a component only
     if removing it costs < 3 % both over all frames and over the early segment (a strong short-lived prompt component
@@ -31,6 +39,7 @@ Steps per anchor:
  6. Pruning to the key's budget (default 320) by the larger relative cost of removing each mode, times the square root
     of its partial's level re the strongest; the pruned partials' amplitudes are re-solved.
  7. Layer onsets in the common frame (io.align_onsets); amplitudes moved there; modes ordered by lifetime at v10.
+    Mode flags: bit 0 the partial's peak was found, bit 1 a picked line more than 2.5 % off the inharmonicity law.
 
 Deterministic: no random numbers (run with single-threaded BLAS for bit-identical results, as build_model.py does).
 """
@@ -59,13 +68,12 @@ DEFAULTS = dict(
     elim_rule=0.03,        # backward elimination: drop a component whose removal costs < 3 %
     budget=320,
     dyn_db=75.0,           # relative weighting saturates this far below the layer's peak (track units)
-    dyn_rel=75.0,          # ... and this far below the strongest partial's envelope at that time (0: off)
-    floor_mode="layer",    # track floors: "layer" (each layer's own), "hybrid" (_hybrid_floor), "shared"
-    floor_k=1.0,           # the floor used for active frames and weights, x the measured one
+    floor_mode="layer",    # track floors: "layer" (each layer's own, _floor) or "hybrid" (_hybrid_floor)
     ridge=1e-7,
     max_nfev=60,
-    # treble (plan 2.2 point 1 from `treble_key` up): plain peak picking instead of the inharmonicity law
-    treble_key=78,         # first key analysed by peak picking (MIDI; 78 = F#5)
+    # treble (plan 2.2 point 1 from `treble_key` up): plain peak picking instead of the inharmonicity law. The plan
+    # said F#5; measured in the gate, A4 and D#5 fall from 0.8 to 0.3 dB with it (C4: 0.31 -> 0.23, at 10x the time)
+    treble_key=69,         # first key analysed by peak picking (MIDI; 69 = A4)
     peak_db=20.0,          # a line is a spectral peak this far above the local median (dB)
     peak_med_hz=150.0,     # half-width of the local median (Hz)
     peak_win=((0.02, 0.15), (0.02, 0.5)),  # windows the struck key's lines are picked in (s): its partials dominate
@@ -76,6 +84,7 @@ DEFAULTS = dict(
     order_fixed_treble=10, # ... or, if > 0, this ESPRIT order in both segments, then refinement and elimination
     floor_mode_treble="hybrid",
     elim_nfev=0,           # refinement steps after each elimination (0: max_nfev)
+    joint_early=True,      # also fit with the early order chosen beside the late segment's poles; keep the better
 )
 
 
@@ -343,28 +352,13 @@ def _hybrid_floor(mag, rate):
     return out
 
 
-def _shared_floor(mag, rate):
-    """Noise floor of a band shared by the layers (the room and the microphones do not change with velocity; the
-    Salamander layers' noise is the same to within 1 dB): per channel, the median of the per-layer floors of the layers
-    that are not still decaying at their end (at least 3), else 20 dB under the smallest per-layer minimum. A layer's
-    own floor would put a track that has not reached the noise 20 dB too low and fit noise. mag: (L, M, C)."""
-    parts = [_floor_parts(m, rate) for m in mag]
-    mins = np.array([p[0] for p in parts])                                  # (L, C)
-    dec = np.array([p[1] for p in parts])
-    out = np.empty(mins.shape[1])
-    for ch in range(mins.shape[1]):
-        nd = ~dec[:, ch]
-        out[ch] = np.median(mins[nd, ch]) if nd.sum() >= 3 else 0.1 * mins[:, ch].min()
-    return np.broadcast_to(out, mins.shape).copy()
-
-
 # ------------------------------------------------------------------------------------------------
 # 3-5. fitting one partial
 
 class PartialFit:
     """Tracks of one partial over all layers and channels, the weights and the fitting machinery."""
 
-    def __init__(self, band, tracks, opts, peak=None, ref=None):
+    def __init__(self, band, tracks, opts, peak=None):
         self.band = band
         self.c = tracks                       # (L, M, 2) complex
         self.opts = opts
@@ -377,13 +371,10 @@ class PartialFit:
         t = band.t
         t0 = max(opts["t0"], 0.0)
         valid = t < band.NT / FS                                            # the zero padding is not data
-        if opts.get("floor_mode") == "shared":
-            floor = _shared_floor(mag[:, valid], rate)                      # (L, C)
-        elif opts.get("floor_mode") == "hybrid":
-            floor = _hybrid_floor(mag[:, valid], rate)
+        if opts.get("floor_mode") == "hybrid":
+            floor = _hybrid_floor(mag[:, valid], rate)                      # (L, C)
         else:
             floor = np.array([_floor(mag[l][valid], rate) for l in range(L)])
-        floor = floor * opts.get("floor_k", 1.0)
         self.env, self.floor = env, floor
         # Active frames: the 0.2 s moving average of |track| is 6 dB above the floor (noise alone stays near its
         # median, so it does not pass; a beat notch may drop out, the frames after it stay in).
@@ -395,21 +386,10 @@ class PartialFit:
                 if len(idx):
                     self.t_end[l, ch] = t[idx[-1]]
         self.active = active
-        # Relative-error weighting, saturating dyn_db below the layer's peak and dyn_rel below the key's strongest
-        # partial at that time (ref, the upper envelope over all partials): the deep tail of a fast partial, far under
-        # what sounds at that moment, must not outweigh the part that is heard (and scored), while a slow partial's
-        # tail keeps its weight as long as it is within dyn_rel of the strongest one (the gate scores a partial frame
-        # within 60 dB of the frame's strongest partial).
-        wf = np.broadcast_to(floor[:, None, :], (L, M, C))
-        if peak is not None:
-            lim = np.broadcast_to((peak * 10 ** (-opts["dyn_db"] / 20))[:, None, :], (L, M, C))
-            if ref is not None and opts["dyn_rel"] > 0:
-                tg, R = ref
-                Rt = np.stack([np.stack([np.interp(t, tg, R[l, :, ch]) for ch in range(C)], axis=-1)
-                               for l in range(L)])
-                lim = np.minimum(lim, Rt * 10 ** (-opts["dyn_rel"] / 20))
-            wf = np.maximum(wf, lim)
-        wfloor = wf
+        # Relative-error weighting, saturating dyn_db below the layer's peak: the deep tail of a fast partial, 80 dB
+        # and more under the note, must not outweigh the part that is heard (and scored).
+        wfloor = floor if peak is None else np.maximum(floor, peak * 10 ** (-opts["dyn_db"] / 20))
+        wfloor = np.broadcast_to(wfloor[:, None, :], (L, M, C))
         self.wfloor = wfloor
         self.w = np.where(active, 1.0 / (env + wfloor + 1e-30), 0.0)
         self.n_active = active.sum(axis=1)                                  # (L, C)
@@ -569,9 +549,22 @@ def fit_partial(pf, n, opts):
 
     Orders are chosen per segment on that segment's own frames; backward elimination drops a component only if it is
     cheap both over all frames and over the early segment, so a strong but short-lived (prompt) component is never
-    traded for the long tail's many frames."""
+    traded for the long tail's many frames. With opts['joint_early'] (not for order_fixed) the fit is also made with
+    the early order chosen beside the late segment's poles, and the result with the smaller error is kept: neither
+    start is better everywhere (F#3: the joint start fixes the first partial, 2.0 -> 0.8 dB in the gate, and loses the
+    fifth, 0.4 -> 6.2 dB)."""
     if pf.n_active.sum() == 0 or pf.n_active.max() < 12:
         return None
+    if opts.get("joint_early") and not opts.get("order_fixed"):
+        a = _fit_partial(pf, n, dict(opts, joint_early=False))
+        b = _fit_partial(pf, n, opts)
+        if a is None or (b is not None and b["err"] < a["err"]):
+            return b
+        return a
+    return _fit_partial(pf, n, opts)
+
+
+def _fit_partial(pf, n, opts):
     kmax = opts["kmax_low"] if n <= opts["n_low"] else opts["kmax"]
     t_floor = float(np.median(pf.t_end[np.array(opts["esprit_layers"]) - 1]))
     ta = float(np.clip(t_floor / 4.0, 0.4, 2.5))
@@ -599,8 +592,19 @@ def fit_partial(pf, n, opts):
             s_, f_ = cands[-1]
             return pf.costs(s_, f_, [win])[0], s_, f_
         kmax = opts["order_fixed"]
-    early = select(pf.esprit_poles(opts["t0"], ta, kmax, layers), W_early)
     late = select(pf.esprit_poles(ta, t_floor, kmax, layers), W_late) if t_floor > ta + 0.5 else None
+    early_c = pf.esprit_poles(opts["t0"], ta, kmax, layers)
+    if opts.get("joint_early") and late is not None and not opts.get("order_fixed"):
+        # the early segment also holds the slow components (a fast partial that dives 50 dB and re-emerges on its
+        # slow string): its order is chosen with the late segment's poles beside it, or the slow part costs every
+        # early candidate alike and the lowest order wins (C2's third partial: -6.9 dB, -14.3 dB joint)
+        early = None
+        for s_, f_ in early_c:
+            c = pf.costs(np.concatenate([late[1], s_]), np.concatenate([late[2], f_]), [W_early])[0]
+            if early is None or c < opts["gain_rule"] * early[0]:
+                early = (c, s_, f_)
+    else:
+        early = select(early_c, W_early)
     if early is None and late is None:
         return None
     s_list, f_list = [], []
@@ -688,7 +692,6 @@ def analyse(audio, opts=None, log=None):
     N = rio.fast_len(NT + int(0.5 * FS))
     X = [sfft.fft(audio.seg[l], N, axis=0) for l in range(len(audio.seg))]
     peak = layer_peaks(audio)
-    ref = reference_envelope(parts, f0, N, NT, X)
     fits = []
     if treble:
         opts = dict(opts, floor_mode=opts["floor_mode_treble"])
@@ -696,7 +699,7 @@ def analyse(audio, opts=None, log=None):
         if treble else opts
     for j, p, band, tr in _bands_for(parts, f0, N, NT, X):
         t1 = time.time()
-        pf = PartialFit(band, tr, opts, peak, ref)
+        pf = PartialFit(band, tr, opts, peak)
         n = p["n"]
         r = fit_partial(pf, n, o)
         if r is None:
@@ -709,21 +712,7 @@ def analyse(audio, opts=None, log=None):
         if log:
             log(f"  {audio.note} n{n:3d} f {p['fc']:8.2f} h {band.h:6.1f} K {len(r['s'])} err {10 * math.log10(r['err'] + 1e-30):6.1f} dB"
                 f" ({time.time() - t1:4.1f} s)")
-    return dict(partials=parts, f0=f0, B=B, fits=fits, N=N, NT=NT, X=X, opts=opts, peak=peak, ref=ref, treble=treble)
-
-
-def reference_envelope(parts, f0, N, NT, X, rate=100.0):
-    """The strongest partial's upper envelope at each time, per layer and channel: (t (T,), R (L, T, C)) on a common
-    grid at `rate` Hz (the max over every partial's band track envelope)."""
-    tg = np.arange(int(NT / FS * rate) + 1) / rate
-    R = None
-    for _, _, band, tr in _bands_for(parts, f0, N, NT, X):
-        L, M, C = tr.shape
-        env = _envelope(np.abs(tr).transpose(1, 0, 2).reshape(M, L * C), band.rate)      # (M, L C)
-        Ei = np.stack([np.interp(tg, band.t, env[:, i]) for i in range(L * C)], axis=-1).reshape(len(tg), L, C)
-        Ei = Ei.transpose(1, 0, 2)
-        R = Ei if R is None else np.maximum(R, Ei)
-    return tg, R
+    return dict(partials=parts, f0=f0, B=B, fits=fits, N=N, NT=NT, X=X, opts=opts, peak=peak, treble=treble)
 
 
 def layer_peaks(audio):
@@ -739,7 +728,7 @@ def resolve_amplitudes(res, keep):
             continue
         band = Band(r["fp"], r["h"], N, NT)
         tr = np.stack([band.extract(Xl) for Xl in X])
-        pf = PartialFit(band, tr, opts, res["peak"], res.get("ref"))
+        pf = PartialFit(band, tr, opts, res["peak"])
         r["s"], r["f"], r["inc"] = r["s"][k], r["f"][k], r["inc"][k]
         r["a"] = pf.amplitudes(r["s"], r["f"])
 
