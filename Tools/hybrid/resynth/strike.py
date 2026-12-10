@@ -52,7 +52,11 @@ Steps per anchor:
     cause of the first-50-ms level misses: the gate's 1 % onset, where S and G switch on, precedes the hammer's strike
     by 1-17 ms (C2: 5-8 ms on every layer, A0 up to 17, C6 v1-v6 7-17), and S is fitted from 20 ms, so its modes (and
     G's) ring at full level before the strike; K has to cancel them there, and the gate's 46 ms band levels cannot see
-    whether it did. Optionally (gcomp_n) the strongest class G poles get build-up companions too (3c).
+    whether it did. The strongest class G poles get build-up companions too (3c, gcomp_n). Measured on A7, A4, C6, C2
+    x v12, v16 (peak and RMS of the first 50 ms vs the recording, both channels): neither 4/8 within +-1.5 dB (worst
+    +3.77, A4); td_weight 1: 6/8 (+2.24); 4: 7/8 (A4 v12 R +1.73); 16 on A4: 2/2 (+1.40); 4 with gcomp_n 16: 8/8
+    (+1.34), the gate's 1/3-octave means unchanged (attack 1.98 -> 1.99, early 2.52 -> 2.54) and A4's attack better
+    (v12 1.78 -> 1.55).
  5. Per channel one LS for the stored layers' amplitudes through the velocity rule (joint_solve: every fitted layer's
     normal equations, combined by its rule weights). Pooled relative removal cost of each candidate (exact for a
     single removal, from the 2S x 2S blocks of the inverse), pruning in rounds of at most prune_share until the budget
@@ -107,11 +111,11 @@ DEFAULTS = dict(
     early_s=0.025,
     prune_share=0.25,
     ridge=1e-7,
-    td_weight=0.0,          # B6 r2: > 0 adds a time-domain LS term on the first td_end s of the waveform (C4 of B6:
+    td_weight=4.0,          # B6 r2: > 0 adds a time-domain LS term on the first td_end s of the waveform (C4 of B6:
                             # the level and peak of the first 50 ms), weighted relative to the band terms (see
                             # BandSystem.set_time_domain)
     td_end=0.050,           # s after the onset (K's clock: + pre)
-    gcomp_n=0,              # B6 r2: > 0 also offers build-up companions of the class G poles that carry the most
+    gcomp_n=16,             # B6 r2: > 0 also offers build-up companions of the class G poles that carry the most
                             # energy in the first td_end s (this many poles; same added decays as `companions`): G
                             # starts at the layer onset (the gate's 1 % crossing), up to 17 ms before the strike
 )

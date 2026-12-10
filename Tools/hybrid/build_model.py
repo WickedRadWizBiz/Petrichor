@@ -418,6 +418,12 @@ def main():
         stage_strike(args, notes, opts)
     elif args.stage == "joint":
         opts = dict(body.DEFAULTS)
+        for o in args.opt:
+            k, v = o.split("=", 1)
+            if k not in opts:
+                sys.exit(f"unknown option {k}")
+            opts[k] = json.loads(v) if isinstance(opts[k], (tuple, list)) else \
+                (v if isinstance(opts[k], str) else type(opts[k])(json.loads(v)))
         stage_joint(args, notes, opts)
 
 
