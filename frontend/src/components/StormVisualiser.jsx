@@ -9,8 +9,6 @@ function readParams() {
     stormDistance: getParamValue("storm_distance"),
     surface: getParamValue("rain_surface"),
     gustLength: getParamValue("gust_length"),
-    rumbleDecay: getParamValue("rumble_decay"),
-    rumbleMix: getParamValue("rumble_mix"),
     turbulence: getParamValue("turbulence"),
   };
 }
@@ -175,7 +173,6 @@ export default function StormVisualiser() {
     let raf = 0;
     let running = false;
     let last = performance.now();
-    let strikeN = 0;
     let frames = 0;
 
     const unsubscribe = subscribeTelemetry((t) => {
@@ -191,9 +188,8 @@ export default function StormVisualiser() {
           key: t.lastStrikeKey,
           velocity: t.lastStrikeVelocity,
           distance: t.lastStrikeDistance,
-          maxDistance: getParamValue("storm_distance"),
         };
-        setStrike({ ...info, n: ++strikeN });
+        setStrike(info);
       }
     });
 
@@ -269,7 +265,7 @@ export default function StormVisualiser() {
       className="relative h-full w-full overflow-hidden rounded-[16px] bg-ink-950"
       style={{ boxShadow: "inset 0 0 0 1px rgba(122,142,166,0.14), 0 18px 40px -24px rgba(0,0,0,0.9)" }}
       role="img"
-      aria-label="Storm visualiser: rain, gusts and lightning driven by the audio engine"
+      aria-label="Storm visualiser: rain, gusts and occasional distant lightning."
     >
       <canvas ref={bgRef} className="absolute inset-0 block" aria-hidden="true" />
       <canvas ref={mistRef} className="absolute inset-0 block h-full w-full" aria-hidden="true" />

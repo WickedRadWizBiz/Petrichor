@@ -3,7 +3,6 @@ import { getParamValue, getTelemetry, playNote, releaseNote, subscribeTelemetry 
 import {
   HIGHEST_KEY,
   LOWEST_KEY,
-  SPEED_OF_SOUND,
   clamp,
   formatDistance,
   isBlackKey,
@@ -82,8 +81,7 @@ export default function Keyboard() {
       return;
     }
     const d = velocityToDistance(hit.velocity, getParamValue("storm_distance"));
-    const delay = d / SPEED_OF_SOUND;
-    el.textContent = `${noteName(hit.midi)} · V ${hit.velocity} · strike ${formatDistance(d)} · thunder after ${delay.toFixed(1)} s`;
+    el.textContent = `${noteName(hit.midi)} · V ${hit.velocity} · strike ${formatDistance(d)}`;
   };
 
   const onPointerDown = (e) => {

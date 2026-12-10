@@ -3,7 +3,7 @@
 
 import { fbm1, fbm3 } from "./noise";
 import { D_MAX, D_MIN, marshallPalmerLambda, sampleDiameter, terminalVelocity } from "./atmos";
-import { clamp, LOWEST_KEY, HIGHEST_KEY } from "../params";
+import { clamp } from "../params";
 
 const smoothstep = (a, b, x) => {
   const t = clamp((x - a) / (b - a), 0, 1);
@@ -18,7 +18,7 @@ export class StormScene {
   /**
    * @param {{ bgCanvas: HTMLCanvasElement, mistCanvas: HTMLCanvasElement, reducedMotion?: boolean }} opts
    * The static sky and the low-resolution gust field live in their own (CSS-stretched) canvases so the
-   * per-frame canvas only carries rain, lightning and rings.
+   * per-frame canvas only carries rain, splashes and lightning.
    */
   constructor({ bgCanvas, mistCanvas, reducedMotion = false }) {
     this.reducedMotion = reducedMotion;
@@ -147,7 +147,7 @@ export class StormScene {
     g.fillStyle = "rgba(160,200,225,0.08)";
     g.fillRect(0, hy, W, 1);
 
-    // Puddles: pale glints that only show when lightning lights the ground.
+    // Puddles: faint pale patches, baked once into the ground at low alpha.
     const p = this.puddleCanvas.getContext("2d");
     p.setTransform(dpr, 0, 0, dpr, 0, 0);
     p.clearRect(0, 0, W, H);
@@ -170,7 +170,7 @@ export class StormScene {
       p.restore();
     }
 
-    // Resting puddles are barely there; lightning makes them glint (drawGround).
+    // Puddles are baked once at 6% alpha.
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.globalAlpha = 0.06;
     g.drawImage(this.puddleCanvas, 0, 0);
@@ -197,7 +197,7 @@ export class StormScene {
       strokes.push({ t: tt, a: 0.45 + r() * 0.5 });
     }
     const bolt = makeBolt(x, topY, x + (r() - 0.5) * W * 0.03, groundY, r);
-    this.bolts.push({ t0: this.t, x, groundY, topY, dim, strokes, bolt, life: 1.6 });
+    this.bolts.push({ t0: this.t, x, groundY, dim, strokes, bolt, life: 1.6 });
     if (this.bolts.length > 3) this.bolts.shift();
   }
 
@@ -240,11 +240,11 @@ export class StormScene {
     this.updateRain(dt, params);
     this.updateSplashes(dt);
 
-    // Ambient lightning: random, seeded, more frequent in strong wind. None under reduced motion.
+    // Ambient lightning: random, seeded, a little more frequent in strong wind (5-20 s apart). None under reduced motion.
     this.bolts = this.bolts.filter((b) => this.t - b.t0 < b.life);
     if (!this.reducedMotion) {
       const windy = smoothstep(3, 14, this.U);
-      this.boltWait -= dt * (1 + 1.5 * windy);
+      this.boltWait -= dt * (1 + 0.2 * windy);
       if (this.boltWait <= 0) {
         this.spawnBolt();
         this.boltWait = 6 + this.rng() * 14;
@@ -481,7 +481,7 @@ export class StormScene {
       }
       if (!any) continue;
       ctx.lineWidth = 0.55 + dRep * 0.42;
-      const alpha = clamp(0.15 + dRep * 0.08, 0.12, 0.46) * 1;
+      const alpha = clamp(0.15 + dRep * 0.08, 0.12, 0.46);
       ctx.strokeStyle = `rgba(150,205,232,${alpha.toFixed(3)})`;
       ctx.stroke();
     }
@@ -489,9 +489,6 @@ export class StormScene {
   }
 
   drawGround(ctx) {
-    const { W, H } = this;
-    const hy = this.horizonY;
-
     // Splash crowns / puddle rings.
     if (this.splashes.length) {
       ctx.globalCompositeOperation = "lighter";
@@ -517,7 +514,7 @@ export class StormScene {
 
   }
 
-  /** Faint glow behind the ridge where a distant bolt lights the cloud base. */
+  /** Faint glow over the distant ridge where a distant bolt lights the cloud base. */
   drawHorizonGlows(ctx) {
     const { W, H } = this;
     ctx.globalCompositeOperation = "lighter";
