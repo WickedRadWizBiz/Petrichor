@@ -17,7 +17,12 @@ Null tests of the engine's Piano I (plan items B8 and B9), the scripted final au
             which the engine never plays; the B6 model has none), K included.
             --classes strings (B8): the strings alone - the engine with PETRICHOR_BODY=off PETRICHOR_STRIKE=off
             against Model.render(body=False).
-            The residual of the first 50 ms after the onset (where K lives) is printed beside it, for information.
+            B19: also every window after the onset - 0-50 ms (where K lives), 50-300 ms, 0.3-1 s and 1 s to the end -
+            must null to <= -40 dB on its own (a whole-render figure hides a loud window beside a long quiet
+            tail), and the engine's peak (recording units) must stay under the recordings' ceiling: the loudest
+            recorded layer's peak of the key's anchor. The default velocities are layer centres and the midpoints
+            between them (the blend), the default keys the 8 gate keys and two keys that are not anchors (G#1 and
+            G#7, beside the soft-layer cases A1 and A7: transposed anchors).
             The hammer's 0..1 ms jitter is an integer-sample delay of the whole note, so the alignment
             absorbs it (no test-only setting is needed).
   Piano II  PetrichorRender --note <key> 90 4 <wav> 1 0 0 (character 1, no resonance, width 0, as the
@@ -25,8 +30,9 @@ Null tests of the engine's Piano I (plan items B8 and B9), the scripted final au
             sample for sample: must be <= -50 dB.
 
     python3 Tools/hybrid/null_test.py [--renderer build-engine/PetrichorRender]
-        [--baseline build-baseline/PetrichorRender] [--model-dir DIR] [--keys A0,C2,F#3,C4,A4,D#5,C6,A7]
-        [--velocities 60,124] [--seconds 4] [--classes full|strings] [--skip-ii]
+        [--baseline build-baseline/PetrichorRender] [--model-dir DIR] [--keys A0,C2,F#3,C4,A4,D#5,C6,A7,G#1,G#7]
+        [--velocities 14,22,33,60,64,104,124] [--seconds 4] [--classes full|strings] [--skip-ii]
+        [--samples DIR]
 
 --model-dir (or $PETRICHOR_MODEL_DIR) is the model the reference renders; it must be the data the engine's
 embedded piano_model.bin was written from. Exit status 0 when every case passes.
@@ -65,10 +71,14 @@ def read_wav(path):
     return v.astype(np.float64) / 8388607.0
 
 
-def residual_db(engine, ref, max_lag, attack=None):
+WINDOWS = ((0.0, 0.05), (0.05, 0.3), (0.3, 1.0), (1.0, None))     # s after the onset (B19 per-window nulls)
+
+
+def residual_db(engine, ref, max_lag, attack=None, onset=None):
     """Best integer alignment of engine against ref (ref[i + lag] ~ engine[i], |lag| <= max_lag) and the
     residual energy ratio over the whole render (both channels) in dB; with attack = (start, length) also the
-    ratio over ref[start:start + length] (None when not asked)."""
+    ratio over ref[start:start + length] (None when not asked); with onset (a sample index of ref) the
+    ratio in each of WINDOWS (a list, as the fourth value)."""
     n = min(len(engine), len(ref))
     a, b = engine[:n].sum(axis=1), ref[:n].sum(axis=1)
     size = 1 << int(np.ceil(np.log2(2 * n)))
@@ -87,7 +97,17 @@ def residual_db(engine, ref, max_lag, attack=None):
     if attack is not None:
         a0, a1 = attack[0], min(n, attack[0] + attack[1])
         att = 10 * np.log10(max(np.sum((shifted[a0:a1] - ref[a0:a1]) ** 2), 1e-300) / max(np.sum(ref[a0:a1] ** 2), 1e-300))
-    return 10 * np.log10(max(err, 1e-300) / max(sig, 1e-300)), lag, att
+    total = 10 * np.log10(max(err, 1e-300) / max(sig, 1e-300))
+    if onset is None:
+        return total, lag, att
+    wins = []
+    for t0, t1 in WINDOWS:
+        a0 = min(n, onset + int(round(t0 * 48000)))
+        a1 = n if t1 is None else min(n, onset + int(round(t1 * 48000)))
+        e = np.sum((shifted[a0:a1] - ref[a0:a1]) ** 2)
+        r = np.sum(ref[a0:a1] ** 2)
+        wins.append(10 * np.log10(max(e, 1e-300) / max(r, 1e-300)) if a1 > a0 else -300.0)
+    return total, lag, att, wins
 
 
 def run(cmd, env=None):
@@ -106,8 +126,10 @@ def main():
     ap.add_argument("--renderer", default=os.path.join(ROOT, "build-engine", "PetrichorRender"))
     ap.add_argument("--baseline", default=os.path.join(ROOT, "build-baseline", "PetrichorRender"))
     ap.add_argument("--model-dir", default=os.environ.get("PETRICHOR_MODEL_DIR"))
-    ap.add_argument("--keys", default="A0,C2,F#3,C4,A4,D#5,C6,A7")   # the 8 gate keys
-    ap.add_argument("--velocities", default="60,124")
+    ap.add_argument("--keys", default="A0,C2,F#3,C4,A4,D#5,C6,A7,G#1,G#7")   # the 8 gate keys, two off-anchor keys
+    ap.add_argument("--velocities", default="14,22,33,60,64,104,124")      # centres and blend midpoints
+    ap.add_argument("--samples", default="/home/user/sfzinstruments/salamandergrandpiano/Samples",
+                    help="the recordings (the peak ceiling)")
     ap.add_argument("--seconds", type=float, default=4.0)
     ap.add_argument("--ii-keys", default="33,48,60,72,84,96")
     ap.add_argument("--skip-ii", action="store_true", help="Piano I only")
@@ -116,7 +138,20 @@ def main():
     args = ap.parse_args()
 
     sys.path.insert(0, HERE)
+    from resynth import io as rio
     from resynth import model as mdl
+    ceilings = {}
+
+    def ceiling(key):
+        """The loudest recorded layer's peak of the key's anchor (recording units)."""
+        if key not in ceilings:
+            anchors = {rio.note_key(n): n for n in rio.anchor_notes()}
+            note = anchors[min(anchors, key=lambda a: (abs(a - key), a))]
+            audio = rio.load_key(args.samples, note, seconds=1.0)
+            lv = [float(np.mean((0.5 * (x[:24000, 0] + x[:24000, 1])) ** 2)) for x in audio.seg]
+            x, _ = rio.load_layer(args.samples, note, int(np.argmax(lv)) + 1)
+            ceilings[key] = float(np.abs(x).max())
+        return ceilings[key]
     model_dir = args.model_dir or os.path.join(ROOT, "build-analysis", "model")
     master_db = -12.0
     gain_db = float(subprocess.run([args.renderer, "--model-gain"], check=True, capture_output=True, text=True).stdout)
@@ -153,12 +188,14 @@ def main():
                 if np.any(e[:pre] != 0.0):
                     print(f"  {name:>3}: the {pre}-sample lead-in is not silent  FAIL")
                     ok = False
-                db, lag, att = residual_db(e[pre:] / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)))
-                worst = max(worst, db)
-                good = db <= -40.0
+                db, lag, att, wins = residual_db(e[pre:] / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)), on)
+                peak, ceil = float(np.abs(e[pre:] / gain).max()), ceiling(key)
+                worst = max(worst, db, max(wins))
+                good = db <= -40.0 and max(wins) <= -40.0 and peak <= ceil
                 ok &= good
-                print(f"  {name:>3} (key {key:3d}) V={vel:3d}: residual {db:7.1f} dB  (first 50 ms {att:6.1f} dB, "
-                      f"lag {lag} samples)  {'ok' if good else 'FAIL'}")
+                print(f"  {name:>3} (key {key:3d}) V={vel:3d}: residual {db:7.1f} dB, windows "
+                      + " ".join(f"{w:6.1f}" for w in wins) + f" dB, peak {peak:.3f} (ceiling {ceil:.3f}), "
+                      f"lag {lag} samples  {'ok' if good else 'FAIL'}", flush=True)
         print(f"  worst {worst:.1f} dB")
 
         if not args.skip_ii:
