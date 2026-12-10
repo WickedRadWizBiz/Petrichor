@@ -9,8 +9,9 @@ Lists every section with its size and record count, and FAILS when
      is missing;
   2. any section looks like a time series. The rule: every section is a table of parameter records whose counts are
      bounded by the plan's budgets (modes per key: strings <= 512, strike <= 128; global poles <= 2048; release
-     and pedal entries <= 4096), the payload length must equal exactly what its records account for (STRG and GLOB
-     are accounted record by record; no free
+     keys and pedal tables <= 4096; release atoms per key <= 512 and local modes <= 16; pedal modes <= 256 down, 96 up),
+     the payload length must equal exactly what its records account for (STRG, GLOB, STRK, RELS and PEDL are
+     accounted record by record; no free
      byte or sample arrays), and no per-key array may be longer than a mode table can be (512 entries). A waveform
      excerpt of even 0.05 s (2400 samples at 48 kHz) cannot pass: it exceeds every count above and has no record
      to belong to. In addition the total byte count per anchor x layer must stay under 2 % of the samples of
@@ -28,8 +29,9 @@ sys.path.insert(0, os.path.join(HERE, "resynth"))
 import blob as B  # noqa: E402
 
 LIMIT_BYTES = 4 * 1024 * 1024
-BUDGET = dict(strings=512, strike=128, global_poles=2048, other=4096)
+BUDGET = dict(strings=512, strike=128, global_poles=2048, other=4096, local=16, pedal={0: 256, 1: 96})
 FS = 48000
+REL_SECONDS = 0.456                     # every rel<n> recording
 
 
 def main():
@@ -106,6 +108,34 @@ def main():
                 fails.append(f"STRK: KEYS strike counts add to {sum(kcounts)}, the section says {cnt}")
             if max(kcounts) > BUDGET["strike"]:
                 fails.append(f"STRK: an anchor holds {max(kcounts)} modes, above the {BUDGET['strike']} limit")
+        if t == "RELS" and cnt > 0:
+            try:
+                r = B.decode_rels(sec[t])                   # raises unless the length is exactly its records
+            except (ValueError, struct.error) as e:
+                fails.append(f"RELS: {e}")
+                continue
+            atoms = [len(k["atoms"]) for k in r["keys"]]
+            local = [len(k["local"]) for k in r["keys"]]
+            print(f"  RELS: {cnt} keys from {r['first_key']}, first undamped {r['first_undamped']}, damper "
+                  f"{min(k['damp_lo'] for k in r['keys'][:r['first_undamped'] - r['first_key']]):.1f}"
+                  f"-{max(k['damp_lo'] for k in r['keys']):.1f} /s; release atoms per key max {max(atoms)} "
+                  f"(total {sum(atoms)}), local modes per key max {max(local)}")
+            if cnt > 128 or max(atoms) > BUDGET["strings"] or max(local) > BUDGET["local"]:
+                fails.append(f"RELS: a key holds more than {BUDGET['strings']} atoms or {BUDGET['local']} local modes")
+            rel_bytes = max(atoms) * B.RELS_ATOM_RECORD + max(local) * B.RELS_LOCAL_RECORD
+            print(f"  RELS: largest key table {rel_bytes} bytes against its release recording's "
+                  f"{int(REL_SECONDS * FS * 2 * 2)} (0.456 s, 16-bit stereo): {rel_bytes / (REL_SECONDS * FS * 4):.1%}")
+        if t == "PEDL" and cnt > 0:
+            try:
+                pd = B.decode_pedl(sec[t])
+            except (ValueError, struct.error) as e:
+                fails.append(f"PEDL: {e}")
+                continue
+            sizes = [(tb["kind"], len(tb["modes"])) for tb in pd["tables"]]
+            print("  PEDL: " + ", ".join(f"{'down' if k == 0 else 'up'} {n} modes" for k, n in sizes))
+            if cnt > 8 or any(n > BUDGET["pedal"][k] for k, n in sizes if k in BUDGET["pedal"]) \
+                    or any(k not in BUDGET["pedal"] for k, _n in sizes):
+                fails.append("PEDL: a table exceeds its mode budget (down 256, up 96) or has an unknown kind")
     # META: source seconds
     m = sec["META"]
     nc = struct.unpack_from("<I", m, 0)[0]
