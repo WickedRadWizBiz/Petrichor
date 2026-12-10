@@ -123,6 +123,7 @@ def main():
     ap.add_argument("renderer")
     ap.add_argument("--json")
     ap.add_argument("--character", type=float, default=0.0)
+    ap.add_argument("--resonance", type=float, default=0.0, help="sympathetic strings (0 = off, as in the audit)")
     args = ap.parse_args()
 
     rows = []
@@ -141,7 +142,7 @@ def main():
                     floors.append(np.percentile(F, 5, axis=1))
                 rec = full[: int(seconds * FS)]
                 out = os.path.join(tmp, "n.wav")
-                subprocess.run([args.renderer, "--note", str(key), str(velocity), str(seconds + 0.1), out, str(args.character)], check=True)
+                subprocess.run([args.renderer, "--note", str(key), str(velocity), str(seconds + 0.1), out, str(args.character), str(args.resonance)], check=True)
                 syn, _ = sf.read(out, dtype="float64", always_2d=True)
                 syn = trimmed(syn)[: len(rec)]
                 rec = rec[: len(syn)]
