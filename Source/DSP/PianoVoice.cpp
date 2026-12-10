@@ -995,11 +995,9 @@ float PianoVoice::thunderKeyWeight (int midiKey) noexcept
 
 float PianoVoice::rumbleKeyGain (int midiKey) noexcept
 {
-    // Nothing from middle C up (renders are bit-identical with the rumble on or off); below, a gentle lean
-    // toward A0, 0.75 + 0.25 w (-2.4 dB at A3). The full weight w would put A3's rumble some 60 dB under its
-    // note, where it does nothing at all.
-    const float w = thunderKeyWeight (midiKey);
-    return w > 0.0f ? 0.75f + 0.25f * w : 0.0f;
+    // Nothing from middle C up (renders are bit-identical with the rumble on or off); below, it grows with
+    // thunder's register, w = thunderKeyWeight: strongest at A0, -33 dB at A3, where it is all but gone.
+    return thunderKeyWeight (midiKey);
 }
 
 //==============================================================================
