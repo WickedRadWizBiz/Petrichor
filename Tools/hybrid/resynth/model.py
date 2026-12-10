@@ -1,0 +1,227 @@
+"""
+The in-memory Piano I model and its intermediate on-disk format (plan sections 2.1, 2.5, 2.8).
+
+    from resynth import model
+    m = model.Model.load("build-analysis/model")       # every anchor found there
+    y = m.render(key=60, velocity=92, seconds=5.0)       # (n, 2) float64 at 48 kHz, strings only for now
+
+Every sound is x_ch(t) = Re sum_i A_ch,i exp((-s_i + j 2 pi f_i) t) for t >= t_on, in four classes:
+
+    S strings   per anchor: poles shared by its 16 layers and 2 channels; complex amplitudes per layer and channel
+    G global    poles shared by every key (body, case, room, undamped strings); amplitudes per anchor (B5)
+    K strike    per anchor: poles, onset delay per mode, amplitudes at 4 layers (B6)
+    R release   damper rates, release and pedal modes (B11)
+
+Time base: the common onset frame of the anchor. Layer l's own onset (the gate's 1 % rule) lies at `onset[l]`
+seconds in that frame; its modes are silent before it. Amplitudes are absolute (recording units), not normalised.
+
+On disk (directory, default build-analysis/model):
+    manifest.json        format version, provenance, the list of anchors, which classes are present
+    <note>.npz           one anchor: meta (JSON string), strings s_*, strike k_*, release r_* arrays
+    global.npz           class G (when present)
+Writing the engine blob from this is B7's job (Tools/hybrid/resynth/blob.py).
+
+Velocity (plan 2.5): layer centres are the gate's integer layer velocities (io.layer_centre_velocity). Between two
+centres each mode's log-magnitude is linear in velocity and its phase moves by the shortest arc, per channel; at a
+centre the layer's own fit is returned exactly; below layer 1, layer 1 scaled by v / v1 (20 log10 rule); above layer
+16, layer 16. The onset time is interpolated linearly.
+
+Unsampled keys: the nearest anchor in the model (ties to the lower one, as the SFZ zones), transposed by d semitones:
+frequency and decay rate x 2^(d / 12), as resampling does.
+"""
+
+import json
+import math
+import os
+
+import numpy as np
+
+from . import io as rio
+
+FS = rio.FS
+FORMAT_VERSION = 1
+LAYERS = 16
+CENTRES = np.array([rio.layer_centre_velocity(l) for l in range(1, LAYERS + 1)], float)
+
+
+def _empty_modes(n_layers):
+    return dict(freq=np.zeros(0), decay=np.zeros(0), amp=np.zeros((n_layers, 2, 0), complex))
+
+
+class KeyModel:
+    """One anchor key.
+
+    strings: partial (K,) int16, flags (K,) uint8 [bit 0: frequency found in the spectrum], freq (K,) Hz,
+             decay (K,) 1/s, amp (16, 2, K) complex, lifetime (K,) s (expected at layer v10; modes are stored
+             longest first)
+    strike:  freq, decay, delay (K,) s, amp (4, 2, K) complex, layers (4,) (filled by B6)
+    release: dict of arrays (filled by B11)
+    """
+
+    def __init__(self, note, key=None):
+        self.note = note
+        self.key = rio.note_key(note) if key is None else key
+        self.meta = dict(note=note, key=self.key)
+        self.onset = np.zeros(LAYERS)
+        self.strings = dict(partial=np.zeros(0, np.int16), flags=np.zeros(0, np.uint8), lifetime=np.zeros(0),
+                            **_empty_modes(LAYERS))
+        self.strike = dict(delay=np.zeros(0), layers=np.array([4, 8, 12, 16]), **_empty_modes(4))
+        self.release = {}
+
+    # --- persistence
+    def save(self, path):
+        arrays = {"onset": self.onset, "meta": np.array(json.dumps(self.meta))}
+        for prefix, d in (("s_", self.strings), ("k_", self.strike), ("r_", self.release)):
+            for k, v in d.items():
+                arrays[prefix + k] = np.asarray(v)
+        tmp = path + ".tmp.npz"
+        np.savez_compressed(tmp, **arrays)
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path):
+        z = np.load(path, allow_pickle=False)
+        meta = json.loads(str(z["meta"]))
+        m = cls(meta["note"], meta["key"])
+        m.meta = meta
+        m.onset = z["onset"]
+        for prefix, d in (("s_", m.strings), ("k_", m.strike), ("r_", m.release)):
+            for name in z.files:
+                if name.startswith(prefix):
+                    d[name[len(prefix):]] = z[name]
+        return m
+
+    # --- velocity
+    def layer_weights(self, velocity):
+        """[(layer index, weight, scale)] for a MIDI velocity: one or two layers (see module doc)."""
+        v = float(velocity)
+        if v <= CENTRES[0]:
+            return [(0, 1.0, max(v, 1e-3) / CENTRES[0])]
+        if v >= CENTRES[-1]:
+            return [(LAYERS - 1, 1.0, 1.0)]
+        j = int(np.searchsorted(CENTRES, v, side="right")) - 1
+        if v == CENTRES[j]:
+            return [(j, 1.0, 1.0)]
+        a = (v - CENTRES[j]) / (CENTRES[j + 1] - CENTRES[j])
+        return [(j, 1.0 - a, 1.0), (j + 1, a, 1.0)]
+
+    def amplitudes_at(self, amp, velocity):
+        """(2, K) complex amplitudes at `velocity` from a (16, 2, K) table, and the onset time (s)."""
+        w = self.layer_weights(velocity)
+        if len(w) == 1:
+            j, _, scale = w[0]
+            return amp[j] * scale, float(self.onset[j])
+        (j0, w0, _), (j1, a, _) = w
+        A0, A1 = amp[j0], amp[j1]
+        m0, m1 = np.abs(A0), np.abs(A1)
+        lm = (1 - a) * np.log(np.maximum(m0, 1e-300)) + a * np.log(np.maximum(m1, 1e-300))
+        dphi = np.angle(A1 * np.conj(A0))                     # shortest arc, in (-pi, pi]
+        ph = np.angle(A0) + a * dphi
+        out = np.exp(lm) * np.exp(1j * ph)
+        out[(m0 == 0) & (m1 == 0)] = 0
+        return out, float((1 - a) * self.onset[j0] + a * self.onset[j1])
+
+    def string_modes(self, velocity, semitones=0.0):
+        """(freq, decay, amp (2, K), onset) of the string modes at a velocity, transposed by `semitones`."""
+        r = 2.0 ** (semitones / 12.0)
+        amp, onset = self.amplitudes_at(self.strings["amp"], velocity)
+        return self.strings["freq"] * r, self.strings["decay"] * r, amp, onset
+
+
+class Model:
+    """All anchors (and later the global classes)."""
+
+    def __init__(self):
+        self.keys = {}          # midi key -> KeyModel
+        self.global_modes = None
+        self.manifest = dict(format=FORMAT_VERSION)
+
+    @classmethod
+    def load(cls, directory):
+        m = cls()
+        man = os.path.join(directory, "manifest.json")
+        if os.path.exists(man):
+            with open(man) as f:
+                m.manifest = json.load(f)
+        for name in sorted(os.listdir(directory)):
+            if name.endswith(".npz") and name != "global.npz" and not name.endswith(".tmp.npz"):
+                km = KeyModel.load(os.path.join(directory, name))
+                m.keys[km.key] = km
+        g = os.path.join(directory, "global.npz")
+        if os.path.exists(g):
+            m.global_modes = dict(np.load(g, allow_pickle=False))
+        return m
+
+    def save_manifest(self, directory, extra=None):
+        os.makedirs(directory, exist_ok=True)
+        man = dict(self.manifest)
+        man.update(extra or {})
+        man["anchors"] = sorted(km.note for km in self.keys.values())
+        with open(os.path.join(directory, "manifest.json"), "w") as f:
+            json.dump(man, f, indent=1, sort_keys=True)
+
+    def anchor_for(self, key):
+        """Nearest anchor present (ties to the lower key) and the transposition in semitones."""
+        if not self.keys:
+            raise RuntimeError("empty model")
+        ks = np.array(sorted(self.keys))
+        d = np.abs(ks - key)
+        a = int(ks[np.argmin(d)])
+        return self.keys[a], key - a
+
+    def render(self, key, velocity, seconds, pre=0.010):
+        """Strings-only stereo render (n, 2): the common onset frame's t = 0 at `pre` seconds."""
+        km, d = self.anchor_for(int(key))
+        f, s, A, onset = km.string_modes(velocity, d)
+        n = int(round(seconds * FS))
+        return synth(f, s, A, n, t_start=onset, t0=pre)
+
+
+def synth(freq, decay, amp, n, t_start=0.0, t0=0.0, block=4096):
+    """sum_i Re(amp[ch, i] exp((-s_i + j 2 pi f_i) t)) for t >= t_start; output sample m is time t = m / FS - t0.
+
+    amp: (2, K) complex. Returns (n, 2) float64."""
+    y = np.zeros((n, 2))
+    K = len(freq)
+    if K == 0 or n == 0:
+        return y
+    lam = -np.asarray(decay, float) + 2j * np.pi * np.asarray(freq, float)
+    m0 = int(math.ceil((t_start + t0) * FS - 1e-9))         # first sample at or after t_start
+    m0 = max(m0, 0)
+    if m0 >= n:
+        return y
+    tb = np.arange(block) / FS
+    E = np.exp(np.outer(lam, tb))                              # (K, block)
+    A = np.asarray(amp, complex)
+    for a in range(m0, n, block):
+        b = min(n, a + block)
+        ta = a / FS - t0
+        state = A * np.exp(lam * ta)[None, :]                  # (2, K)
+        y[a:b] = np.real(state @ E[:, : b - a]).T
+    return y
+
+
+def lifetime(decay, amp_ref, floor_db=-60.0):
+    """Expected lifetime (s): time until each mode falls `floor_db` below the strongest mode's start amplitude."""
+    a = np.abs(amp_ref)
+    ref = a.max() if a.size else 1.0
+    lvl = 20 * np.log10(np.maximum(a, 1e-300) / ref) - floor_db
+    return np.maximum(lvl, 0.0) / (8.686 * np.maximum(decay, 1e-9))
+
+
+def write_wav24(path, y):
+    """Stereo 24-bit PCM WAV, exactly as Tools/WavWriter.h writes it (clip to [-1, 1], lrint(x * 8388607))."""
+    import struct
+    y = np.clip(np.asarray(y, np.float32), -1.0, 1.0)
+    v = np.rint(y.astype(np.float32) * np.float32(8388607.0)).astype(np.int32)
+    frames = v.shape[0]
+    b = np.empty((frames, 2, 3), np.uint8)
+    b[..., 0] = v & 0xFF
+    b[..., 1] = (v >> 8) & 0xFF
+    b[..., 2] = (v >> 16) & 0xFF
+    data = b.tobytes()
+    hdr = b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE" + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 2, FS, FS * 6, 6, 24) \
+        + b"data" + struct.pack("<I", len(data))
+    with open(path, "wb") as f:
+        f.write(hdr)
+        f.write(data)
