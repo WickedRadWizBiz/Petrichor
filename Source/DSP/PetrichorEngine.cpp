@@ -60,8 +60,8 @@ StrikeSettings PetrichorEngine::makeStrikeSettings() const noexcept
     s.absorption     = params.airAbsorption;
     s.crackLevel     = params.crackLevel;
     s.multipath      = 0.67f * params.crackLevel; // the hammer's soft re-contacts belong to the strike
-    s.rollDepth      = params.rumbleMix;          // the thunder's roll through the low strings
-    s.rollSeconds    = params.rumbleDecayS;
+    s.rumbleLevel    = params.rumbleMix;          // reserved for the rumble aftertouch (B10); inert until then
+    s.rumbleSeconds  = params.rumbleDecayS;       // likewise (B10)
     s.character      = params.character;
     s.softPedal      = softPedal;
     return s;

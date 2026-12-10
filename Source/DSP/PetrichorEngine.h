@@ -25,8 +25,8 @@ struct EngineParams
     float stormDistanceM = 600.0f;  // distance of a velocity-1 strike
     float crackLevel     = 0.3f;    // 0..1, broadband crack in the hammer force
     float airAbsorption  = 0.35f;   // 0..1, scales alpha(f) applied to the strike
-    float rumbleMix      = 0.5f;    // 0..1, the thunder rolling through the low strings (and the hammer's re-contacts)
-    float rumbleDecayS   = 3.5f;    // how long the thunder rolls (s)
+    float rumbleMix      = 0.5f;    // 0..1, rumble aftertouch level (reserved: inert until it lands)
+    float rumbleDecayS   = 3.5f;    // rumble aftertouch decay (s) (reserved: inert until it lands)
 
     // Wind (Kolmogorov / Strouhal)
     float windSpeedMs    = 8.0f;    // 0..30

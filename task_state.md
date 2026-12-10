@@ -49,5 +49,10 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - Re-measured with the combs on (resonance 0.5): all 15.66 dB, partials 7.13, spread 4.7 (audit file). Combs barely help.
 - Classes: B1 code, normal, script (no model judge; director verifies). B2 code, normal, script (tests; director verifies).
 
+- B2 round 1 (Sonnet 5.5 medium): done. Director verified: build clean, 69 checks 0 failures, no roll names left,
+  test change replaces only the removed behaviour (bit-identical renders with rumble controls 0 / 0.5 / 1 and decays
+  0.5 / 3.5 / 12 on keys 21-72; pitch independent of rumble, no sag). Calibrate unchanged (builder's before/after).
+  Note: the builder ran git stash/pop mid-run; B1's files survived (checked).
+
 ## Next action
-- B1 (Sonnet 5.5 medium) and B2 (Sonnet 5.5 medium) in parallel; then B3 (Opus 5.5 high).
+- B1 still running; then B3 (Opus 5.5 high).

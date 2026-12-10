@@ -77,7 +77,6 @@ void PianoVoice::prepare (double sampleRate, uint32_t seed)
 {
     fs = (float) sampleRate;
     PianoHybrid::instance(); // parse the measured tables here, never on the audio thread
-    bodyNoiseScale = std::sqrt (fs / 48000.0f); // keep the rumble's level independent of fs
     rng.setSeed (seed);
     lfo.reset (seed * 2654435761u + 17u);
     // Room for the slowest felt pulse (~60 ms) plus 1 ms jitter, the 40 ms multipath span and a tail.
@@ -95,10 +94,7 @@ void PianoVoice::prepare (double sampleRate, uint32_t seed)
     active = damping = stealing = false;
     thump = Thump{};
     residual = Residual{};
-    roll = ThunderRoll{};
-    body.reset();
-    bodyGain = bodyStep = thunderNow = 0.0f;
-    thunderMakeup = windSwell = 1.0f;
+    windSwell = 1.0f;
     currentRatio = 1.0f;
     hissAmp = 0.0f;
     energy = level = 0.0f;
@@ -123,9 +119,7 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
         swellStep = 0.0f;
         level = 0.0f;
         hissAmp = 0.0f;
-        thunderMakeup = windSwell = 1.0f;
-        bodyGain = bodyStep = 0.0f;
-        body.reset();
+        windSwell = 1.0f;
     }
 
     key = midiKey;
@@ -141,7 +135,6 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
     strikeDistance   = atmos::velocityToDistance (midiVelocity, s.maxDistanceM);
     distanceFraction = clampf ((127.0f - midiVelocity) / 126.0f, 0.0f, 1.0f);
     const float absorbingDistance = strikeDistance * clampf (s.absorption, 0.0f, 1.0f);
-    const float d = distanceFraction;
 
     //==========================================================================
     // String. I <-> II: the measured grand (I) morphs, partial by partial, into a Rhodes-style tine (II).
@@ -402,12 +395,12 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
     // A re-struck string keeps its wind weighting (same key, same partials): no click.
     if (continuing && previousCentre >= 0.0f)
     {
-        updateWeights (previousCentre, previousEmphasis, previousTilt, lastThunderHz);
+        updateWeights (previousCentre, previousEmphasis, previousTilt);
     }
     else
     {
         lastCentre = lastEmphasis = -1.0f;
-        lastTilt = lastThunderHz = 0.0f;
+        lastTilt = 0.0f;
     }
 
     //==========================================================================
@@ -452,29 +445,6 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
         thump.active = knock > 0.0f;
     }
 
-    //==========================================================================
-    // The thunder rolls through the low strings: a clap right after the strike, then a few
-    // irregular swells over the roll time - longer and darker for a distant strike.
-    roll = ThunderRoll{};
-    roll.depth = clampf (1.6f * thunderKeyWeight (k) * clampf (s.rollDepth, 0.0f, 1.0f) * (0.6f + 0.4f * d), 0.0f, 1.0f);
-    if (roll.depth > 0.0f)
-    {
-        const float rollTime = std::max (s.rollSeconds, 0.3f) * (0.5f + 0.5f * d);
-        roll.count = 2 + (int) (rng.uniform() * 3.0f); // 2..4 swells
-        float t = 0.03f + 0.07f * rng.uniform();
-        for (int i = 0; i < roll.count; ++i)
-        {
-            roll.time[i] = t;
-            roll.width[i] = (0.12f + 0.25f * rng.uniform()) * (0.7f + 0.3f * d);
-            roll.height[i] = (i == 0 ? 1.0f : (0.55f + 0.45f * rng.uniform()) * std::exp (-0.5f * t / rollTime));
-            t += rollTime / (float) roll.count * (0.6f + 0.8f * rng.uniform());
-        }
-    }
-    thunderNow = 0.0f;
-    // The body's rumble sits in thunder's register, under the note.
-    body.set (55.0f + 35.0f * kNorm, 0.9f, fs);
-    bodyRef = std::sqrt (strikeEnergy);
-
     // II's own balance: a tine's bass lives in its fundamental, and its treble is a near-sine at
     // 2-4 kHz where the ear is most sensitive - level-matched by meter it sounds piercing, so the
     // top is trimmed by ear (about the ISO 226 equal-loudness difference) rather than by RMS.
@@ -499,7 +469,7 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
 
 float PianoVoice::thunderKeyWeight (int midiKey) noexcept
 {
-    // Nothing from middle C up; below it the roll grows toward A0, where the note's partials sit in
+    // Nothing from middle C up; below it the weight grows toward A0, where the note's partials sit in
     // thunder's own register (rumble energy peaks around 50-150 Hz).
     const float below = clampf ((60.0f - (float) midiKey) / 39.0f, 0.0f, 1.0f);
     return std::pow (below, 1.5f);
@@ -618,8 +588,6 @@ void PianoVoice::kill() noexcept
     active = damping = stealing = false;
     thump = Thump{};
     residual = Residual{};
-    roll = ThunderRoll{};
-    bodyGain = bodyStep = thunderNow = 0.0f;
     currentRatio = 1.0f;
     hissAmp = referenceEnergy = 0.0f;
     energy = level = 0.0f;
@@ -665,16 +633,12 @@ void PianoVoice::applyPitchRatio (float ratio) noexcept
     currentRatio = ratio;
 }
 
-void PianoVoice::updateWeights (float centreHz, float emphasis, float tilt, float thunderHz) noexcept
+void PianoVoice::updateWeights (float centreHz, float emphasis, float tilt) noexcept
 {
     constexpr float q = 1.6f;
     const float makeup = 1.0f / (1.0f + 0.3f * emphasis);
     const float centre = std::max (centreHz, 1.0f);
-    const bool thunder = thunderHz > 0.0f;
 
-    // The thunder's low-pass is loudness-compensated against what the string holds right now, so
-    // it changes the colour and barely the level (the makeup restores 90 % of what it takes).
-    float open = 0.0f, filtered = 0.0f;
     for (int i = 0; i < numModes; ++i)
     {
         if (modeHz[i] <= 0.0f)
@@ -684,25 +648,11 @@ void PianoVoice::updateWeights (float centreHz, float emphasis, float tilt, floa
         }
         const float brightness = tilt == 0.0f ? 1.0f : std::exp2 (tilt * octaves[i]);
         const float w = (1.0f + emphasis * bandPassMagnitude (modeHz[i], centre, q)) * makeup * brightness;
-        if (thunder)
-        {
-            const float r2 = (modeHz[i] / thunderHz) * (modeHz[i] / thunderHz);
-            const float lp = 1.0f / std::sqrt (1.0f + r2 * r2); // two poles: 12 dB per octave
-            const float e = (re[i] * re[i] + im[i] * im[i]) * w * w;
-            open += e;
-            filtered += e * lp * lp;
-            weight[i] = w * lp;
-        }
-        else
-        {
-            weight[i] = w;
-        }
+        weight[i] = w;
     }
-    thunderMakeup = (thunder && filtered > 1.0e-20f) ? clampf (std::pow (open / filtered, 0.45f), 1.0f, 4.0f) : 1.0f;
     lastCentre = centreHz;
     lastEmphasis = emphasis;
     lastTilt = tilt;
-    lastThunderHz = thunderHz;
 }
 
 void PianoVoice::trimSilentModes() noexcept
@@ -771,27 +721,7 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
     const float pitchDepth = fuse * clampf (ws.pitch, 0.0f, 1.0f) * 0.06f * clampf (wind.meanSpeed / 8.0f, 0.0f, 2.0f);
     const float glide = 1.0f + glideDepth * std::exp (-timeSinceStrike / 0.07f);
 
-    //==========================================================================
-    // Thunder rolling through the low strings: each swell r(t) = sum a_k (u/tau_k) e^(1 - u/tau_k),
-    // u = t - t_k, sweeps a two-pole low-pass from 6 octaves above the fundamental (open) down
-    // toward 2.8 f1 at full depth - for the lowest keys, thunder's own register - and lowers the
-    // pitch by up to 8 cents. Colour first; level only through the 10 % the loudness makeup leaves
-    // and a slight swell.
-    float rollNow = 0.0f;
-    for (int i = 0; i < roll.count; ++i)
-    {
-        const float u = timeSinceStrike - roll.time[i];
-        if (u > 0.0f)
-        {
-            const float x = u / roll.width[i];
-            rollNow += roll.height[i] * x * std::exp (1.0f - x);
-        }
-    }
-    thunderNow = clampf (roll.depth * std::min (rollNow, 1.2f), 0.0f, 1.0f);
-    const float thunderHz = thunderNow > 0.002f ? fundamentalHz * std::exp2 (6.0f - 4.5f * thunderNow) : 0.0f;
-    const float thunderPitch = std::exp2 (-8.0f * thunderNow / 1200.0f);
-
-    const float ratio = std::exp (pitchDepth * lnLocal) * glide * thunderPitch;
+    const float ratio = std::exp (pitchDepth * lnLocal) * glide;
 
     if (std::abs (ratio - currentRatio) > 1.0e-7f)
         applyPitchRatio (ratio);
@@ -805,19 +735,13 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
     const float emphasis = timbre * 1.4f * std::min (strength, 1.0f) * (0.6f + 0.4f * wind.gustFactor);
     const float tilt = clampf (fuse * timbre * 1.5f * lnLocal, -0.6f, 0.6f);
 
-    // While the thunder rolls the weights follow it (and its makeup follows the string) every tick.
     if (lastCentre < 0.0f || std::abs (centre - lastCentre) > 0.004f * lastCentre
-        || std::abs (emphasis - lastEmphasis) > 0.01f || std::abs (tilt - lastTilt) > 0.005f
-        || thunderHz > 0.0f || lastThunderHz > 0.0f)
-        updateWeights (centre, emphasis, tilt, thunderHz);
+        || std::abs (emphasis - lastEmphasis) > 0.01f || std::abs (tilt - lastTilt) > 0.005f)
+        updateWeights (centre, emphasis, tilt);
 
     windSwell = 1.0f + 0.15f * timbre * std::min (strength, 1.0f) * clampf (sweep, -1.5f, 1.5f);
-    swellTarget = windSwell * thunderMakeup * (1.0f + 0.1f * thunderNow);
+    swellTarget = windSwell;
     swellStep = (swellTarget - swellGain) / std::max (1.0f, dt * fs);
-
-    // The body rumbles under the roll, in thunder's register.
-    const float bodyTarget = kBodyRumble * thunderNow * bodyRef;
-    bodyStep = (bodyTarget - bodyGain) / std::max (1.0f, dt * fs);
 
     //==========================================================================
     // Bookkeeping: energy for stealing and rain, trimming of decayed partials, end of life.
@@ -853,8 +777,7 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
     if (contactOver)
         trimSilentModes();
 
-    const bool rolling = thunderNow > 0.0f || bodyGain > 1.0e-9f;
-    if (contactOver && ! thump.active && ! residual.active && ! rolling && energy < 1.0e-10f)
+    if (contactOver && ! thump.active && ! residual.active && energy < 1.0e-10f)
         active = false;
 }
 
@@ -1011,13 +934,6 @@ void PianoVoice::render (float* out, float* side, int numSamples) noexcept
         if (residual.active)
             y += tickResidual();
 
-        if (bodyGain > 1.0e-9f || bodyStep > 0.0f)
-        {
-            body.process (rng.bipolar() * 1.7320508f * bodyNoiseScale);
-            y += body.lp * bodyGain;
-        }
-        bodyGain = std::max (bodyGain + bodyStep, 0.0f);
-
         y *= outputGain;
 
         if (stealing)
@@ -1034,8 +950,6 @@ void PianoVoice::render (float* out, float* side, int numSamples) noexcept
                 std::fill (std::begin (im), std::end (im), 0.0f);
                 thump = Thump{};
                 residual = Residual{};
-                roll = ThunderRoll{};
-                bodyGain = bodyStep = thunderNow = 0.0f;
                 forceLength = forcePos = 0;
                 hissAmp = referenceEnergy = energy = 0.0f;
                 return;

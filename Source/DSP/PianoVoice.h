@@ -20,8 +20,8 @@ struct StrikeSettings
     float absorption      = 0.5f;    // 0..1, scales alpha(f): how strongly distance darkens the strike
     float crackLevel      = 0.5f;    // broadband crack S(t) = A e^(-t/tau) n(t) in the hammer force
     float multipath       = 0.2f;    // 0..1, rolling multipath in the hammer-string contact
-    float rollDepth       = 0.5f;    // 0..1, how far the thunder's roll darkens the low strings
-    float rollSeconds     = 3.5f;    // how long the thunder rolls (longer for distant strikes)
+    float rumbleLevel     = 0.5f;    // 0..1, rumble aftertouch level (reserved for B10: inert for now)
+    float rumbleSeconds   = 3.5f;    // how long the rumble lasts (reserved for B10: inert for now)
     float character       = 0.0f;    // 0 = I, measured grand (Salamander C5); 1 = II, Rhodes-style tine piano
     bool  softPedal       = false;   // una corda
 };
@@ -48,15 +48,14 @@ struct VoiceWindSettings
     played back as the measured attack residual. II stays synthetic. The modes stay modes, so the
     storm can still bend, darken and texture them.
 
-    THUNDER IS THE HAMMER-STRING INTERACTION, AND A ROLL IN THE LOW STRINGS. The strike is the
+    THUNDER IS THE HAMMER-STRING INTERACTION. The strike is the
     lightning impulse: MIDI velocity becomes a distance x ~ (127 - V). The force the string receives
     is F(t) = [gamma felt pulse + crack A e^(-t/tau) n(t)] * h(t), where h(t) is a short train of
     softer re-contacts, and every partial's excitation is weighted by exp(-alpha(f_n) x) with
-    alpha ~ f^2 - the atmospheric absorption applied exactly, partial by partial. Then, on keys
-    below middle C (more the lower the key, most in thunder's own register), the thunder rolls
-    through the string: a few irregular swells, each one a gentle low-pass sweep that darkens the
-    note toward thunder's register and lowers its pitch by a few cents, with a trace of level and a
-    soft body rumble - colour, not volume.
+    alpha ~ f^2 - the atmospheric absorption applied exactly, partial by partial. Nothing else
+    of the thunder shapes the note: there is no low-pass roll, pitch sag or body noise. The rumble
+    controls are reserved for a later rumble aftertouch (a low-frequency force on the hammer that
+    drives the string's own modes) and are inert until it lands.
 
     WIND (fused) bends the note the way wind bends an Aeolian tone: f ~ U, so the pitch ratio is
     (U_key / U_mean)^depth, where U_key combines the storm's gusts with a per-key Kolmogorov
@@ -121,10 +120,6 @@ public:
     float getWindLfo() const noexcept    { return lfoValue; }
     float getPitchRatio() const noexcept { return currentRatio; }
 
-    /** Current thunder roll (0..1) and the low-pass corner it holds the note at (0 = open). */
-    float getThunderRoll() const noexcept     { return thunderNow; }
-    float getThunderCutoffHz() const noexcept { return lastThunderHz; }
-
     int getNumActiveModes() const noexcept { return numModes; }
     int getForceLength() const noexcept    { return forceLength; }
     const float* getForce() const noexcept { return force.data(); }
@@ -134,7 +129,7 @@ public:
     static float stretchCents (int midiKey) noexcept;
     static float promptT60 (int midiKey) noexcept;
 
-    /** How strongly the thunder rolls through a key: 0 from middle C up, rising to 1 at A0. */
+    /** How strongly thunder's register overlaps a key: 0 from middle C up, rising to 1 at A0 (for the rumble aftertouch). */
     static float thunderKeyWeight (int midiKey) noexcept;
 
 private:
@@ -144,7 +139,7 @@ private:
     float tickResidual() noexcept;
     void  buildForce (const StrikeSettings& s, float kNorm, float corner, float order, float impulse, float strikePoint);
     void  applyPitchRatio (float ratio) noexcept;
-    void  updateWeights (float centreHz, float emphasis, float tilt, float thunderHz) noexcept;
+    void  updateWeights (float centreHz, float emphasis, float tilt) noexcept;
     void  trimSilentModes() noexcept;
     void  foldEnvelopeIntoState() noexcept;
 
@@ -189,7 +184,7 @@ private:
     float glideDepth = 0.0f;
     float currentRatio = 1.0f;
     float swellGain = 1.0f, swellTarget = 1.0f, swellStep = 0.0f;
-    float lastCentre = -1.0f, lastEmphasis = -1.0f, lastTilt = 0.0f, lastThunderHz = 0.0f;
+    float lastCentre = -1.0f, lastEmphasis = -1.0f, lastTilt = 0.0f;
     float hissAmp = 0.0f;
     float character = 0.0f; // I (0) .. II (1) of the latest strike
     float lastSide = 0.0f;
@@ -217,18 +212,44 @@ private:
         OnePoleLP lp1, lp2; // distance darkens it like the strike
     } residual;
 
-    // Thunder rolling through the low strings: a few irregular swells, t_k, width tau_k, height a_k.
-    struct ThunderRoll
+    // Irregular swells t_k, width tau_k, height a_k: r(t) = sum a_k (u/tau_k) e^(1 - u/tau_k), u = t - t_k.
+    // Used by the rumble aftertouch (B10). Not instantiated or run yet.
+    struct SwellTrain
     {
         static constexpr int kMaxSwells = 5;
         int   count = 0;
-        float depth = 0.0f;
         float time[kMaxSwells] {}, width[kMaxSwells] {}, height[kMaxSwells] {};
-    } roll;
-    float thunderNow = 0.0f, thunderMakeup = 1.0f, windSwell = 1.0f;
-    Svf   body;                       // the body's rumble under the roll
-    float bodyGain = 0.0f, bodyStep = 0.0f, bodyRef = 0.0f, bodyNoiseScale = 1.0f;
-    static constexpr float kBodyRumble = 0.08f; // body rumble at full roll, relative to the strike's amplitude
+
+        /** 2..4 swells over `seconds` (longer for distant strikes d in 0..1). */
+        void build (Rng& r, float seconds, float d) noexcept
+        {
+            count = 2 + (int) (r.uniform() * 3.0f);
+            float t = 0.03f + 0.07f * r.uniform();
+            for (int i = 0; i < count; ++i)
+            {
+                time[i] = t;
+                width[i] = (0.12f + 0.25f * r.uniform()) * (0.7f + 0.3f * d);
+                height[i] = (i == 0 ? 1.0f : (0.55f + 0.45f * r.uniform()) * std::exp (-0.5f * t / seconds));
+                t += seconds / (float) count * (0.6f + 0.8f * r.uniform());
+            }
+        }
+
+        float value (float tSinceStrike) const noexcept
+        {
+            float acc = 0.0f;
+            for (int i = 0; i < count; ++i)
+            {
+                const float u = tSinceStrike - time[i];
+                if (u > 0.0f)
+                {
+                    const float x = u / width[i];
+                    acc += height[i] * x * std::exp (1.0f - x);
+                }
+            }
+            return acc;
+        }
+    };
+    float windSwell = 1.0f;
 
     // Soundboard knock that accompanies the strike (the only part heard directly).
     struct Thump

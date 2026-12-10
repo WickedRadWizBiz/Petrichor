@@ -3,7 +3,7 @@
 This file is for agents working in this repo. Petrichor Piano is a modal piano inside a physically modelled storm:
 
 - **Piano I is a real grand, resynthesised**: the Salamander Grand Piano V3 (Yamaha C5, CC-BY 3.0) analysed into this engine's own two-mode-per-partial model, plus measured attack residuals (`PianoHybrid`). Piano II is a synthetic Rhodes-style tine. The sound always comes from the voice's modes, so the storm can act on them.
-- **Thunder is the hammer strike, and a roll in the low strings** (always fused): velocity is distance; the crack, the hammer's soft re-contacts and the exact per-partial air absorption live in the force the string receives. Below middle C (more toward A0) the thunder then rolls through the string as a moving low-pass toward thunder's register, a few cents of pitch sag and a soft body rumble: colour, not volume. There is no separate thunder sound and no reverb-like rumble bus (the old one swelled).
+- **Thunder is the hammer strike** (always fused): velocity is distance; the crack, the hammer's soft re-contacts and the exact per-partial air absorption live in the force the string receives. Nothing rolls through the note afterwards (the old low-pass roll, pitch sag and body noise are gone). Thunder Rumble / Rumble Decay are reserved for the rumble aftertouch (a low-frequency force on the hammer driving the string's modes) and are inert until it lands. There is no separate thunder sound and no reverb-like rumble bus (the old one swelled).
 - **Wind** has an Overlay ↔ Fuse blend: overlay is the audible wind (roar, Aeolian wires); fuse bends each note's pitch like an Aeolian tone ($f \propto U$) at its Strouhal tempo and tilts its timbre.
 - **Rain** has an Overlay ↔ Fuse blend: overlay is a granular Marshall-Palmer layer that follows the wind and the piano; fuse lands drops on the ringing strings, excites their modes with hiss and modulates the tone with the patter.
 
@@ -29,7 +29,7 @@ The README has the full mathematics, the parameter and MIDI tables, and the buil
 
 ## 2. Engine conventions
 
-- **Control rate:** `PetrichorEngine::kControlBlock` = 32 samples. Wind, rain, the thunder roll and per-voice modulation update in `controlTick()`; audio is rendered in chunks of at most 32 samples.
+- **Control rate:** `PetrichorEngine::kControlBlock` = 32 samples. Wind, rain and per-voice modulation update in `controlTick()`; audio is rendered in chunks of at most 32 samples.
 - **Event timing:** the engine applies events between `process()` calls. The plug-in splits each host block at MIDI timestamps, so events land on the right sample. A note that steals a voice is queued and starts on the first control tick after the voice's 4 ms fade.
 - **Parameter flow:** `Parameters.h` `Spec` → member pointer into `EngineParams` (physical units) → `PetrichorEngine::setParams()` once per block.
 - **Adding a parameter:**
@@ -40,7 +40,7 @@ The README has the full mathematics, the parameter and MIDI tables, and the buil
   5. Add a row to the README parameter table.
 - **Skew:** `rangeFor()` skews whenever `centre` is strictly inside (min, max). Use a centre ≤ min (the dB controls use −100) for a linear range that contains 0.
 - **Overlay ↔ Fuse:** blends are equal-power (`overlayAmount()` / `fuseAmount()` in `PetrichorEngine.cpp`: $\cos$ / $\sin$ of $b\pi/2$). Mode-specific controls carry `mode: "overlay" | "fuse"` in `params.js` and fade in the UI as they become irrelevant.
-- **Fused effects must scale from open-loop references, never from live energy.** Fused rain once scaled by the string's live energy; drops and hiss then fed on their own energy and grew without bound (NaN at extreme settings). It now scales from `PianoVoice::referenceEnergy`, the hammer's analytically expected energy, decaying at the slowest mode rate and with the damper, and drop power is normalised by drop rate. Keep any new fused behaviour open-loop in the same way. The thunder roll's loudness makeup does read the string's live energy, but only as an output gain clamped to 1–4 that never feeds the modes.
+- **Fused effects must scale from open-loop references, never from live energy.** Fused rain once scaled by the string's live energy; drops and hiss then fed on their own energy and grew without bound (NaN at extreme settings). It now scales from `PianoVoice::referenceEnergy`, the hammer's analytically expected energy, decaying at the slowest mode rate and with the damper, and drop power is normalised by drop rate. Keep any new fused behaviour open-loop in the same way.
 - **Adding telemetry:**
   1. Add the field to `EngineTelemetry`.
   2. Add an atomic to `TelemetrySnapshot` and store it in `publishTelemetry()`.
@@ -74,7 +74,7 @@ The README has the full mathematics, the parameter and MIDI tables, and the buil
 | Crack (in the force) | $S=Ae^{-t/\tau}n(t)$, $A=0.2(1-0.9c)\,\mathrm{crack}\,v^{2.5}/\sqrt{\tau f_s/2}$ | τ 10 → 4 ms; only a 70–160 Hz knock ($0.3(1-0.6c)\,\mathrm{crack}\,v$) is heard directly | `PianoVoice::buildForce` |
 | Re-contacts | $F=(F_\mathrm{felt}+S)*\sum_k g_k\mathrm{LP}_k\delta(t-t_k)$ | $K=1+\mathrm{round}(4\mu)$, $\mu=0.67\,d\cdot$crack; spacing $(\beta/f_1+2\,\mathrm{ms}\,\mu)U(0.6,1.4)$, ≤ 20 ms; gain ratio $0.4+0.25\mu$; the crack is a separate force driving modes by their shape | `PianoVoice::buildForce` |
 | Absorption | $e^{-\alpha(f_n)xa}$ on every partial's drive, $\alpha=\alpha_{1k}(f/1k)^2$ | α1k = 4.6e-4 Np/m; a = `air_absorption` | `atmos::absorptionGain`, `PianoVoice::strike` |
-| Thunder roll | $m=\mathrm{clamp}(D\min(r,1.2))$, $r=\sum a_k\frac{u}{\tau_k}e^{1-u/\tau_k}$; LP $\lvert H\rvert=(1+(f/f_c)^4)^{-1/2}$, $f_c=f_1 2^{6-4.5m}$; pitch $2^{-8m/1200}$ | $w=\mathrm{clamp}((60-k)/39)^{1.5}$; $D=\min(1,1.6\,w\cdot\mathrm{rumble}(0.6+0.4d))$; 2–4 swells over $T=\mathrm{decay}(0.5+0.5d)$; makeup $(E_o/E_f)^{0.45}$ (90 %) × $(1+0.1m)$; body rumble SVF LP $55+35k_n$ Hz × $0.08m\sqrt{E}$ | `PianoVoice::strike/controlTick/updateWeights`, `thunderKeyWeight` |
+| Rumble aftertouch (reserved) | inert until it lands; `StrikeSettings::rumbleLevel/rumbleSeconds` carry `rumble_mix` / `rumble_decay` | $w=\mathrm{clamp}((60-k)/39)^{1.5}$ kept as `thunderKeyWeight`; swell generator `SwellTrain` (2–4 swells) not run | `PianoVoice::thunderKeyWeight`, `SwellTrain` |
 | Piano I (measured) | $\lvert X_n\rvert=\lvert a_1e^{-s_1t}+a_2e^{-s_2t}e^{i(2\pi\beta t+\phi)}\rvert$; drive $=a\,e^{-\alpha x}/(v\lvert F(f)\rvert)$ | 30 keys × 16 layers × ≤ 96 partials; unit energy at V = 80, × 0.63; hardness re-voices by $\lvert F_h\rvert/\lvert F_{0.5}\rvert$; beats × unison/1.2; residual 250 ms × 4 layers, μ-law, re-pitched $f_1/f_{1,s}$, darkened by distance | `PianoHybrid`, `PianoVoice::strike/tickResidual`, `Tools/hybrid/analyse_salamander.py` |
 | Stiff string (fallback, II base) | $f_n=nf_0\sqrt{1+Bn^2}$ | B 3e-4 (A0) → 1e-4 (A2) → 8e-3 (C8); Railsback stretch | `PianoVoice::inharmonicity`, `stretchCents` |
 | String loss (fallback) | $\sigma_n=\sigma_1+b_3f_n^2$ | T60 = 14 s × 0.045^(k−21)/87; b3 2.6e-7; aftersound 0.22σ at level 0.32 | `PianoVoice::promptT60`, `strike` |

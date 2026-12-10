@@ -3,3 +3,4 @@
 |------|-------|-----------|------------|--------|------------|
 | R1 research piano resynthesis | research, normal, judgment | Sonnet 5.5 medium | Sonnet 5.5 medium | 2 | pass (Opus 5.5 judge); network blocks deferred to section 8 |
 | U1 lightning visuals | code, normal, visual | Sonnet 5.5 medium | Sonnet 5.5 medium | 2 | pass (Opus 5.5 judge); 2 optional minors fixed |
+| B2 remove the thunder roll | code, normal, script | Sonnet 5.5 medium | Sonnet 5.5 medium | 1 | director verified (tests, grep, diff) |

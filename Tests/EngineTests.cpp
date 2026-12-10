@@ -332,94 +332,69 @@ void testVelocityIsDistance()
     CHECK (close > 2.0 * far, "close crack vs distant thud: %f / %f", close, far);
 }
 
-void testThunderRollsInTheLowStrings()
+void testThunderIsOnlyTheStrike()
 {
-    std::printf ("Thunder: a roll in the low strings - colour, not volume\n");
+    std::printf ("Thunder: the strike alone - no roll, no pitch sag, no body noise; the rumble controls are inert\n");
     CHECK (PianoVoice::thunderKeyWeight (60) == 0.0f && PianoVoice::thunderKeyWeight (72) == 0.0f, "nothing from middle C up");
     CHECK (PianoVoice::thunderKeyWeight (21) == 1.0f && PianoVoice::thunderKeyWeight (33) > PianoVoice::thunderKeyWeight (48),
-           "the roll grows toward A0");
+           "the weight grows toward A0");
 
-    auto renderNote = [] (int key, int vel, float rumble) {
+    auto renderNote = [] (int key, int vel, float rumble, float decay) {
         PetrichorEngine e;
         e.prepare (kFs, 512);
         EngineParams p = dryParams();
         p.rumbleMix = rumble;
-        p.rumbleDecayS = 3.5f;
+        p.rumbleDecayS = decay;
         e.setParams (p);
         std::vector<float> l, r;
         render (e, 3.0, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, vel); });
         return mono (l, r);
     };
-    // The deepest darkening while it rolls: the lowest ratio of frame centroids, rolled / dry.
-    auto darkening = [] (const std::vector<float>& rolled, const std::vector<float>& dry) {
-        const size_t n = 4096;
-        double deepest = 1.0;
-        for (double t = 0.05; t < 2.0; t += 0.15)
-        {
-            const size_t at = (size_t) (t * kFs);
-            deepest = std::min (deepest, centroidHz (magnitudeSpectrum (rolled, at, n), kFs, n)
-                                       / centroidHz (magnitudeSpectrum (dry, at, n), kFs, n));
-        }
-        return deepest;
-    };
-    // The largest rise of the 50 ms level above its value at 0.3 s: a swell.
-    auto swell = [] (const std::vector<float>& x) {
-        const size_t frame = (size_t) (0.05 * kFs);
-        auto db = [&] (size_t at) { return 10.0 * std::log10 (energy (x, at, at + frame) / (double) frame + 1.0e-20); };
-        const double ref = db ((size_t) (0.3 * kFs));
-        double rise = 0.0;
-        for (size_t at = (size_t) (0.3 * kFs); at + frame < x.size(); at += frame)
-            rise = std::max (rise, db (at) - ref);
-        return rise;
-    };
 
-    double deepest[3];
-    const int keys[3] = { 48, 28, 21 };
-    for (int i = 0; i < 3; ++i)
+    // Rumble Mix and Rumble Decay change nothing yet: renders are bit-identical.
+    const int keys[5] = { 21, 33, 45, 60, 72 };
+    for (int key : keys)
     {
-        const auto dry = renderNote (keys[i], 50, 0.0f), rolled = renderNote (keys[i], 50, 0.5f);
-        deepest[i] = darkening (rolled, dry);
-        const size_t a = (size_t) (0.05 * kFs), b = (size_t) (2.0 * kFs);
-        const double levelDb = 10.0 * std::log10 (energy (rolled, a, b) / energy (dry, a, b));
-        std::printf ("  key %d V=50: centroid down to %.0f %% while it rolls, level %+.2f dB, swell %.2f dB (dry %.2f dB)\n",
-                     keys[i], 100.0 * deepest[i], levelDb, swell (rolled), swell (dry));
-        CHECK (std::abs (levelDb) < 1.0, "colour, not volume (%f dB)", levelDb);
-        CHECK (swell (rolled) < swell (dry) + 1.0, "no swelling");
-    }
-    CHECK (deepest[2] < deepest[1] && deepest[1] < deepest[0], "the roll grows toward A0");
-    CHECK (deepest[2] < 0.8 && deepest[2] > 0.4, "darker in the lowest octave, but mildly");
-    CHECK (deepest[0] > 0.9, "barely there an octave below middle C");
-
-    // A little lower in pitch while it rolls: a few cents at most.
-    {
-        PianoVoice v;
-        v.prepare (kFs, 9);
-        StrikeSettings s;
-        s.rollDepth = 0.5f;
-        v.strike (21, 40.0f / 127.0f, s);
-        WindState calm;
-        VoiceWindSettings ws;
-        float lowest = 1.0f, darkest = 1.0e9f;
-        std::vector<float> out (32);
-        for (int block = 0; block < (int) (2.0 * kFs / 32); ++block)
+        const auto ref = renderNote (key, 100, 0.0f, 3.5f);
+        double diff = 0.0, peak = 0.0;
+        for (float x : ref) peak = std::max (peak, (double) std::abs (x));
+        const float settings[3][2] = { { 1.0f, 3.5f }, { 1.0f, 12.0f }, { 0.5f, 0.5f } };
+        for (const auto& st : settings)
         {
-            v.controlTick (calm, ws, 0.0f, 32.0f / (float) kFs);
-            v.render (out.data(), 32);
-            lowest = std::min (lowest, v.getPitchRatio());
-            if (v.getThunderCutoffHz() > 0.0f)
-                darkest = std::min (darkest, v.getThunderCutoffHz());
+            const auto other = renderNote (key, 100, st[0], st[1]);
+            for (size_t i = 0; i < ref.size(); ++i) diff += std::abs ((double) ref[i] - other[i]);
         }
-        const double cents = 1200.0 * std::log2 ((double) lowest);
-        std::printf ("  A0 V=40: pitch dips %.1f cents, low-pass down to %.0f Hz\n", cents, darkest);
-        CHECK (cents < -1.0 && cents > -8.5, "a slight droop, %f cents", cents);
-        CHECK (darkest < 1000.0f && darkest > 100.0f, "toward thunder's register, mildly");
+        CHECK (peak > 0.01 && diff == 0.0, "key %d: rumble controls are inert (peak %f, diff %g)", key, peak, diff);
     }
 
-    // From middle C up the thunder is the hammer alone: a close strike is bit-identical with or without the roll.
-    const auto c5a = renderNote (72, 127, 0.0f), c5b = renderNote (72, 127, 1.0f);
-    double diff = 0.0;
-    for (size_t i = 0; i < c5a.size(); ++i) diff += std::abs ((double) c5a[i] - c5b[i]);
-    CHECK (diff == 0.0, "C5 untouched by the roll");
+    // No pitch sag: with the wind off the ratio is only the hammer's own tiny upward glide (never
+    // below 1, <= 0.0011), and exactly the same whatever the rumble controls say.
+    for (int key : keys)
+    {
+        auto trace = [key] (float rumble) {
+            PianoVoice v;
+            v.prepare (kFs, 9);
+            StrikeSettings s;
+            s.rumbleLevel = rumble;
+            s.rumbleSeconds = 12.0f;
+            v.strike (key, 100.0f / 127.0f, s);
+            WindState calm;
+            VoiceWindSettings ws;
+            std::vector<float> ratios, out (32);
+            for (int block = 0; block < (int) (2.0 * kFs / 32); ++block)
+            {
+                v.controlTick (calm, ws, 0.0f, 32.0f / (float) kFs);
+                v.render (out.data(), 32);
+                ratios.push_back (v.getPitchRatio());
+            }
+            return ratios;
+        };
+        const auto off = trace (0.0f), on = trace (1.0f);
+        float lowest = 2.0f, highest = 0.0f;
+        for (float r : on) { lowest = std::min (lowest, r); highest = std::max (highest, r); }
+        CHECK (off == on, "key %d: pitch independent of the rumble controls", key);
+        CHECK (lowest >= 1.0f && highest <= 1.0011f, "key %d: no sag (%f..%f)", key, lowest, highest);
+    }
 }
 
 void testPianoIIsResynthesised()
@@ -435,7 +410,7 @@ void testPianoIIsResynthesised()
     s.absorption = 0.0f;
     s.multipath = 0.0f;
     s.unisonCents = 0.0f;
-    s.rollDepth = 0.0f;
+    s.rumbleLevel = 0.0f;
     v.strike (60, 80.0f / 127.0f, s);
     std::vector<float> out ((size_t) (4.0 * kFs));
     WindState calm;
@@ -906,7 +881,7 @@ int main()
     testKolmogorovSpectrum();
     testPitchAndInharmonicity();
     testVelocityIsDistance();
-    testThunderRollsInTheLowStrings();
+    testThunderIsOnlyTheStrike();
     testPianoIIsResynthesised();
     testStrouhalLfoRate();
     testRainCoupling();

@@ -333,9 +333,9 @@ void pianoCharacter (const std::string& dir)
     });
 }
 
-// 7. The thunder rolling through the low strings: the same low phrase with the roll off, at its
-//    default depth, and at full depth - darker and a few cents lower while it rolls, never louder.
-void thunderRoll (const std::string& dir)
+// 7. Thunder is the strike: the same low phrase, near and far, with the crack (and the hammer's
+//    re-contacts that go with it) off, at its default and at full - nothing else rolls the note.
+void thunderStrike (const std::string& dir)
 {
     Score s;
     const double section = 11.0;
@@ -354,10 +354,9 @@ void thunderRoll (const std::string& dir)
     p.windAir = 0.0f;
     p.rainLevel = 0.0f;
     p.sustain = 1.3f;
-    p.rumbleDecayS = 4.0f;
-    renderScore (dir + "/07_thunder_roll.wav", s, section * 3 + 0.5, p, [section] (double t, EngineParams& q) {
+    renderScore (dir + "/07_thunder_strike.wav", s, section * 3 + 0.5, p, [section] (double t, EngineParams& q) {
         const int pass = std::min (2, (int) (t / section));
-        q.rumbleMix = pass == 0 ? 0.0f : (pass == 1 ? 0.5f : 1.0f);
+        q.crackLevel = pass == 0 ? 0.0f : (pass == 1 ? 0.3f : 1.0f);
     });
 }
 
@@ -398,7 +397,7 @@ void calibrate (float character, int step)
 } // namespace
 
 // One bare note for measurement against the recordings (Tools/hybrid/compare_to_recordings.py):
-// no weather, no crack, no air absorption, no thunder roll, no key pan; sympathetic strings off unless asked for.
+// no weather, no crack, no air absorption, no key pan; sympathetic strings off unless asked for.
 int renderBareNote (int key, int velocity, double seconds, float character, float resonance, const std::string& path)
 {
     PetrichorEngine e;
@@ -435,6 +434,6 @@ int main (int argc, char** argv)
     stormPrelude (arg);
     dryPiano (arg);
     pianoCharacter (arg);
-    thunderRoll (arg);
+    thunderStrike (arg);
     return 0;
 }
