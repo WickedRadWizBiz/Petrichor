@@ -572,6 +572,26 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   empty or oversized GLOB/STRK, deterministic reduction (two builds of 3 keys byte-identical); V5 null_test adds
   layer-midpoint velocities, two non-anchor keys and a peak ceiling, and passes; V6 tests 0 failures, audit, web.
 
+**B18 Release string resonance (harm\*).** Opus. Depends: B11. [director, 2026-12-10]
+- The SFZ's release protocol is the reference. At note-off the note sample fades with ampeg_release
+  (set_hdcc$RELEASE 0.5 x ampeg_release_oncc 2 = 1 s, plus the region's own ampeg_release of 3-4 s for the undamped
+  zones from key 89). harm\* play under trigger=release at the STR_RES default (0.5 x amplitude_oncc 200 = 100 %):
+  harmL from velocity 45 at -4 dB, harmS below at 0 dB, harmV3 in its own group, each with its group's
+  amp_veltrack and rt_decay of note age. rel<n> plays as B11 built it.
+- Model: harm\* become measured modal tables on the G poles plus <= 16 local modes, in the same form as RELS. They
+  sit in a new blob section HARM, appended after PEDL, with each table's source length stored. They are held to the
+  audit's 2 % rule, and the audit fails on a breach. At release, the key's zone table is injected with the SFZ's
+  rule (the same KeyRelease path, so a stolen or silent voice still plays it). B11's damper rates (measured on
+  harm\*) are re-measured against the full protocol, so that the note's damped remnant and the harm table do not
+  count the same energy twice.
+- Checks: R3 (redefined, compare_release.py): the engine after note-off (strings, release noise and harm) vs the
+  SFZ protocol rendered from the recordings (note layer with its ampeg_release from the release, plus rel<n> and
+  harm\* by rule). Scored with the gate's metric code unchanged, on every harm zone's centre key, at V 40 (harmS)
+  and V 100 (harmL), held 0.5 s and 2 s, over 1.5 s from the release. Pass: mean <= 3.0 dB, worst <= 4.5 dB.
+  Also: R1, R2 and R4 still pass; held notes bit-identical to before (I and II); Piano II bit-identical through
+  releases and the pedal; storm k1v <= 1.0 / 2.0 dB; tests 0 failures; perf no worse than +10 %; audit PASS;
+  deterministic.
+
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the
   instrument itself never plays a recording.
