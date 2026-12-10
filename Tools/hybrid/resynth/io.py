@@ -10,6 +10,11 @@ maximum). Time 0 of a layer is that onset sample, so a model fitted in this fram
 recording (which starts 3 ms earlier). The common onset across layers (`align_onsets`) is found by cross-correlating
 neighbouring layers over their first 300 ms: the 1 % crossing often fires on the action's pre-noise a few ms before the
 strike, so the layers' own onsets are not one event. The model stores each layer's onset in the common frame.
+
+Every Salamander file ends in a linear fade-out (amplitude ramp to 0) whose length is a property of the key, the same
+for its 16 layers to within 0.1 s: 9.7 s at A0, 4.5 s at C2, 2.4 s at C4, 1.7 s at C6, 0.35-0.7 s from F#7 up
+(`fade_seconds`). Inside it a decaying partial looks faster and the noise floor falls, so `load_key` ends every layer
+where its fade begins: the analysis never sees the editor's ramp.
 """
 
 import math
@@ -74,20 +79,49 @@ def load_layer(samples, note, layer):
     return x, gate_onset(x)
 
 
+def fade_seconds(x, max_s=12.0):
+    """Length (s) of the linear fade-out at the end of a recording (stereo array).
+
+    Model of the 10-20 kHz level (dB, 50 ms frames) against the time to the end tt: c + d min(tt, F + 1) +
+    20 log10(min(tt / F, 1)), fitted over tt < F + 1.5 s for F = 0.1 .. max_s in 50 ms steps (c, d by least squares;
+    the slope d absorbs a partial still decaying before the fade); the F with the smallest mean |error| wins."""
+    seg = FS // 20
+    n = x.shape[0]
+    K = int(min(round((max_s + 1.6) / 0.05), n // seg - 2))
+    tail = x[max(0, n - (K + 4) * seg):].sum(axis=1)
+    sos = signal.butter(4, [10000.0, 20000.0], "bandpass", fs=FS, output="sos")
+    y = signal.sosfiltfilt(sos, tail)
+    m = len(y)
+    lv = np.array([10 * np.log10(np.mean(y[m - (k + 1) * seg:m - k * seg] ** 2) + 1e-30) for k in range(K)])
+    tt = (np.arange(K) + 0.5) * 0.05
+    best = (np.inf, 0.0)
+    for F in np.arange(0.1, min(max_s, K * 0.05 - 1.55) + 1e-9, 0.05):
+        g = 20 * np.log10(np.minimum(tt / F, 1.0))
+        sel = tt < F + 1.5
+        A = np.vstack([np.ones(K), np.minimum(tt, F + 1.0)]).T[sel]
+        c, *_ = np.linalg.lstsq(A, (lv - g)[sel], rcond=None)
+        e = float(np.mean(np.abs((lv - g)[sel] - A @ c)))
+        if e < best[0]:
+            best = (e, float(F))
+    return best[1]
+
+
 class KeyAudio:
     """The 16 layers of one anchor, each cut at its own onset and truncated to a common length.
 
     seg[l]    (n_samples, 2) array, layer l + 1, sample 0 = the layer's onset
     onset[l]  onset sample in the original file
-    full_len  samples available after the onset per layer (before truncation)
+    full_len  samples available after the onset per layer, up to the fade-out (before truncation)
+    fade      the key's fade-out length (s; median over its layers), cut from every layer
     """
 
-    def __init__(self, note, segs, onsets, full_len):
+    def __init__(self, note, segs, onsets, full_len, fade=0.0):
         self.note = note
         self.key = note_key(note)
         self.seg = segs
         self.onset = onsets
         self.full_len = full_len
+        self.fade = fade
         self.n = segs[0].shape[0]
 
     @property
@@ -96,16 +130,20 @@ class KeyAudio:
 
 
 def load_key(samples, note, seconds=16.0, layers=range(1, LAYERS + 1)):
-    """All layers of `note`, cut at their onsets, truncated to min(seconds, shortest layer)."""
-    xs, ons, lens = [], [], []
+    """All layers of `note`, cut at their onsets and before the key's fade-out (fade_seconds, median over the layers,
+    plus 50 ms), truncated to min(seconds, shortest layer)."""
+    xs, ons, fades = [], [], []
     for layer in layers:
         x, on = load_layer(samples, note, layer)
-        xs.append(x[on:])
+        xs.append(x)
         ons.append(on)
-        lens.append(x.shape[0] - on)
+        fades.append(fade_seconds(x))
+    fade = float(np.median(fades))
+    cut = int(round((fade + 0.05) * FS))
+    lens = [x.shape[0] - cut - on for x, on in zip(xs, ons)]
     n = int(min(min(lens), round(seconds * FS)))
-    segs = [np.ascontiguousarray(x[:n]) for x in xs]
-    return KeyAudio(note, segs, ons, lens)
+    segs = [np.ascontiguousarray(x[on:on + n]) for x, on in zip(xs, ons)]
+    return KeyAudio(note, segs, ons, lens, fade)
 
 
 def align_onsets(audio, ref=12, window=0.3, max_ms=15.0):

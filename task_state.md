@@ -109,6 +109,8 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   B16 - stale docs listed by B8 (residual/250 ms/mu-law, two-mode, kMeasuredTrimDb, PianoHybrid, directives 8-9,
   formula rows, damper, key pan, --note args, comb comment). Key balance: recorded (decision in the plan; user told).
 
+- B10 started (Opus 5.5 high; code, normal-large, script): rumble aftertouch through the voice's force path.
+
 ## Next action
-- Wait for B4; regenerate the blob from its model (blob.py write + audit_blob.py), re-run null_test with the treble;
+- Wait for B4 and B10; regenerate the blob from B4's model (blob.py write + audit_blob.py), re-run null_test with the treble;
   then B5 (Opus, body bank) and B10 (Opus, rumble aftertouch; depends on B8 only).
