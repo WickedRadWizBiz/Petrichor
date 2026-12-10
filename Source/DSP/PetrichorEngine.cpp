@@ -77,9 +77,14 @@ StrikeSettings PetrichorEngine::makeStrikeSettings() const noexcept
 void PetrichorEngine::strikeVoice (PianoVoice& v, int key, float velocity01, const StrikeSettings& s) noexcept
 {
     // The voice's next rendered sample is the body's: the strike's body and strike modes land in step with
-    // its strings (the body ignores Piano II's strikes).
+    // its strings (the body ignores Piano II's strikes). The body keeps the voice's share of its bank for the
+    // damper (B18): a new note starts it, a re-strike of the sounding string adds to it.
+    const bool fresh = ! (v.isActive() && ! v.isStealing());
     v.strike (key, velocity01, s);
-    body.strike (v.getBodyStrike());
+    BodyStrike b = v.getBodyStrike();
+    b.owner = ownerOf (v);
+    b.fresh = fresh;
+    body.strike (b);
     if (key >= 0 && key < (int) keyRelease.size())
     {
         auto& k = keyRelease[(size_t) key];
@@ -215,6 +220,15 @@ void PetrichorEngine::releaseVoice (VoiceSlot& slot) noexcept
     if (v.getKey() >= 0 && v.getKey() < (int) keyRelease.size())
         keyRelease[(size_t) v.getKey()].armed = false;
     v.startDamper();
+    body.damp (ownerOf (v), v.getKey());   // the SFZ fades the whole note: the voice's share of the body bank too
+}
+
+int PetrichorEngine::ownerOf (const PianoVoice& v) const noexcept
+{
+    for (int i = 0; i < kMaxVoices && i < PianoBody::kMaxOwners; ++i)
+        if (&voices[(size_t) i].voice == &v)
+            return i;
+    return -1;
 }
 
 void PetrichorEngine::playKeyRelease (int key) noexcept
@@ -224,8 +238,7 @@ void PetrichorEngine::playKeyRelease (int key) noexcept
         return;
     k.armed = false;
     BodyRelease r = k.release;
-    const double age = (double) (clock - k.strikeClock) / sampleRate;
-    r.gain *= dbToGain ((float) (-(double) PianoModel::instance().releaseRule().ageDbPerSecond * age));
+    r.age ((double) (clock - k.strikeClock) / sampleRate);
     body.release (r);
 }
 

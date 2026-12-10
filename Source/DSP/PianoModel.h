@@ -199,6 +199,8 @@ public:
     ReleaseAtom releaseAtom (int key, int i) const noexcept;
     int   releaseLocalCount (int key) const noexcept  { return relKeyOk (key) ? rels.locals[key - rels.firstKey] : 0; }
     ReleaseMode releaseLocal (int key, int i) const noexcept;
+    /** The length of the key's rel recording (s; 0 when the blob does not say): the sampler's region ends there. */
+    double releaseSeconds (int key) const noexcept    { return relKeyOk (key) ? rels.sourceMs[key - rels.firstKey] * 1.0e-3 : 0.0; }
     int   maxReleaseAtoms() const noexcept;
     int   maxReleaseLocals() const noexcept;
 
@@ -211,6 +213,35 @@ public:
     double pedalStep() const noexcept                 { return pedl.step; }
     ReleaseMode pedalMode (int t, int i) const noexcept;
     int   maxPedalModes() const noexcept;
+
+    //==========================================================================
+    // HARM (B18): the release string resonance, the SFZ's harm{L,S,V3} recordings per 3-key zone as tables of
+    // RELS's form (atoms on the GLOB poles, local modes; recording units at full scale), each with its SFZ region
+    // (keys, velocities) and level rule. Decoded on lookup.
+    static constexpr int kHarmL = 0, kHarmS = 1, kHarmV3 = 2;
+    struct HarmRule
+    {
+        float volumeDb = 0.0f;            // the region's volume
+        float veltrack = 0.0f;            // its amp_veltrack (the notes': harmNoteVeltrack())
+        float ageDbPerSecond = 0.0f;      // its rt_decay: dB less per second of note age
+    };
+    int   harmTables() const noexcept                 { return valid ? harm.tables : 0; }
+    int   harmSet (int t) const noexcept              { return harmOk (t) ? harm.set[t] : -1; }
+    int   harmZone (int t) const noexcept             { return harmOk (t) ? harm.zone[t] : -1; }
+    /** The tables a release of `key` struck at MIDI `velocity` plays (the SFZ's regions holding both), at most
+        `max` of them, into `out`: their count. */
+    int   harmTablesFor (int key, int velocity, int* out, int max) const noexcept;
+    HarmRule harmRule (int t) const noexcept          { return harmOk (t) ? harm.rule[t] : HarmRule{}; }
+    float harmNoteVeltrack() const noexcept           { return harm.noteVeltrack; }
+    double harmStep() const noexcept                  { return harm.step; }
+    /** Table t's recording length (s): the sampler's region ends there. */
+    double harmSeconds (int t) const noexcept         { return harmOk (t) ? harm.sourceMs[t] * 1.0e-3 : 0.0; }
+    int   harmAtomCount (int t) const noexcept        { return harmOk (t) ? harm.atoms[t] : 0; }
+    ReleaseAtom harmAtom (int t, int i) const noexcept;
+    int   harmLocalCount (int t) const noexcept       { return harmOk (t) ? harm.locals[t] : 0; }
+    ReleaseMode harmLocal (int t, int i) const noexcept;
+    int   maxHarmAtoms() const noexcept;
+    int   maxHarmLocals() const noexcept;
 
 private:
     struct Anchor
@@ -251,6 +282,7 @@ private:
         float damp[kMaxRelKeys][2] {};
         int atoms[kMaxRelKeys] {}, locals[kMaxRelKeys] {};
         std::size_t atomAt[kMaxRelKeys] {}, localAt[kMaxRelKeys] {};   // byte offsets in `bytes`
+        int sourceMs[kMaxRelKeys] {};                                   // each key's rel recording (ms)
     };
     struct Pedl
     {
@@ -260,6 +292,26 @@ private:
         float volumeDb[kMaxPedalTables] {};
         std::size_t modeAt[kMaxPedalTables] {};
     };
+
+    static constexpr int kMaxHarmTables = 128;
+    static constexpr std::size_t kHarmTableRecord = 24;
+    struct Harm
+    {
+        int tables = 0, extras = 0;
+        double step = 512.0 / 48000.0;
+        float noteVeltrack = 0.73f;
+        float extra[kMaxExtras] {};
+        int set[kMaxHarmTables] {}, zone[kMaxHarmTables] {}, lokey[kMaxHarmTables] {}, hikey[kMaxHarmTables] {};
+        int lovel[kMaxHarmTables] {}, hivel[kMaxHarmTables] {};
+        HarmRule rule[kMaxHarmTables] {};
+        int sourceMs[kMaxHarmTables] {};                       // each table's recording (ms)
+        int atoms[kMaxHarmTables] {}, locals[kMaxHarmTables] {};
+        std::size_t atomAt[kMaxHarmTables] {}, localAt[kMaxHarmTables] {};   // byte offsets in `bytes`
+    };
+    bool harmOk (int t) const noexcept { return valid && t >= 0 && t < harm.tables; }
+    bool parseHarm (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept;
+    /** RELS's atom record at `at`, its extra decay index resolved against `extras`. */
+    ReleaseAtom atomRecord (std::size_t at, const float* extras) const noexcept;
 
     bool relKeyOk (int key) const noexcept { return valid && rels.keys > 0 && key >= rels.firstKey && key < rels.firstKey + rels.keys; }
     bool pedlOk (int t) const noexcept { return valid && t >= 0 && t < pedl.tables; }
@@ -292,6 +344,7 @@ private:
     Strk strk;
     Rels rels;
     Pedl pedl;
+    Harm harm;
     std::vector<char> creditText;   // NUL-terminated (no std::string: the WebAssembly build has no exceptions)
 };
 

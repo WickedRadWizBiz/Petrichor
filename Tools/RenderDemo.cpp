@@ -22,6 +22,7 @@
 // --note and --events read switches from the environment, the same as Tools/hybrid/render_model.py's:
 //   PETRICHOR_BODY=off    without Piano I's body bank (class G)      PETRICHOR_STRIKE=off   without its strike modes (K)
 //   PETRICHOR_RELEASE=off without Piano I's release noise            PETRICHOR_PEDAL=off    without its pedal sound
+//   PETRICHOR_HARM=off    without its release string resonance       PETRICHOR_DAMPBANK=off the dampers leave the body bank
 // (Tools/hybrid/null_test.py --classes strings uses the first two to isolate the strings).
 
 #include <algorithm>
@@ -425,6 +426,7 @@ void applyClassSwitches (PetrichorEngine& e)
     auto off = [] (const char* name) { const char* v = std::getenv (name); return v != nullptr && std::string (v) == "off"; };
     e.setModelClasses (! off ("PETRICHOR_BODY"), ! off ("PETRICHOR_STRIKE"));
     e.setModelNoises (! off ("PETRICHOR_RELEASE"), ! off ("PETRICHOR_PEDAL"));
+    e.setReleaseResonance (! off ("PETRICHOR_HARM"), ! off ("PETRICHOR_DAMPBANK"));
 }
 
 /** Piano I's release noise of one key (table >= 0: a PEDL table instead) through PianoBody alone, at gain 1. */

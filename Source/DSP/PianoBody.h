@@ -29,17 +29,38 @@ struct BodyStrike
     int    taps = 0;
     int    tapDelay[kMaxTaps] {};
     float  tapGain[kMaxTaps] {}, tapCoef[kMaxTaps] {};
+    // B18: whose strike this is (the engine's voice slot), so its damper can take its share of the class G bank
+    // out again; -1: nobody's. `fresh`: a new note on that voice (its share starts from zero); false: a re-strike
+    // of the sounding string, whose share it adds to.
+    int    owner = -1;
+    bool   fresh = true;
 };
 
-/** What a Piano I release hands to the body (PianoVoice::getBodyRelease()): the key's release noise at the
-    level of the SFZ's rule for rel<n> (volume, velocity tracking, rt_decay over the note's age), x (1 - c) x
+/** What a Piano I release hands to the body (PianoVoice::getBodyRelease()): the key's release noise (RELS) and
+    release string resonance (HARM, B18: the SFZ's regions for the key and velocity), each at the level of the
+    SFZ's rule for its region (volume, velocity tracking, rt_decay over the note's age, see age()), x (1 - c) x
     Piano I's global gain. Time 0 is the next sample the engine renders. */
 struct BodyRelease
 {
+    static constexpr int kMaxHarm = 2;   // harmL or harmS, and harmV3
+
     bool  valid = false;
     int   key = 0;
-    float gain = 0.0f;                // recording units -> output, the SFZ's rule included
+    float gain = 0.0f;                // rel<n>: recording units -> output, the SFZ's rule included
     float absorbingDistance = 0.0f;   // m: every mode's amplitude is weighted by exp(-alpha(f) x)
+    float ageDbPerSecond = 0.0f;      // rel<n>'s rt_decay
+    int   harmCount = 0;
+    int   harm[kMaxHarm] {};          // HARM tables (PianoModel::harmTablesFor)
+    float harmGain[kMaxHarm] {};      // each table's level, as `gain`
+    float harmAgeDbPerSecond[kMaxHarm] {};
+
+    /** The note is `seconds` old: every part's rt_decay applied to its level. */
+    void age (double seconds) noexcept
+    {
+        gain *= (float) std::pow (10.0, -(double) ageDbPerSecond * seconds / 20.0);
+        for (int i = 0; i < harmCount && i < kMaxHarm; ++i)
+            harmGain[i] *= (float) std::pow (10.0, -(double) harmAgeDbPerSecond[i] * seconds / 20.0);
+    }
 };
 
 /**
@@ -65,8 +86,14 @@ struct BodyRelease
     nothing more to render). An atom with an extra decay e fades faster than its pole: it is played as its own
     mode in the class K pool, on the pole's frequency at the pole's decay + e (an exact exponential; sharing the
     pole would mean modulating the shared state). Local modes go into the pool too, and so does the sustain
-    pedal's own sound (PEDL). Up to kMaxReleases releases inject at once (the oldest is cut when a new one needs
-    its slot).
+    pedal's own sound (PEDL). Up to kMaxReleases tables inject at once (the oldest is cut when a new one needs
+    its slot). The release string resonance (HARM, B18) is tables of the same form, played the same way.
+
+    THE DAMPER ON THE BANK (B18): the SFZ fades the whole held note at the release, its body too. Each owner's
+    (voice's) share of the class G states is kept exactly beside the bank (every contact it injected, carried to
+    a common sample on the exact poles); when its damper lands, damp() moves that share out of the bank into the
+    pool at each pole's decay + the key's damper rate (the poles carrying all but kFadeResidual of the share's
+    damping benefit, at most kMaxFade), so only the other strings' and the release tables' shares ring on.
 
     Output: the bank's side is scaled by stereo_width / 0.7 (0.7, the default, is as recorded; 0 is mono).
     Real-time safe after prepare(): no allocation, no locks; everything here is noexcept.
@@ -78,7 +105,10 @@ public:
     static constexpr int kChunk = 32;          // samples per inner block (the engine's control period)
     static constexpr int kPoolSlots = 1024;    // class K transient pool
     static constexpr int kMaxPending = 512;    // class G injections waiting for their sample (strike x tap)
-    static constexpr int kMaxReleases = 32;    // class R release-noise events in flight
+    static constexpr int kMaxReleases = 96;    // class R tables in flight (release noise, string resonance)
+    static constexpr int kMaxOwners = 64;      // owners of class G shares (the engine's voices)
+    static constexpr int kMaxFade = 256;       // class G poles one damper moves into the pool
+    static constexpr double kEndRate = 100.0;  // 1/s: a release table's fade where its recording ends (-43 dB in 50 ms)
 
     void prepare (double sampleRate);
     void clear() noexcept;
@@ -87,13 +117,22 @@ public:
     void setClasses (bool global, bool strike) noexcept { playGlobal = global; playStrike = strike; }
     /** Whether the release noise and the pedal's sound play (tests and tools; both by default). */
     void setNoises (bool release, bool pedal) noexcept { playRelease = release; playPedal = pedal; }
+    /** Whether the release string resonance plays and the dampers take the owners' shares of the bank (tests and
+        tools; both by default). */
+    void setReleaseResonance (bool harm, bool damp) noexcept { playHarm = harm; dampBank = damp; }
     void setStereoWidth (float width) noexcept;
 
     /** A Piano I strike (ignored when !s.valid). Its sample 0 is the next sample render() produces. */
     void strike (const BodyStrike& s) noexcept;
 
-    /** A key's release noise (ignored when !r.valid, when the blob has none or the noise is switched off). */
+    /** A key's release noise and string resonance (ignored when !r.valid, when the blob has none or they are
+        switched off). */
     void release (const BodyRelease& r) noexcept;
+
+    /** The damper of `owner`'s key lands now: its share of the class G bank leaves the bank and rings on in the
+        pool at each pole's decay + PianoModel::damperRate (key, f); contacts of its strike that land later are
+        moved at once. Nothing happens for an undamped key. */
+    void damp (int owner, int key) noexcept;
 
     /** The sustain pedal's sound: PEDL table `table` (PianoModel::pedalKind / pedalVariant) at `gain`
         (recording units -> output, the SFZ's volume included). Its time 0 is the next rendered sample. */
@@ -129,18 +168,32 @@ private:
     {
         bool    on = false;
         int     key = 0;
+        int     table = -1;                    // -1: the key's RELS table; else a HARM table
+        int     step = 256;                    // samples per start step of that table
         int64_t start = 0;                     // absolute sample of the release's time 0
-        int64_t next = 0;                      // absolute sample of its next atom's start
-        int     atom = 0, atoms = 0;           // next atom, the key's atom count
+        int64_t next = 0;                      // absolute sample of its next atom's start (or of its end)
+        int64_t end = INT64_MAX;               // absolute sample where its recording ends (INT64_MAX: never)
+        bool    ending = false;                // every atom is in: the next event is the end
+        int     atom = 0, atoms = 0;           // next atom, the table's atom count
         float   gain = 0.0f, distance = 0.0f;
     };
 
     void renderChunk (float* left, float* right, int n) noexcept;
     int64_t nextEvent() const noexcept;
     void runReleases (int64_t at) noexcept;
-    void stepRelease (int slot) noexcept;
+    void stepRelease (int slot, int64_t at) noexcept;      // at: the sample the bank is at
     /** Moves a release's cursor past the atoms that do not go to the bank, and sets its next event (or ends it). */
     void seekRelease (Release& e) noexcept;
+    /** One release table from now: RELS of `key` (table -1) or HARM table `table`, at `gain`. */
+    void playTable (int key, int table, float gain, double distance) noexcept;
+    /** Ends release slot `slot` at absolute sample `at` (the sampler's region stops with its recording): its pool
+        modes fade at kEndRate from there, its atoms on the bank leave the bank, and the slot is free. */
+    void endTable (int slot, int64_t at) noexcept;
+    /** Carries owner o's share of the bank to absolute sample `at` (exact poles). */
+    void advanceShare (int o, int64_t at) noexcept;
+    /** damp() at absolute sample `at` (the bank's state is that sample's: between chunks `now`, inside one the
+        contact's sample). */
+    void dampAt (int owner, int key, int64_t at) noexcept;
     /** Stages one mode for the pool (sigma 1/s, omega rad/s; its value at its first sample; start in samples). */
     void stage (int& count, double sigma, double omega, std::complex<float> l, std::complex<float> r, int start,
                 unsigned char tag = 0) noexcept;
@@ -148,7 +201,8 @@ private:
     void admitStaged (int count) noexcept;
     void renderGlobal (int from, int to) noexcept;
     void renderPool (int n) noexcept;
-    void inject (const Pending& e) noexcept;
+    /** Adds contact e to the bank's states (and to its owner's share), which are those of absolute sample `at`. */
+    void inject (const Pending& e, int64_t at) noexcept;
     /** log of tap k's factor g_k H_k(z) F_cur / F_meas at a pole (sigma 1/s, omega rad/s): real and imaginary part. */
     void tapFactor (const BodyStrike& s, int k, double sigma, double omega, double& logRe, double& logIm) const noexcept;
 
@@ -172,8 +226,10 @@ private:
     int poolCount = 0;
     std::vector<float> kZr, kZi, kCr, kCi, kLr, kLi, kRr, kRi, kInjLr, kInjLi, kInjRr, kInjRi;
     std::vector<int> kStart;                   // samples from the next chunk to the first sample; -1 once started
-    std::vector<unsigned char> kTag;           // kTagPedalDown: the pedal-down sound's mode (damped by liftPedal())
-    static constexpr unsigned char kTagPedalDown = 1;
+    std::vector<unsigned char> kTag;           // kTagPedalDown: the pedal-down sound's mode (damped by liftPedal());
+                                               // kTagRelease + s: a mode of release slot s (faded by endTable())
+    static constexpr unsigned char kTagPedalDown = 1, kTagRelease = 2;
+    static_assert (kTagRelease + kMaxReleases <= 255, "a release slot's tag must fit a byte");
     // Staging for one strike's modes (x taps) and the recycling scratch.
     struct Staged
     {
@@ -191,7 +247,26 @@ private:
     // start grid (samples per RELS start step).
     std::vector<int> slotOfPole;
     Release releases[kMaxReleases];
-    int releaseCount = 0, releaseStepSamples = 256;
+    int releaseCount = 0, releaseStepSamples = 256, harmStepSamples = 512;
+    bool playHarm = true, dampBank = true;
+    // A table's end: its atoms' values on the bank, summed per slot (endTable() scratch, zero between uses).
+    std::vector<std::complex<double>> endL, endR;
+    std::vector<unsigned char> endMark;
+    std::vector<int> endSlots;
+
+    // The damper on the bank (B18): each owner's share of the class G states (owner-major, padded slots), as at
+    // sample shareAt[o]; the key whose damper has landed on it (-1: none; its later contacts are moved at once).
+    std::vector<float> sLr, sLi, sRr, sRi;
+    int64_t shareAt[kMaxOwners] {};
+    int dampedKey[kMaxOwners] {};
+    struct FadeRank
+    {
+        float benefit;                         // the share's energy the damper takes off a slot, integrated
+        float rate;                            // 1/s
+        int slot;
+    };
+    std::vector<FadeRank> fadeRank;            // damp() scratch, per slot
+    static constexpr double kFadeResidual = 1.0e-4;   // the damper leaves at most this share of the benefit
 
     alignas (32) float accL[kChunk][kLanes] {};
     alignas (32) float accR[kChunk][kLanes] {};

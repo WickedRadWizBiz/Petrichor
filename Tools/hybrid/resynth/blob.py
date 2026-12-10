@@ -84,6 +84,18 @@ PEDL       the sustain pedal's own sound (resynth/pedal.py, <model-dir>/release/
              T > 0: f32 start step (s), then per table (12 bytes): u8 kind (0 down, 1 up), u8 variant (1, 2), u16 modes
              N, f32 volume (dB: the SFZ's -20 down, -19 up), f32 source seconds (the recording's length: audit_blob's
              2 % rule), then per table in order, N modes as RELS's local modes
+HARM       the release string resonance (B18; resynth/harm.py, <model-dir>/release/harm.npz): the SFZ's harm{L,S,V3}
+           recordings per 3-key zone as modal tables; u32 tables T (0: empty), and if T > 0:
+             f32 start step (s, 512 / 48000), f32 note amp_veltrack (0.73), u8 extra decays E, 3 x u8 0,
+             f32 extra decays [E] (1/s)
+             per table (24 bytes): u8 set (0 harmL, 1 harmS, 2 harmV3), u8 zone (its anchor key), u8 lokey, u8 hikey,
+               u8 lovel, u8 hivel (the SFZ's region: the table plays at the release of a key and velocity inside),
+               u16 source ms (the recording's length, floored: audit_blob's 2 % rule), f32 volume (dB), f32
+               amp_veltrack, f32 rt_decay (dB per second of note age), u16 global atoms, u16 local modes
+             global atoms, per table in order (12 bytes, RELS's form; start in this section's steps)
+             local modes, per table in order (18 bytes, RELS's form)
+           A table's sound is RELS's x_ch(t) from the release; its level the SFZ's for the region: 10^(volume / 20) x
+           (1 - vt (1 - (v / 127)^2)) / (1 - vt_note (1 - (v / 127)^2)) x 10^(-rt_decay x note age / 20).
 META       u32 length + credit string (UTF-8), then u32 anchors, per anchor in KEYS order:
            u8 key, 3 pad, f32 L/R correlation (layer 10 amplitudes, 0..1), f32 source seconds (the recording length
            the analysis used, so audit_blob can compare parameters to samples)
@@ -126,7 +138,7 @@ SILENT_FLOOR_DB = -150.0
 CREDIT = "Salamander Grand Piano V3 by Alexander Holm, CC BY 3.0"
 KEY_RECORD = 80
 MODE_RECORD = 10 + LAYERS * 2 * 4        # 138
-TAGS = ("HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "META")
+TAGS = ("HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "HARM", "META")
 
 
 def section(tag, payload):
@@ -190,7 +202,8 @@ def build(model_dir):
     body = b"".join([
         section("HEAD", head), section("KEYS", b"".join(kb)), section("STRG", b"".join(sb)),
         section("GLOB", build_glob(m, keys)), section("STRK", build_strk(m, keys)),
-        section("RELS", build_rels(model_dir, m)), section("PEDL", build_pedl(model_dir)), section("META", meta)])
+        section("RELS", build_rels(model_dir, m)), section("PEDL", build_pedl(model_dir)),
+        section("HARM", build_harm(model_dir, m)), section("META", meta)])
     return MAGIC + struct.pack("<I", 8 + len(body)) + body
 
 
@@ -419,6 +432,146 @@ def verify_release(data, model_dir):
             count += len(t["modes"])
     return worst[0], worst[1], count
 
+
+# --- class R (B18): the release string resonance -------------------------------------------------------------------
+HARM_HEADER = 16
+HARM_TABLE_RECORD = 24
+HARM_SETS = ("L", "S", "V3")
+
+
+def build_harm(model_dir, m=None, glob_poles=None):
+    """The HARM payload from <model-dir>/release/harm.npz (empty when absent); its atoms name GLOB poles, checked
+    against the model's (or the given) poles as RELS's are."""
+    import numpy as np
+    path = os.path.join(release_dir(model_dir), "harm.npz")
+    if not os.path.exists(path):
+        return struct.pack("<I", 0)
+    z = np.load(path, allow_pickle=False)
+    if glob_poles is None:
+        g = m.global_modes if m is not None else None
+        glob_poles = None if g is None else (np.asarray(g["freq"], float), np.asarray(g["decay"], float))
+    gp = np.asarray(z["g_pole"], int)
+    if len(gp):
+        assert glob_poles is not None, "harm.npz has global atoms but the model has no class G"
+        gf, gd = glob_poles
+        assert gp.max() < len(gf), "harm.npz names GLOB poles the model does not have: rerun resynth/harm.py"
+        assert np.allclose(gf[gp], z["g_pole_freq"], rtol=1e-6) and np.allclose(gd[gp], z["g_pole_decay"], rtol=1e-6), \
+            "harm.npz was fitted on other GLOB poles: rerun resynth/harm.py on this model"
+    T = len(z["zone"])
+    extras = [float(e) for e in np.asarray(z["extra_decays"])]
+    g_off, l_off = np.asarray(z["g_offset"]), np.asarray(z["l_offset"])
+    assert len(g_off) == T + 1 and len(l_off) == T + 1
+    out = [struct.pack("<IffB3x", T, float(z["step"]) / RELS_FS, float(z["note_veltrack"]), len(extras)),
+           struct.pack(f"<{len(extras)}f", *extras)]
+    for i in range(T):
+        ng, nl = int(g_off[i + 1] - g_off[i]), int(l_off[i + 1] - l_off[i])
+        ms = int(z["source_ms"][i])
+        assert ng < 65536 and nl < 65536 and 0 <= ms < 65536
+        out.append(struct.pack("<BBBBBBHfffHH", int(z["set"][i]), int(z["zone"][i]), int(z["lokey"][i]), int(z["hikey"][i]),
+                               int(z["lovel"][i]), int(z["hivel"][i]), ms, float(z["volume_db"][i]), float(z["veltrack"][i]),
+                               float(z["rt_decay"][i]), ng, nl))
+    ga, la = np.asarray(z["g_amp"]).reshape(-1, 2), np.asarray(z["l_amp"]).reshape(-1, 2)
+    gq, ge, lq = np.asarray(z["g_q"], int), np.asarray(z["g_extra"], float), np.asarray(z["l_q"], int)
+    atoms, locs = [], []
+    for i in range(T):
+        a0, a1, b0, b1 = int(g_off[i]), int(g_off[i + 1]), int(l_off[i]), int(l_off[i + 1])
+        assert np.all(np.diff(gq[a0:a1]) >= 0), "a table's atoms must be in start order (the engine walks them so)"
+        if a1 == a0 and b1 == b0:
+            continue
+        recs = _amp_records(np.concatenate([ga[a0:a1], la[b0:b1]], axis=0))     # one silent floor per table
+        for j in range(a1 - a0):
+            e = ge[a0 + j]
+            ei = 0 if e == 0 else 1 + int(np.argmin([abs(x - e) for x in extras]))
+            assert (ei == 0 or abs(extras[ei - 1] - e) < 1e-9) and 0 <= gq[a0 + j] < 256
+            atoms.append(struct.pack("<HBB", int(gp[a0 + j]), int(gq[a0 + j]), ei) + recs[j])
+        for j in range(b1 - b0):
+            assert 0 <= lq[b0 + j] < 65536
+            locs.append(struct.pack("<ffH", float(z["l_freq"][b0 + j]), float(z["l_decay"][b0 + j]), int(lq[b0 + j]))
+                        + recs[a1 - a0 + j])
+    payload = b"".join(out + atoms + locs)
+    assert len(payload) == harm_length(T, len(extras), len(atoms), len(locs))
+    return payload
+
+
+def harm_length(T, E, atoms, locals_):
+    return 4 if T == 0 else HARM_HEADER + 4 * E + HARM_TABLE_RECORD * T + RELS_ATOM_RECORD * atoms + RELS_LOCAL_RECORD * locals_
+
+
+def harm_table_bytes(t):
+    """A table's own bytes (its record, atoms and local modes): what audit_blob holds against its recording."""
+    return HARM_TABLE_RECORD + RELS_ATOM_RECORD * len(t["atoms"]) + RELS_LOCAL_RECORD * len(t["local"])
+
+
+def decode_harm(payload):
+    """HARM -> None (empty) or dict(step, note_veltrack, extras, tables: [dict(set, zone, lokey, hikey, lovel, hivel,
+    source_ms, volume_db, veltrack, rt_decay, atoms: [dict(pole, start, extra, amp)], local: [dict(freq, decay, start,
+    amp)])]) with amp = [(dB or None, rad)] x (L, R)."""
+    T = struct.unpack_from("<I", payload, 0)[0]
+    if T == 0:
+        if len(payload) != 4:
+            raise ValueError("empty HARM must be 4 bytes")
+        return None
+    step, vtn, E = struct.unpack_from("<ffB", payload, 4)
+    extras = list(struct.unpack_from(f"<{E}f", payload, HARM_HEADER))
+    pos, tabs = HARM_HEADER + 4 * E, []
+    for _ in range(T):
+        st, zone, lok, hik, lov, hiv, ms, vol, vt, rt, ng, nl = struct.unpack_from("<BBBBBBHfffHH", payload, pos)
+        if st >= len(HARM_SETS):
+            raise ValueError("HARM table of an unknown set")
+        tabs.append(dict(set=HARM_SETS[st], zone=zone, lokey=lok, hikey=hik, lovel=lov, hivel=hiv, source_ms=ms,
+                         volume_db=vol, veltrack=vt, rt_decay=rt, n_atoms=ng, n_local=nl))
+        pos += HARM_TABLE_RECORD
+    if len(payload) != harm_length(T, E, sum(t["n_atoms"] for t in tabs), sum(t["n_local"] for t in tabs)):
+        raise ValueError("HARM length does not match its counts")
+    for t in tabs:
+        t["atoms"] = []
+        for _ in range(t["n_atoms"]):
+            pole, st, ei = struct.unpack_from("<HBB", payload, pos)
+            if ei > E:
+                raise ValueError("HARM atom names an extra decay the header does not hold")
+            t["atoms"].append(dict(pole=pole, start=st, extra=0.0 if ei == 0 else extras[ei - 1], amp=_amp_at(payload, pos + 4)))
+            pos += RELS_ATOM_RECORD
+    for t in tabs:
+        t["local"] = []
+        for _ in range(t["n_local"]):
+            f, d, st = struct.unpack_from("<ffH", payload, pos)
+            t["local"].append(dict(freq=f, decay=d, start=st, amp=_amp_at(payload, pos + 10)))
+            pos += RELS_LOCAL_RECORD
+    return dict(step=step, note_veltrack=vtn, extras=extras, tables=tabs)
+
+
+def verify_harm(data, model_dir):
+    """(worst dB, worst degrees, atoms + modes) of HARM against harm.npz."""
+    import numpy as np
+    sec = parse(data)
+    h = decode_harm(sec["HARM"]) if "HARM" in sec else None
+    path = os.path.join(release_dir(model_dir), "harm.npz")
+    if not os.path.exists(path):
+        assert h is None, "HARM holds tables but the model directory has no harm.npz"
+        return 0.0, 0.0, 0
+    assert h is not None, "harm.npz present but HARM empty"
+    z = np.load(path, allow_pickle=False)
+    ga, la = np.asarray(z["g_amp"]).reshape(-1, 2), np.asarray(z["l_amp"]).reshape(-1, 2)
+    go, lo = np.asarray(z["g_offset"]), np.asarray(z["l_offset"])
+    worst, count = [0.0, 0.0], 0
+    for i, t in enumerate(h["tables"]):
+        assert t["zone"] == int(z["zone"][i]) and t["source_ms"] == int(z["source_ms"][i])
+        amp = np.concatenate([ga[go[i]:go[i + 1]], la[lo[i]:lo[i + 1]]], axis=0)
+        peak = np.abs(amp).max() if amp.size else 1.0
+        for j, a in enumerate(t["atoms"]):
+            assert a["pole"] == int(z["g_pole"][go[i] + j]) and a["start"] == int(z["g_q"][go[i] + j])
+        refs = [(a, ga[go[i] + j]) for j, a in enumerate(t["atoms"])] + [(a, la[lo[i] + j]) for j, a in enumerate(t["local"])]
+        for a, ref in refs:
+            for c in range(2):
+                db, ph = a["amp"][c]
+                if db is None:
+                    assert abs(ref[c]) < peak * 10 ** (SILENT_FLOOR_DB / 20) * (1 + 1e-9) or ref[c] == 0
+                    continue
+                worst[0] = max(worst[0], abs(db - 20 * math.log10(abs(ref[c]))))
+                dphi = abs(math.degrees(ph - np.angle(ref[c])))
+                worst[1] = max(worst[1], min(dphi, 360 - dphi))
+        count += len(refs)
+    return worst[0], worst[1], count
 
 STRK_STEP = 0.00025
 
@@ -753,9 +906,11 @@ def cmd_verify(a):
     worst_rel = max(worst_rel, gw[2], kw[2])
     rw = verify_release(open(a.blob, "rb").read(), a.model_dir)
     worst_db, worst_deg = max(worst_db, rw[0]), max(worst_deg, rw[1])
+    hw = verify_harm(open(a.blob, "rb").read(), a.model_dir)
+    worst_db, worst_deg = max(worst_db, hw[0]), max(worst_deg, hw[1])
     print(f"verify: {len(d['anchors'])} anchors, worst magnitude error {worst_db:.5f} dB, phase {worst_deg:.5f} deg, "
           f"frequency/decay relative {worst_rel:.2e} (GLOB: {gw[3]} poles, STRK: {kw[3]} modes, delays exact; "
-          f"RELS + PEDL: {rw[2]} atoms and modes)")
+          f"RELS + PEDL: {rw[2]} atoms and modes, HARM: {hw[2]})")
     if worst_db > 0.0051 or worst_deg > 0.0052 or worst_rel > 1e-6:
         sys.exit("verify: quantisation error above spec")
 
@@ -805,7 +960,7 @@ def cmd_write(a):
 
 
 def cmd_splice(a):
-    """Replace RELS and PEDL of an existing blob with the ones built from a model directory's release/ (the S/G/K
+    """Replace RELS, PEDL and HARM of an existing blob with the ones built from a model directory's release/ (the S/G/K
     sections and their counts are kept byte for byte; the atoms are checked against the blob's own GLOB poles)."""
     import numpy as np
     data = open(a.blob, "rb").read()
@@ -821,7 +976,8 @@ def cmd_splice(a):
         poles = (np.array([v[0] for v in vals], float), np.array([v[1] for v in vals], float))
     sec["RELS"] = build_rels(a.model_dir, glob_poles=poles)
     sec["PEDL"] = build_pedl(a.model_dir)
-    for t in ("RELS", "PEDL"):
+    sec["HARM"] = build_harm(a.model_dir, glob_poles=poles)
+    for t in ("RELS", "PEDL", "HARM"):
         if t not in order:
             order.insert(order.index("META") if "META" in order else len(order), t)
     body = b"".join(section(t, sec[t]) for t in order)
