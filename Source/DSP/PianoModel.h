@@ -3,7 +3,6 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <vector>
 
 namespace petrichor
@@ -84,7 +83,7 @@ public:
     /** Onset in seconds for a blend (linear between the two layers). */
     float onsetAt (int a, const LayerBlend& blend) const noexcept;
 
-    const char* credit() const noexcept { return creditText.c_str(); }
+    const char* credit() const noexcept { return creditText.empty() ? "" : creditText.data(); }
 
 private:
     struct Anchor
@@ -110,7 +109,7 @@ private:
     std::vector<Anchor> anchors;
     int centres[kLayers] {};
     float magStepDb = 0.01f;
-    std::string creditText;
+    std::vector<char> creditText;   // NUL-terminated (no std::string: the WebAssembly build has no exceptions)
 };
 
 } // namespace petrichor

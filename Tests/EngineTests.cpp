@@ -271,13 +271,67 @@ void testKolmogorovSpectrum()
     CHECK (flatRatio > 0.6 && flatRatio < 1.7, "flat below corner, ratio %f", flatRatio);
 }
 
+/** Piano I's model at a key and MIDI velocity, as the voice plays it: the nearest anchor transposed,
+    the layer blend, the onset. Each mode's frequency (Hz, x a4/440), decay (1/s), L/R amplitude and partial. */
+struct ModelNote
+{
+    std::vector<double> freq, decay;
+    std::vector<std::complex<double>> left, right;
+    std::vector<int> partial;
+    double onsetSeconds = 0.0;   // the first sample's model time (the onset, rounded up to the sample grid)
+};
+
+ModelNote modelNote (int key, double midiVelocity, double a4 = 440.0)
+{
+    const auto& pm = PianoModel::instance();
+    ModelNote m;
+    int d = 0;
+    const int a = pm.nearestAnchor (key, d);
+    const double tr = std::pow (2.0, d / 12.0);
+    const auto blend = pm.layerBlend ((float) midiVelocity);
+    m.onsetSeconds = std::ceil ((double) pm.onsetAt (a, blend) * kFs - 1.0e-9) / kFs;
+    for (int i = 0; i < pm.modeCount (a); ++i)
+    {
+        const double f = (double) pm.ratio (a, i) * (double) pm.f1 (a) * tr * a4 / 440.0;
+        if (! (f < 0.49 * kFs))
+            continue;
+        m.freq.push_back (f);
+        m.decay.push_back ((double) pm.decay (a, i) * tr);
+        const auto l = pm.amplitudeAt (a, i, blend, 0), r = pm.amplitudeAt (a, i, blend, 1);
+        m.left.emplace_back (l.real(), l.imag());
+        m.right.emplace_back (r.real(), r.imag());
+        m.partial.push_back (pm.partial (a, i));
+    }
+    return m;
+}
+
+/** Energy-weighted centre of a partial's unison components (within 3 % of its strongest). */
+double modelPartialCentre (const ModelNote& m, int partial)
+{
+    auto energyOf = [&] (size_t i) { return 0.5 * (std::norm (m.left[i]) + std::norm (m.right[i])) / (2.0 * std::max (m.decay[i], 1.0e-3)); };
+    int dom = -1;
+    for (size_t i = 0; i < m.freq.size(); ++i)
+        if (m.partial[i] == partial && (dom < 0 || energyOf (i) > energyOf ((size_t) dom)))
+            dom = (int) i;
+    if (dom < 0)
+        return 0.0;
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < m.freq.size(); ++i)
+        if (m.partial[i] == partial && std::abs (m.freq[i] / m.freq[(size_t) dom] - 1.0) < 0.03)
+        {
+            num += energyOf (i) * m.freq[i];
+            den += energyOf (i);
+        }
+    return num / den;
+}
+
 void testPitchAndInharmonicity()
 {
     std::printf ("Piano pitch and inharmonicity\n");
     PianoVoice v;
     v.prepare (kFs, 7);
     StrikeSettings s;
-    s.unisonCents = 0.0f;
+    s.unisonCents = 0.0f; // the unison components meet at their partial's centre: one clean peak
     s.crackLevel = 0.0f;
     s.absorption = 0.0f;
 
@@ -295,24 +349,28 @@ void testPitchAndInharmonicity()
         return out;
     };
 
+    // Piano I plays the recorded tuning (x a4 / 440): A4 sits where the Salamander's A4 did, within
+    // 1 cent of the model's partial-1 centre and within 25 cents of equal temperament.
     const auto a4 = renderKey (69, 0.6f, 1.5);
     const size_t n = 1 << 16;
     auto mag = magnitudeSpectrum (a4, 2000, n);
     const double f1 = peakHz (mag, kFs, n, 400.0, 480.0);
-    std::printf ("  A4 fundamental %.2f Hz\n", f1);
-    CHECK (std::abs (f1 - 440.0) < 0.5, "A4 = %f", f1);
+    const double modelF1 = modelPartialCentre (modelNote (69, 0.6 * 127.0), 1);
+    std::printf ("  A4 fundamental %.2f Hz (model %.2f Hz, %+.2f cents; %+.1f cents from 440)\n", f1, modelF1,
+                 1200.0 * std::log2 (f1 / modelF1), 1200.0 * std::log2 (f1 / 440.0));
+    CHECK (std::abs (1200.0 * std::log2 (f1 / modelF1)) < 1.0, "A4 = %f, model %f", f1, modelF1);
+    CHECK (std::abs (1200.0 * std::log2 (f1 / 440.0)) < 25.0, "A4 = %f", f1);
 
     // C2: Piano I's partials sit where the recorded Yamaha C5's did - stretched by the stiff
-    // string, irregularities and all (the measured ratio f_12 / f_1).
+    // string, irregularities and all (the model's ratio f_12 / f_1).
     const int key = 36;
     const auto c2 = renderKey (key, 0.8f, 2.0);
     mag = magnitudeSpectrum (c2, 1000, n);
     const double f1c = peakHz (mag, kFs, n, 60.0, 70.0);
-    PianoHybrid::Partials data;
-    PianoHybrid::instance().partials (key, 0.8f * 127.0f, data);
-    const double predicted = f1c * data.ratio[11];
+    const auto note = modelNote (key, 0.8 * 127.0);
+    const double predicted = f1c * modelPartialCentre (note, 12) / modelPartialCentre (note, 1);
     const double measured = peakHz (mag, kFs, n, predicted * 0.99, predicted * 1.01);
-    std::printf ("  C2: partial 12 at %.2f Hz (harmonic %.2f, measured ratio predicts %.2f)\n", measured, 12.0 * f1c, predicted);
+    std::printf ("  C2: partial 12 at %.2f Hz (harmonic %.2f, model ratio predicts %.2f)\n", measured, 12.0 * f1c, predicted);
     CHECK (std::abs (measured - predicted) < 0.6, "partial 12 %f vs %f", measured, predicted);
     CHECK (measured - 12.0 * f1c > 1.0, "partials are stretched");
 }
@@ -406,63 +464,117 @@ void testThunderIsOnlyTheStrike()
     }
 }
 
-void testPianoIIsResynthesised()
+void testPianoIIsSynthesised()
 {
-    std::printf ("Piano I: resynthesised from the Salamander Grand (Yamaha C5)\n");
-    const auto& hybrid = PianoHybrid::instance();
-    CHECK (hybrid.isValid() && hybrid.getNumAnchors() == 30, "measured data loaded");
+    std::printf ("Piano I: synthesised from the Salamander Grand model (Yamaha C5), no recorded audio\n");
+    const auto& pm = PianoModel::instance();
+    CHECK (pm.isValid() && pm.numAnchors() > 0, "model loaded (%d anchors)", pm.numAnchors());
 
-    PianoVoice v;
-    v.prepare (kFs, 5);
+    auto renderVoice = [] (int key, int velocity, StrikeSettings s, double seconds, std::vector<float>& l,
+                           std::vector<float>& r, int* jitter = nullptr, bool* fromModel = nullptr) {
+        PianoVoice v;
+        v.prepare (kFs, 5);
+        v.strike (key, (float) velocity / 127.0f, s);
+        if (jitter != nullptr)
+        {
+            *jitter = 0;
+            while (*jitter < v.getForceLength() && v.getForce()[*jitter] <= 0.0f)
+                ++*jitter;
+        }
+        if (fromModel != nullptr)
+            *fromModel = v.usesModel();
+        l.assign ((size_t) (seconds * kFs), 0.0f);
+        r.assign (l.size(), 0.0f);
+        WindState calm;
+        VoiceWindSettings ws;
+        for (size_t pos = 0; pos < l.size(); pos += 32)
+        {
+            const int n = (int) std::min<size_t> (32, l.size() - pos);
+            v.controlTick (calm, ws, 0.0f, 32.0f / (float) kFs);
+            v.render (l.data() + pos, r.data() + pos, n);
+        }
+    };
+
     StrikeSettings s;
     s.crackLevel = 0.0f;
     s.absorption = 0.0f;
     s.multipath = 0.0f;
-    s.unisonCents = 0.0f;
     s.rumbleLevel = 0.0f;
-    v.strike (60, 80.0f / 127.0f, s);
-    std::vector<float> out ((size_t) (4.0 * kFs));
-    WindState calm;
-    VoiceWindSettings ws;
-    for (size_t pos = 0; pos < out.size(); pos += 32)
+
+    // The voice is the model: L and R against a double-precision synthesis of the same modes
+    // (sum Re(A e^(lambda t)) from the onset, x the global gain), at three keys and velocities.
+    const double gain = std::pow (10.0, PianoVoice::modelGainDb() / 20.0);
+    const int cases[3][2] = { { 60, 80 }, { 33, 124 }, { 72, 40 } };
+    std::vector<float> l, r;
+    for (const auto& c : cases)
     {
-        v.controlTick (calm, ws, 0.0f, 32.0f / (float) kFs);
-        v.render (out.data() + pos, 32);
+        const int key = c[0], velocity = c[1];
+        int jitter = 0;
+        bool fromModel = false;
+        renderVoice (key, velocity, s, 2.0, l, r, &jitter, &fromModel);
+        const auto m = modelNote (key, std::round ((double) velocity / 127.0 * 127.0 * 1000.0) / 1000.0);
+        double err = 0.0, sig = 0.0;
+        for (size_t t = 0; t < l.size(); ++t)
+        {
+            std::complex<double> yl = 0.0, yr = 0.0;
+            if (t >= (size_t) jitter)
+            {
+                const double time = m.onsetSeconds + (double) (t - (size_t) jitter) / kFs;
+                for (size_t i = 0; i < m.freq.size(); ++i)
+                {
+                    const auto e = std::exp (std::complex<double> (-m.decay[i], 2.0 * M_PI * m.freq[i]) * time);
+                    yl += m.left[i] * e;
+                    yr += m.right[i] * e;
+                }
+            }
+            const double rl = gain * yl.real(), rr = gain * yr.real();
+            err += (l[t] - rl) * (l[t] - rl) + (r[t] - rr) * (r[t] - rr);
+            sig += rl * rl + rr * rr;
+        }
+        const double nullDb = 10.0 * std::log10 (err / std::max (sig, 1.0e-30));
+        std::printf ("  key %d V=%d: %zu modes, voice vs model %.1f dB\n", key, velocity, m.freq.size(), nullDb);
+        CHECK (fromModel && nullDb < -40.0, "key %d V=%d: the voice reproduces the model (%f dB)", key, velocity, nullDb);
     }
 
-    // The spectrum follows the recording: partials 2 and 3 against partial 1, as fitted.
-    PianoHybrid::Partials data;
-    hybrid.partials (60, 80.0f, data);
+    // The spectrum follows the model: partials 2 and 3 against partial 1, against the same analysis
+    // of the model's own synthesis.
+    int jitter60 = 0;
+    renderVoice (60, 80, s, 4.0, l, r, &jitter60);
+    const auto out = mono (l, r);
+    const auto m60 = modelNote (60, 80.0);
     const size_t n = 16384, start = (size_t) (0.05 * kFs);
-    const double t = (start + n / 2) / kFs;
+    std::vector<float> reference (start + n, 0.0f);
+    for (size_t t = start; t < start + n; ++t)
+    {
+        const double time = m60.onsetSeconds + (double) (t - (size_t) jitter60) / kFs;
+        std::complex<double> y = 0.0;
+        for (size_t i = 0; i < m60.freq.size(); ++i)
+            y += 0.5 * (m60.left[i] + m60.right[i]) * std::exp (std::complex<double> (-m60.decay[i], 2.0 * M_PI * m60.freq[i]) * time);
+        reference[t] = (float) (gain * y.real());
+    }
     const auto mag = magnitudeSpectrum (out, start, n);
+    const auto magRef = magnitudeSpectrum (reference, start, n);
     const double f1 = peakHz (mag, kFs, n, 250.0, 275.0);
-    auto level = [&] (int p) {
-        const double hz = f1 * data.ratio[p - 1];
+    auto level = [&] (const std::vector<double>& spectrum, int p) {
+        const double hz = modelPartialCentre (m60, p);
         const size_t bin = (size_t) std::lround (hz * n / kFs);
         double peak = 0.0;
-        for (size_t i = bin - 3; i <= bin + 3; ++i) peak = std::max (peak, mag[i]);
+        for (size_t i = bin - 3; i <= bin + 3; ++i) peak = std::max (peak, spectrum[i]);
         return 20.0 * std::log10 (peak);
-    };
-    auto predicted = [&] (int p) {
-        const size_t q = (size_t) (p - 1);
-        const std::complex<double> z = data.amp[q] * std::exp (-data.sigma1[q] * t)
-            + data.amp[q] * data.after[q] * std::exp (-data.sigma2[q] * t) * std::polar (1.0, (double) data.phase[q]);
-        return 20.0 * std::log10 (std::abs (z));
     };
     for (int p : { 2, 3 })
     {
-        const double got = level (p) - level (1), want = predicted (p) - predicted (1);
-        std::printf ("  C4 V=80: partial %d at %+.1f dB re partial 1 (recording %+.1f dB)\n", p, got, want);
-        CHECK (std::abs (got - want) < 2.5, "partial %d level %f vs %f", p, got, want);
+        const double got = level (mag, p) - level (mag, 1), want = level (magRef, p) - level (magRef, 1);
+        std::printf ("  C4 V=80: partial %d at %+.1f dB re partial 1 (model %+.1f dB)\n", p, got, want);
+        CHECK (std::abs (got - want) < 0.5, "partial %d level %f vs %f", p, got, want);
     }
 
     // The double decay of a real string: the prompt sound falls away, the aftersound sings on.
     auto fundamentalDb = [&] (double at) {
-        const size_t m = 8192;
-        const auto spec = magnitudeSpectrum (out, (size_t) (at * kFs), m);
+        const size_t w = 8192;
+        const auto spec = magnitudeSpectrum (out, (size_t) (at * kFs), w);
         double peak = 0.0;
-        const size_t bin = (size_t) std::lround (f1 * m / kFs);
+        const size_t bin = (size_t) std::lround (f1 * w / kFs);
         for (size_t i = bin - 2; i <= bin + 2; ++i) peak = std::max (peak, spec[i]);
         return 20.0 * std::log10 (peak);
     };
@@ -471,23 +583,45 @@ void testPianoIIsResynthesised()
     std::printf ("  C4 fundamental decays %.1f dB/s at first, %.1f dB/s later\n", early, late);
     CHECK (early > 1.8 * late && late > 0.0, "prompt sound, then aftersound");
 
-    // The strike's measured noise (hammer, action, soundboard) is in the attack, between the partials.
-    const size_t na = 4096;
-    const auto attack = magnitudeSpectrum (out, 0, na);
-    double total = 0.0, between = 0.0;
-    for (size_t i = 1; i < attack.size(); ++i)
+    // Stereo as recorded: L and R differ; stereo width 0 folds them to mono exactly.
     {
-        const double hz = (double) i * kFs / na;
-        double nearest = 1.0e9;
-        for (int p = 1; p <= data.count; ++p)
-            nearest = std::min (nearest, std::abs (hz - f1 * data.ratio[p - 1]));
-        const double e = attack[i] * attack[i];
-        total += e;
-        if (nearest > 40.0 && hz > 30.0)
-            between += e;
+        double diff = 0.0, sum = 0.0;
+        for (size_t t = 0; t < l.size(); ++t) { diff += std::abs ((double) l[t] - r[t]); sum += std::abs ((double) l[t]) + std::abs ((double) r[t]); }
+        std::printf ("  stereo: |L - R| / (|L| + |R|) = %.3f at width 0.7\n", diff / sum);
+        CHECK (diff > 0.02 * sum, "Piano I is stereo");
+        StrikeSettings mono0 = s;
+        mono0.stereoWidth = 0.0f;
+        std::vector<float> l0, r0;
+        renderVoice (60, 80, mono0, 0.5, l0, r0);
+        CHECK (l0 == r0, "stereo width 0: mono");
     }
-    std::printf ("  attack energy between the partials: %.2f %%\n", 100.0 * between / total);
-    CHECK (between > 0.002 * total, "the strike's own noise is there");
+
+    // Hammer hardness re-voices the recorded strike (the difference force through d = A / F_meas):
+    // harder is brighter, the una corda darker; default hardness is the recording.
+    auto brightness = [&] (float hardness, bool soft) {
+        StrikeSettings h = s;
+        h.hammerHardness = hardness;
+        h.softPedal = soft;
+        std::vector<float> hl, hr;
+        renderVoice (60, 90, h, 0.6, hl, hr);
+        const auto spec = magnitudeSpectrum (mono (hl, hr), 0, 16384);
+        return centroidHz (spec, kFs, 16384);
+    };
+    const double dull = brightness (0.2f, false), recorded = brightness (0.5f, false), bright = brightness (0.9f, false);
+    const double unaCorda = brightness (0.5f, true);
+    std::printf ("  C4 V=90 centroid: hardness 0.2 %.0f Hz, 0.5 %.0f Hz, 0.9 %.0f Hz; una corda %.0f Hz\n", dull, recorded, bright, unaCorda);
+    CHECK (dull < recorded && recorded < bright, "hardness re-voices the strike");
+    CHECK (unaCorda < recorded, "una corda is darker");
+
+    // Louder is louder: the model's velocity layers.
+    auto rms = [&] (int velocity) {
+        std::vector<float> vl, vr;
+        renderVoice (60, velocity, s, 0.5, vl, vr);
+        return 10.0 * std::log10 (energy (mono (vl, vr), 0, vl.size()) / (double) vl.size());
+    };
+    const double pp = rms (30), mf = rms (80), ff = rms (124);
+    std::printf ("  C4 level: V=30 %.1f dB, V=80 %.1f dB, V=124 %.1f dB\n", pp, mf, ff);
+    CHECK (pp < mf - 3.0 && mf < ff - 3.0, "velocity layers");
 }
 
 void testStrouhalLfoRate()
@@ -1107,7 +1241,7 @@ int main()
     testPitchAndInharmonicity();
     testVelocityIsDistance();
     testThunderIsOnlyTheStrike();
-    testPianoIIsResynthesised();
+    testPianoIIsSynthesised();
     testStrouhalLfoRate();
     testRainCoupling();
     testThunderIsTheHammer();

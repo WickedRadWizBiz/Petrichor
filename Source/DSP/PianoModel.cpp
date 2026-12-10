@@ -195,7 +195,11 @@ bool PianoModel::parse() noexcept
         Reader m { spans[META].p, spans[META].n };
         const std::size_t n = m.u32();
         if (m.ok && n <= spans[META].n - 4)
-            creditText.assign ((const char*) spans[META].p + 4, n);
+        {
+            const char* text = (const char*) spans[META].p + 4;
+            creditText.assign (text, text + n);
+            creditText.push_back ('\0');
+        }
     }
     return true;
 }

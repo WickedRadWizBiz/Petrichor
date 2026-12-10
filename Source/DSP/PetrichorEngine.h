@@ -112,7 +112,6 @@ private:
     StrikeSettings makeStrikeSettings() const noexcept;
     int findVoiceForKey (int key) const noexcept;
     int findFreeOrStealVoice() noexcept;
-    float keyPan (int key) const noexcept;
 
     double sampleRate = 48000.0;
     EngineParams params;
@@ -123,7 +122,7 @@ private:
     WindAir air;
 
     SympatheticResonance sympathetic;
-    std::vector<float> voiceBuffer, sideBuffer, pianoMono, pianoLeft, pianoRight, patterLeft, patterRight;
+    std::vector<float> voiceLeft, voiceRight, pianoMono, pianoLeft, pianoRight, patterLeft, patterRight;
 
     // What the rain hears of the piano, measured on the dry piano bus.
     PianoFollow pianoFollow;

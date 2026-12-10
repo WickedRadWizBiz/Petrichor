@@ -95,5 +95,20 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   19-anchor blob and the frozen snapshot for the Python null test, so it does not wait for B4. After B4, the blob is
   regenerated and B8's null test re-run with the treble.
 
+- B8 round 1 (Opus 5.5 high): pass. Director verified: build clean; 1157 checks 0 failures; perf 2.6x real time
+  (64 voices, all weather); null_test.py PASS (engine vs Python snapshot worst -63.3 dB; Piano II vs baseline
+  -123.6..-127.6 dB); engine score_all 6 keys partials 0.65 (Python 0.61); the gate's output on the baseline
+  renderer is byte-identical after B8 trimmed analyse_salamander.py; all importers load; note-on to sound 0.33 ms
+  (the null test's 5-12 ms lags are the Python renderer's onset pre-roll, not engine latency); web build passes.
+  Deviation accepted: the strike is the fitted state at the onset sample plus a drive by (force - measured pulse),
+  regularised (eps = 0.2 x smooth gamma spectrum); identical at defaults, avoids blow-ups in the pulse's nulls.
+  Also fixed by B8: sympathetic combs were 4-15 cents flat (loss-filter delay understated).
+  Follow-ups: B13 - demos 2-10 dB louder (03/04 reach the soft knee), fused rain 2-5 dB louder vs the dry note,
+  mid-morph level dip (A1 -8 dB at c = 0.5), hardness revoicing can boost a partial up to x14.5 in pulse nulls
+  (check a hardness sweep is smooth); B11 - very slow weak modes keep undamped voices alive (CPU, stealing);
+  B16 - stale docs listed by B8 (residual/250 ms/mu-law, two-mode, kMeasuredTrimDb, PianoHybrid, directives 8-9,
+  formula rows, damper, key pan, --note args, comb comment). Key balance: recorded (decision in the plan; user told).
+
 ## Next action
-- Wait for B4 and B8; then B5 (Opus, body bank); regenerate the blob from B4's model (blob.py write + audit_blob.py).
+- Wait for B4; regenerate the blob from its model (blob.py write + audit_blob.py), re-run null_test with the treble;
+  then B5 (Opus, body bank) and B10 (Opus, rumble aftertouch; depends on B8 only).

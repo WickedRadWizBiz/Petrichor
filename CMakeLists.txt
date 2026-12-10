@@ -15,21 +15,9 @@ endif()
 #==============================================================================
 # Engine: pure C++17, no JUCE. Everything audible lives here.
 
-# Piano I's measured data (Tools/hybrid/analyse_salamander.py) is embedded as plain C++ by a small
-# host tool, so the engine needs no resource system.
+# Piano I's synthesis model (poles and complex amplitudes, Tools/hybrid/resynth/blob.py) is embedded as
+# plain C++ by a small host tool, so the engine needs no resource system. No audio is embedded.
 add_executable(petrichor_bin2cpp Tools/BinToCpp.cpp)
-set(PETRICHOR_HYBRID_BIN ${CMAKE_CURRENT_SOURCE_DIR}/Source/DSP/Data/piano_hybrid.bin)
-set(PETRICHOR_HYBRID_CPP ${CMAKE_CURRENT_BINARY_DIR}/generated/PianoHybridBlob.cpp)
-add_custom_command(
-    OUTPUT  ${PETRICHOR_HYBRID_CPP}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
-    COMMAND petrichor_bin2cpp ${PETRICHOR_HYBRID_BIN} ${PETRICHOR_HYBRID_CPP} pianoHybrid
-    DEPENDS petrichor_bin2cpp ${PETRICHOR_HYBRID_BIN}
-    COMMENT "Embedding the Piano I hybrid data"
-    VERBATIM
-)
-
-# Piano I's synthesis model (poles and complex amplitudes, Tools/hybrid/resynth/blob.py), same mechanism.
 set(PETRICHOR_MODEL_BIN ${CMAKE_CURRENT_SOURCE_DIR}/Source/DSP/Data/piano_model.bin)
 set(PETRICHOR_MODEL_CPP ${CMAKE_CURRENT_BINARY_DIR}/generated/PianoModelBlob.cpp)
 add_custom_command(
@@ -42,7 +30,6 @@ add_custom_command(
 )
 
 add_library(petrichor_engine STATIC
-    ${PETRICHOR_HYBRID_CPP}
     ${PETRICHOR_MODEL_CPP}
     Source/DSP/Atmosphere.h
     Source/DSP/DspCore.h
@@ -50,8 +37,6 @@ add_library(petrichor_engine STATIC
     Source/DSP/KolmogorovNoise.h
     Source/DSP/PetrichorEngine.cpp
     Source/DSP/PetrichorEngine.h
-    Source/DSP/PianoHybrid.cpp
-    Source/DSP/PianoHybrid.h
     Source/DSP/PianoModel.cpp
     Source/DSP/PianoModel.h
     Source/DSP/PianoVoice.cpp

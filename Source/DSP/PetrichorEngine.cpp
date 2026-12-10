@@ -29,7 +29,7 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     air.prepare (sampleRate, 0xA1Bu);
 
     sympathetic.prepare (sampleRate);
-    for (auto* b : { &voiceBuffer, &sideBuffer, &pianoMono, &pianoLeft, &pianoRight, &patterLeft, &patterRight })
+    for (auto* b : { &voiceLeft, &voiceRight, &pianoMono, &pianoLeft, &pianoRight, &patterLeft, &patterRight })
         b->assign (kControlBlock, 0.0f);
 
     pianoFollow = PianoFollow{};
@@ -63,6 +63,7 @@ StrikeSettings PetrichorEngine::makeStrikeSettings() const noexcept
     s.rumbleLevel    = params.rumbleMix;          // reserved for the rumble aftertouch (B10); inert until then
     s.rumbleSeconds  = params.rumbleDecayS;       // likewise (B10)
     s.character      = params.character;
+    s.stereoWidth    = params.stereoWidth;
     s.softPedal      = softPedal;
     return s;
 }
@@ -208,12 +209,6 @@ void PetrichorEngine::allSoundOff() noexcept
 }
 
 //==============================================================================
-float PetrichorEngine::keyPan (int key) const noexcept
-{
-    // Player's perspective: bass on the left, treble on the right.
-    return 0.85f * clampf (params.stereoWidth, 0.0f, 1.0f) * clampf (((float) key - 64.5f) / 43.5f, -1.0f, 1.0f);
-}
-
 void PetrichorEngine::controlTick (float dt) noexcept
 {
     wind.setParameters (params.windSpeedMs, params.turbulence, params.gustLengthM);
@@ -272,7 +267,10 @@ void PetrichorEngine::controlTick (float dt) noexcept
         }
 
         if (slot.voice.isActive())
+        {
+            slot.voice.setStereoWidth (params.stereoWidth);
             slot.voice.controlTick (ws, vw, rainHiss, dt);
+        }
     }
 }
 
@@ -331,20 +329,15 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
         if (! v.isActive())
             continue;
 
-        v.render (voiceBuffer.data(), sideBuffer.data(), n);
+        // Each voice is stereo: I carries the recorded image, II its key pan and mode-pair width.
+        v.render (voiceLeft.data(), voiceRight.data(), n);
 
-        float pl, pr;
-        panGains (keyPan (v.getKey()), pl, pr);
-
-        const float width = clampf (params.stereoWidth, 0.0f, 1.0f);
         float g = voiceGainStart;
         for (int i = 0; i < n; ++i)
         {
-            const float y = voiceBuffer[(size_t) i] * g;
-            const float sd = sideBuffer[(size_t) i] * g * width;
+            pianoLeft[(size_t) i]  += voiceLeft[(size_t) i] * g;
+            pianoRight[(size_t) i] += voiceRight[(size_t) i] * g;
             g += voiceGainStep;
-            pianoLeft[(size_t) i]  += y * pl + sd;
-            pianoRight[(size_t) i] += y * pr - sd;
         }
     }
 

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""
+Null tests of the engine's string voice (plan item B8), the scripted final authority for it:
+
+  Piano I   the engine's bare note (PetrichorRender --note <key> <vel> 4 <wav> 0 0 0.7 1: strings only, weather and
+            sympathetic strings off, stereo width as recorded, the engine settled at these settings rather than
+            gliding from the factory master level over the first ~50 ms) divided by Piano I's global gain
+            (PetrichorRender --model-gain), against the Python reference renderer (render_model.py) on the
+            same model. Aligned by an integer number of samples (cross-correlation), nothing else; the
+            residual is the energy ratio over the whole render, both channels: must be <= -40 dB.
+            The hammer's 0..1 ms jitter is an integer-sample delay of the whole note, so the alignment
+            absorbs it (no test-only setting is needed).
+  Piano II  PetrichorRender --note <key> 90 4 <wav> 1 0 0 (character 1, no resonance, width 0, as the
+            baseline's --note rendered it) against the baseline build (Tools/hybrid/build_baseline.sh),
+            sample for sample: must be <= -50 dB.
+
+    python3 Tools/hybrid/null_test.py [--renderer build-engine/PetrichorRender]
+        [--baseline build-baseline/PetrichorRender] [--model-dir DIR] [--keys A0,C2,F#3,C4,A4,D#5]
+        [--velocities 60,124] [--seconds 4]
+
+--model-dir (or $PETRICHOR_MODEL_DIR) is the model the reference renders; it must be the data the engine's
+embedded piano_model.bin was written from. Exit status 0 when every case passes.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+import wave
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+NAMES = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5, "F#": 6, "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}
+
+
+def note_key(name):
+    """MIDI key of a note name such as A0, F#3 or D#5 (C4 = 60)."""
+    pitch, octave = name[:-1], int(name[-1])
+    return 12 * (octave + 1) + NAMES[pitch]
+
+
+def read_wav(path):
+    """Stereo 24-bit PCM WAV as float64 (n, 2), scaled as Tools/WavWriter.h wrote it."""
+    with wave.open(path, "rb") as w:
+        assert w.getsampwidth() == 3 and w.getnchannels() == 2, path
+        raw = np.frombuffer(w.readframes(w.getnframes()), np.uint8).reshape(-1, 2, 3).astype(np.int32)
+    v = raw[..., 0] | (raw[..., 1] << 8) | (raw[..., 2] << 16)
+    v = np.where(v >= 1 << 23, v - (1 << 24), v)
+    return v.astype(np.float64) / 8388607.0
+
+
+def residual_db(engine, ref, max_lag):
+    """Best integer alignment of engine against ref (ref[i + lag] ~ engine[i], |lag| <= max_lag) and the
+    residual energy ratio over the whole render (both channels) in dB."""
+    n = min(len(engine), len(ref))
+    a, b = engine[:n].sum(axis=1), ref[:n].sum(axis=1)
+    size = 1 << int(np.ceil(np.log2(2 * n)))
+    xc = np.fft.irfft(np.fft.rfft(b, size) * np.conj(np.fft.rfft(a, size)), size)
+    lags = np.r_[np.arange(0, max_lag + 1), np.arange(-max_lag, 0)]
+    vals = np.r_[xc[: max_lag + 1], xc[size - max_lag:]]
+    lag = int(lags[np.argmax(vals)])
+    shifted = np.zeros_like(ref[:n])
+    if lag >= 0:
+        shifted[lag:] = engine[: n - lag]
+    else:
+        shifted[: n + lag] = engine[-lag:n]
+    err = np.sum((shifted - ref[:n]) ** 2)
+    sig = np.sum(ref[:n] ** 2)
+    return 10 * np.log10(err / max(sig, 1e-300)), lag
+
+
+def run(cmd, env=None):
+    subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--renderer", default=os.path.join(ROOT, "build-engine", "PetrichorRender"))
+    ap.add_argument("--baseline", default=os.path.join(ROOT, "build-baseline", "PetrichorRender"))
+    ap.add_argument("--model-dir", default=os.environ.get("PETRICHOR_MODEL_DIR"))
+    ap.add_argument("--keys", default="A0,C2,F#3,C4,A4,D#5")
+    ap.add_argument("--velocities", default="60,124")
+    ap.add_argument("--seconds", type=float, default=4.0)
+    ap.add_argument("--ii-keys", default="33,48,60,72,84,96")
+    ap.add_argument("--skip-ii", action="store_true", help="Piano I only")
+    args = ap.parse_args()
+
+    env = dict(os.environ)
+    if args.model_dir:
+        env["PETRICHOR_MODEL_DIR"] = args.model_dir
+    gain_db = float(subprocess.run([args.renderer, "--model-gain"], check=True, capture_output=True, text=True).stdout)
+    gain = 10 ** (gain_db / 20)
+    ok = True
+    secs = f"{args.seconds:g}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        print(f"Piano I: engine / {gain_db:+.2f} dB vs render_model.py, integer alignment (limit -40 dB)")
+        worst = -1e9
+        for name in args.keys.split(","):
+            key = note_key(name.strip())
+            for vel in (int(v) for v in args.velocities.split(",")):
+                e_path, r_path = os.path.join(tmp, "e.wav"), os.path.join(tmp, "r.wav")
+                run([args.renderer, "--note", str(key), str(vel), secs, e_path, "0", "0", "0.7", "1"])
+                run([sys.executable, os.path.join(HERE, "render_model.py"), "--note", str(key), str(vel), secs, r_path], env)
+                db, lag = residual_db(read_wav(e_path) / gain, read_wav(r_path), int(0.25 * 48000))
+                worst = max(worst, db)
+                good = db <= -40.0
+                ok &= good
+                print(f"  {name:>3} (key {key:3d}) V={vel:3d}: residual {db:7.1f} dB  (lag {lag} samples)  {'ok' if good else 'FAIL'}")
+        print(f"  worst {worst:.1f} dB")
+
+        if not args.skip_ii:
+            print("Piano II: character 1, V=90, width 0 vs the baseline build, no alignment (limit -50 dB)")
+            if not os.path.exists(args.baseline):
+                print(f"  baseline renderer missing: {args.baseline} (Tools/hybrid/build_baseline.sh)")
+                ok = False
+            else:
+                for key in (int(k) for k in args.ii_keys.split(",")):
+                    e_path, b_path = os.path.join(tmp, "e2.wav"), os.path.join(tmp, "b2.wav")
+                    run([args.renderer, "--note", str(key), "90", secs, e_path, "1", "0", "0"])
+                    run([args.baseline, "--note", str(key), "90", secs, b_path, "1"])
+                    e, b = read_wav(e_path), read_wav(b_path)
+                    n = min(len(e), len(b))
+                    err = np.sum((e[:n] - b[:n]) ** 2)
+                    sig = np.sum(b[:n] ** 2)
+                    db = 10 * np.log10(max(err, 1e-300) / max(sig, 1e-300))
+                    good = db <= -50.0
+                    ok &= good
+                    exact = " (bit-identical)" if err == 0 else ""
+                    print(f"  key {key:3d}: residual {db:7.1f} dB{exact}  {'ok' if good else 'FAIL'}")
+
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

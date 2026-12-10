@@ -1,7 +1,12 @@
 // Offline renderer: plays scripted performances through the engine and writes WAV files.
 //   PetrichorRender <output-dir>            render the demo pieces
 //   PetrichorRender --calibrate [I/II] [step] print per-key loudness at a fixed velocity (0 = I, 1 = II), every step keys
-//   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character] [resonance]   one bare note, for measurement
+//   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character] [resonance] [width] [settled]   one bare
+//                                           note, for measurement: factory defaults with the weather off (wind, rain,
+//                                           crack, air absorption, rumble = 0), stereo width as given (default: the
+//                                           factory 0.7); settled = 1 starts the engine at these settings instead of
+//                                           gliding from the factory master level (-2 dB) over the first ~50 ms (null tests)
+//   PetrichorRender --model-gain            prints Piano I's global gain (dB) from the model's recording units
 //   PetrichorRender --events <events.txt> <seconds> <out.wav> [character]   a short passage with the same bare settings as
 //                                           --note; one event per line `time_s key velocity duration_s` (# comments allowed),
 //                                           note-on at time_s, note-off duration_s later, both sample-accurate
@@ -402,15 +407,19 @@ void calibrate (float character, int step)
 } // namespace
 
 // One bare note for measurement against the recordings (Tools/hybrid/compare_to_recordings.py):
-// no weather, no crack, no air absorption, no key pan; sympathetic strings off unless asked for.
-int renderBareNote (int key, int velocity, double seconds, float character, float resonance, const std::string& path)
+// no weather, no crack, no air absorption; the stereo width as given (the factory default: Piano I's
+// recorded image); sympathetic strings off unless asked for.
+int renderBareNote (int key, int velocity, double seconds, float character, float resonance, float width,
+                    bool settled, const std::string& path)
 {
     PetrichorEngine e;
-    e.prepare (kSampleRate, 256);
     EngineParams p;
     p.windSpeedMs = 0.0f; p.windAir = 0.0f; p.rainLevel = 0.0f; p.rumbleMix = 0.0f;
-    p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = resonance; p.stereoWidth = 0.0f;
+    p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = resonance; p.stereoWidth = width;
     p.masterDb = 0.0f; p.character = character;
+    if (settled)
+        e.setParams (p); // prepare() then starts its smoothed gains at these settings
+    e.prepare (kSampleRate, 256);
     e.setParams (p);
     e.noteOn (key, velocity);
     const size_t n = (size_t) (seconds * kSampleRate);
@@ -443,7 +452,7 @@ int renderBareEvents (const std::string& eventsPath, double seconds, float chara
     e.prepare (kSampleRate, 256);
     EngineParams p;
     p.windSpeedMs = 0.0f; p.windAir = 0.0f; p.rainLevel = 0.0f; p.rumbleMix = 0.0f;
-    p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = 0.0f; p.stereoWidth = 0.0f;
+    p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = 0.0f;
     p.masterDb = 0.0f; p.character = character;
     e.setParams (p);
 
@@ -472,7 +481,14 @@ int main (int argc, char** argv)
     if (arg == "--note" && argc >= 6)
         return renderBareNote (std::atoi (argv[2]), std::atoi (argv[3]), std::atof (argv[4]),
                                argc > 6 ? (float) std::atof (argv[6]) : 0.0f,
-                               argc > 7 ? (float) std::atof (argv[7]) : 0.0f, argv[5]);
+                               argc > 7 ? (float) std::atof (argv[7]) : 0.0f,
+                               argc > 8 ? (float) std::atof (argv[8]) : EngineParams{}.stereoWidth,
+                               argc > 9 && std::atoi (argv[9]) != 0, argv[5]);
+    if (arg == "--model-gain")
+    {
+        std::printf ("%.6f\n", (double) PianoVoice::modelGainDb());
+        return 0;
+    }
     if (arg == "--events" && argc >= 5)
         return renderBareEvents (argv[2], std::atof (argv[3]), argc > 5 ? (float) std::atof (argv[5]) : 0.0f, argv[4]);
     if (arg == "--calibrate")

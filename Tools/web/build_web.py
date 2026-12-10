@@ -22,10 +22,10 @@ import sys
 import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-ENGINE_SOURCES = ["KolmogorovNoise.cpp", "PetrichorEngine.cpp", "PianoHybrid.cpp", "PianoModel.cpp", "PianoVoice.cpp", "RainTexture.cpp"]
+ENGINE_SOURCES = ["KolmogorovNoise.cpp", "PetrichorEngine.cpp", "PianoModel.cpp", "PianoVoice.cpp", "RainTexture.cpp"]
 
 
-def blob_cpp(path_bin, path_cpp, symbol="pianoHybrid"):
+def blob_cpp(path_bin, path_cpp, symbol="pianoModel"):
     """Same layout as Tools/BinToCpp.cpp: little-endian 32-bit words plus the byte count."""
     data = open(path_bin, "rb").read()
     words = [int.from_bytes(data[i:i + 4].ljust(4, b"\0"), "little") for i in range(0, len(data), 4)]
@@ -39,14 +39,12 @@ def blob_cpp(path_bin, path_cpp, symbol="pianoHybrid"):
 
 
 def build_wasm(tmp):
-    blob = os.path.join(tmp, "PianoHybridBlob.cpp")
-    blob_cpp(os.path.join(ROOT, "Source", "DSP", "Data", "piano_hybrid.bin"), blob)
     model_blob = os.path.join(tmp, "PianoModelBlob.cpp")
     blob_cpp(os.path.join(ROOT, "Source", "DSP", "Data", "piano_model.bin"), model_blob, "pianoModel")
     out = os.path.join(tmp, "petrichor.wasm")
     cmd = [os.environ.get("CXX_WASM", "clang++"), "--target=wasm32-wasi", "-O3", "-std=c++17", "-msimd128", "-mbulk-memory",
            "-fno-exceptions", "-mexec-model=reactor", "-DNDEBUG", "-I" + os.path.join(ROOT, "Source", "DSP"),
-           os.path.join(ROOT, "Tools", "web", "PetrichorWeb.cpp"), blob, model_blob]
+           os.path.join(ROOT, "Tools", "web", "PetrichorWeb.cpp"), model_blob]
     cmd += [os.path.join(ROOT, "Source", "DSP", s) for s in ENGINE_SOURCES]
     cmd += ["-Wl,--strip-all", "-o", out]
     subprocess.run(cmd, check=True)

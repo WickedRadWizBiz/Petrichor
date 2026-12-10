@@ -48,9 +48,13 @@ public:
         {
             auto& s = strings[(size_t) i];
             const float hz = midiToHz ((float) (kLowestKey + i), a4Hz);
-            // The one-pole loss filter adds about half a sample of delay at low frequencies.
-            s.delay = std::min ((float) s.line.size() - 2.0f, fs / hz - 0.5f);
+            // The loop is the line plus the one-pole loss filter, whose phase delay at the string's
+            // frequency is atan2((1 - a) sin w, 1 - (1 - a) cos w) / w samples (about 2.5 at 2.6 kHz):
+            // the line is shortened by exactly that, so the string rings in tune.
             s.loss.setCutoff (2600.0f, fs);
+            const float w = kTwoPi * hz / fs, b = 1.0f - s.loss.a;
+            const float lossDelay = std::atan2 (b * std::sin (w), 1.0f - b * std::cos (w)) / w;
+            s.delay = std::min ((float) s.line.size() - 2.0f, fs / hz - lossDelay);
             s.pan = (i & 1) ? 0.62f : 0.38f;
         }
         lastRt60 = -1.0f;
