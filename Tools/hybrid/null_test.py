@@ -46,6 +46,9 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 NAMES = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5, "F#": 6, "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}
 
 
+BARE_PREROLL = 0.010   # s: PetrichorRender --note plays the note-on this far in (Tools/RenderDemo.cpp)
+
+
 def note_key(name):
     """MIDI key of a note name such as A0, F#3 or D#5 (C4 = 60)."""
     pitch, octave = name[:-1], int(name[-1])
@@ -164,6 +167,13 @@ def main():
                     run([args.renderer, "--note", str(key), "90", secs, e_path, "1", "0", "0"])
                     run([args.baseline, "--note", str(key), "90", secs, b_path, "1"])
                     e, b = read_wav(e_path), read_wav(b_path)
+                    # this renderer's --note plays the note-on BARE_PREROLL in (the baseline's at sample 0): the
+                    # lead-in must be silent, then the two are compared sample for sample
+                    pre = int(round(BARE_PREROLL * 48000))
+                    if np.any(e[:pre] != 0.0):
+                        print(f"  key {key:3d}: the {pre}-sample lead-in is not silent  FAIL")
+                        ok = False
+                    e = e[pre:]
                     n = min(len(e), len(b))
                     err = np.sum((e[:n] - b[:n]) ** 2)
                     sig = np.sum(b[:n] ** 2)

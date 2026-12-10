@@ -2,7 +2,8 @@
 //   PetrichorRender <output-dir>            render the demo pieces
 //   PetrichorRender --calibrate [I/II] [step] print per-key loudness at a fixed velocity (0 = I, 1 = II), every step keys
 //   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character] [resonance] [width] [settled] [masterDb]
-//                                           one bare note, for measurement: factory defaults with the weather off (wind,
+//                                           one bare note, for measurement (note-on 10 ms in, after silence, so the onset
+//                                           can be trimmed like a recording's): factory defaults with the weather off (wind,
 //                                           rain, crack, air absorption, rumble = 0), stereo width as given (default: the
 //                                           factory 0.7); settled = 1 starts the engine at these settings instead of
 //                                           gliding from the factory master level (-2 dB) over the first ~50 ms (null
@@ -32,6 +33,7 @@ using namespace petrichor;
 namespace
 {
 constexpr int kSampleRate = 48000;
+constexpr double kBareNotePreroll = 0.010;   // s of silence before a bare note's note-on (--note)
 
 struct Event
 {
@@ -433,10 +435,16 @@ int renderBareNote (int key, int velocity, double seconds, float character, floa
     e.prepare (kSampleRate, 256);
     e.setParams (p);
     applyClassSwitches (e);
-    e.noteOn (key, velocity);
     const size_t n = (size_t) (seconds * kSampleRate);
     std::vector<float> left (n), right (n);
-    for (size_t pos = 0; pos < n; pos += 64)
+    // The note-on lands kBareNotePreroll seconds in, so the file holds silence before the onset, as a recording
+    // does: compare_to_recordings.py trims both files to 3 ms before their onset and cannot when the sound starts
+    // at sample 0 (the synthesis then sits up to 3 ms late against the recording).
+    const size_t onAt = std::min (n, (size_t) std::lround (kBareNotePreroll * kSampleRate));
+    for (size_t pos = 0; pos < onAt; pos += 64)
+        e.process (left.data() + pos, right.data() + pos, (int) std::min<size_t> (64, onAt - pos));
+    e.noteOn (key, velocity);
+    for (size_t pos = onAt; pos < n; pos += 64)
         e.process (left.data() + pos, right.data() + pos, (int) std::min<size_t> (64, n - pos));
     return tools::writeWav24 (path, left, right, kSampleRate) ? 0 : 1;
 }
