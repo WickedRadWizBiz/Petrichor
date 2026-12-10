@@ -2,12 +2,16 @@
 """
 Null tests of the engine's string voice (plan item B8), the scripted final authority for it:
 
-  Piano I   the engine's bare note (PetrichorRender --note <key> <vel> 4 <wav> 0 0 0.7 1: strings only, weather and
-            sympathetic strings off, stereo width as recorded, the engine settled at these settings rather than
-            gliding from the factory master level over the first ~50 ms) divided by Piano I's global gain
-            (PetrichorRender --model-gain), against the Python reference renderer (render_model.py) on the
-            same model. Aligned by an integer number of samples (cross-correlation), nothing else; the
-            residual is the energy ratio over the whole render, both channels: must be <= -40 dB.
+  Piano I   the engine's bare note (PetrichorRender --note <key> <vel> 4 <wav> 0 0 0.7 1 -12: strings only, weather
+            and sympathetic strings off, stereo width as recorded, the engine settled at these settings rather than
+            gliding from the factory master level over the first ~50 ms, the master 12 dB down so a loud attack
+            stays under its soft knee) divided by Piano I's global gain (PetrichorRender --model-gain) and the
+            master's, against the Python reference renderer on the same model: render_model.py's own renderer
+            (resynth.model.Model.render), called here in float, so the reference is never clipped (a fitted
+            attack can exceed full scale in recording units: A7 at V=124 peaks at 2.5 with the 30-key model,
+            C2 and D#5 at 1.2, and render_model.py's WAV writer clips at 1). Aligned by an integer number of
+            samples (cross-correlation), nothing else; the residual is the energy ratio over the whole render,
+            both channels: must be <= -40 dB.
             The hammer's 0..1 ms jitter is an integer-sample delay of the whole note, so the alignment
             absorbs it (no test-only setting is needed).
   Piano II  PetrichorRender --note <key> 90 4 <wav> 1 0 0 (character 1, no resonance, width 0, as the
@@ -15,7 +19,7 @@ Null tests of the engine's string voice (plan item B8), the scripted final autho
             sample for sample: must be <= -50 dB.
 
     python3 Tools/hybrid/null_test.py [--renderer build-engine/PetrichorRender]
-        [--baseline build-baseline/PetrichorRender] [--model-dir DIR] [--keys A0,C2,F#3,C4,A4,D#5]
+        [--baseline build-baseline/PetrichorRender] [--model-dir DIR] [--keys A0,C2,F#3,C4,A4,D#5,C6,A7]
         [--velocities 60,124] [--seconds 4]
 
 --model-dir (or $PETRICHOR_MODEL_DIR) is the model the reference renders; it must be the data the engine's
@@ -81,31 +85,34 @@ def main():
     ap.add_argument("--renderer", default=os.path.join(ROOT, "build-engine", "PetrichorRender"))
     ap.add_argument("--baseline", default=os.path.join(ROOT, "build-baseline", "PetrichorRender"))
     ap.add_argument("--model-dir", default=os.environ.get("PETRICHOR_MODEL_DIR"))
-    ap.add_argument("--keys", default="A0,C2,F#3,C4,A4,D#5")
+    ap.add_argument("--keys", default="A0,C2,F#3,C4,A4,D#5,C6,A7")   # the 8 gate keys
     ap.add_argument("--velocities", default="60,124")
     ap.add_argument("--seconds", type=float, default=4.0)
     ap.add_argument("--ii-keys", default="33,48,60,72,84,96")
     ap.add_argument("--skip-ii", action="store_true", help="Piano I only")
     args = ap.parse_args()
 
-    env = dict(os.environ)
-    if args.model_dir:
-        env["PETRICHOR_MODEL_DIR"] = args.model_dir
+    sys.path.insert(0, HERE)
+    from resynth import model as mdl
+    model_dir = args.model_dir or os.path.join(ROOT, "build-analysis", "model")
+    master_db = -12.0
     gain_db = float(subprocess.run([args.renderer, "--model-gain"], check=True, capture_output=True, text=True).stdout)
-    gain = 10 ** (gain_db / 20)
+    gain = 10 ** ((gain_db + master_db) / 20)
     ok = True
     secs = f"{args.seconds:g}"
 
     with tempfile.TemporaryDirectory() as tmp:
-        print(f"Piano I: engine / {gain_db:+.2f} dB vs render_model.py, integer alignment (limit -40 dB)")
+        print(f"Piano I: engine / {gain_db + master_db:+.2f} dB vs the model's reference render, integer alignment (limit -40 dB)")
         worst = -1e9
         for name in args.keys.split(","):
             key = note_key(name.strip())
             for vel in (int(v) for v in args.velocities.split(",")):
-                e_path, r_path = os.path.join(tmp, "e.wav"), os.path.join(tmp, "r.wav")
-                run([args.renderer, "--note", str(key), str(vel), secs, e_path, "0", "0", "0.7", "1"])
-                run([sys.executable, os.path.join(HERE, "render_model.py"), "--note", str(key), str(vel), secs, r_path], env)
-                db, lag = residual_db(read_wav(e_path) / gain, read_wav(r_path), int(0.25 * 48000))
+                e_path = os.path.join(tmp, "e.wav")
+                run([args.renderer, "--note", str(key), str(vel), secs, e_path, "0", "0", "0.7", "1", f"{master_db:g}"])
+                # strings only: the engine's voice has no class G yet (B9 adds the body bank and drops body=False)
+                ref = np.asarray(mdl.Model.load_nearest(model_dir, key).render(key, vel, args.seconds, body=False),
+                                 np.float64)
+                db, lag = residual_db(read_wav(e_path) / gain, ref, int(0.25 * 48000))
                 worst = max(worst, db)
                 good = db <= -40.0
                 ok &= good

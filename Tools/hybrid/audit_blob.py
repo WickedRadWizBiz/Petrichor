@@ -9,7 +9,8 @@ Lists every section with its size and record count, and FAILS when
      is missing;
   2. any section looks like a time series. The rule: every section is a table of parameter records whose counts are
      bounded by the plan's budgets (modes per key: strings <= 512, strike <= 128; global poles <= 2048; release
-     and pedal entries <= 4096), the payload length must equal exactly what its records account for (no free
+     and pedal entries <= 4096), the payload length must equal exactly what its records account for (STRG and GLOB
+     are accounted record by record; no free
      byte or sample arrays), and no per-key array may be longer than a mode table can be (512 entries). A waveform
      excerpt of even 0.05 s (2400 samples at 48 kHz) cannot pass: it exceeds every count above and has no record
      to belong to. In addition the total byte count per anchor x layer must stay under 2 % of the samples of
@@ -85,6 +86,15 @@ def main():
             fails.append(f"{t}: {cnt} records exceed {lim}")
         if t in ("GLOB", "STRK", "RELS", "PEDL") and cnt == 0 and len(sec[t]) != 4:
             fails.append(f"{t}: empty table with a payload")
+        if t == "GLOB" and cnt > 0:
+            _, nb, form, _ref, n_layers = struct.unpack_from("<IIBBH", sec[t], 0)
+            want = B.glob_length(cnt, nb, n_layers, keys_n, form)
+            print(f"  GLOB: {nb} bands, velocity form {B.GLOB_FORMS[form] if form < len(B.GLOB_FORMS) else form}, "
+                  f"{n_layers} stored layer(s)")
+            if form >= len(B.GLOB_FORMS) or nb > 64 or n_layers > B.LAYERS:
+                fails.append("GLOB: bad header")
+            elif len(sec[t]) != want:
+                fails.append(f"GLOB holds {len(sec[t])} bytes but its records account for {want}")
     # META: source seconds
     m = sec["META"]
     nc = struct.unpack_from("<I", m, 0)[0]

@@ -16,7 +16,13 @@ bloom, plan 2.6). What is rendered, from build-analysis/model (or $PETRICHOR_MOD
   * velocity per plan 2.5 (model.KeyModel.layer_weights): log-magnitude linear and phase by shortest arc between the
     layer centres, the layer's own fit at a centre, 20 log10(v / v1) below layer 1;
   * absolute amplitudes, no normalisation; the model's t = 0 (common onset frame) at 10 ms into the file.
-Classes G, K and R join as later items add them (B5, B6, B11).
+  * class G (the global body bank, resynth/body.py) when the model has global.npz: the nearest anchor's
+    amplitudes on the fixed global poles, NOT transposed (plan 2.5), in the velocity form the model names.
+Classes K and R join as later items add them (B6, B11).
+
+Experiment switches (environment; the defaults are the model as built):
+  PETRICHOR_BODY=off | nofloor        strings only | class G without its noise-floor poles
+  PETRICHOR_BODY_FORM=rank1 | free4 | free16    override the class G velocity form
 """
 
 import os
@@ -46,7 +52,9 @@ def main(argv):
     from resynth import model as mdl
     model_dir = os.environ.get("PETRICHOR_MODEL_DIR", os.path.join(ROOT, "build-analysis", "model"))
     m = mdl.Model.load_nearest(model_dir, key)
-    y = m.render(key, velocity, seconds)
+    body = os.environ.get("PETRICHOR_BODY", "on")
+    y = m.render(key, velocity, seconds, body=body != "off", floor=body != "nofloor",
+                 form=os.environ.get("PETRICHOR_BODY_FORM") or None)
     mdl.write_wav24(path, y)
     return 0
 

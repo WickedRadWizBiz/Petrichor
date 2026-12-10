@@ -9,7 +9,10 @@ Builds the Piano I resynthesis model from the Salamander recordings (plans/piano
 Stages:
     strings   class S (string partials), plan 2.2, for the keys given (default: all 30 anchors A0 .. C8; 'b3' is
               the earlier range A0 .. D#5)
-    body      class G (B5)            - not implemented yet
+    body      class G (B5, resynth/body.py): the global body bank, pooled over the keys given (default and normal
+              use: all 30 anchors, since the poles are shared); needs the strings stage first. Writes
+              <out>/model/global.npz and the g_ fields of every anchor; skipped when global.npz was built from
+              the same code, options and strings fits (--force recomputes). About 25 minutes on 4 cores.
     strike    class K (B6)            - not implemented yet
     report    recording-minus-model residual per time window, in the prototype's (research/prototype/hrfit.py) table
               format, dB re the recording in that window; plus the mode counts per key
@@ -44,6 +47,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 from resynth import io as rio  # noqa: E402
 from resynth import model as mdl  # noqa: E402
+from resynth import body  # noqa: E402
 from resynth import strings  # noqa: E402
 
 B3_KEYS = [n for n in rio.anchor_notes() if rio.note_key(n) <= rio.note_key("D#5")]
@@ -125,6 +129,49 @@ def stage_strings(args, notes, opts):
     wall = time.time() - t0
     print(f"strings stage: {len(notes)} keys in {wall:.1f} s wall ({args.jobs} processes)")
     return results
+
+
+def body_hash(model_dir, notes, opts):
+    """Code, options and the strings fits the body stage depends on."""
+    h = hashlib.sha256()
+    for name in ("io.py", "esprit.py", "strings.py", "model.py", "body.py"):
+        with open(os.path.join(HERE, "resynth", name), "rb") as f:
+            h.update(f.read())
+    h.update(json.dumps(opts, sort_keys=True).encode())
+    for n in notes:
+        km = mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz"))
+        h.update(f"{n}:{km.meta.get('strings_hash')}".encode())
+    return h.hexdigest()[:16]
+
+
+def stage_body(args, notes, opts):
+    model_dir = os.path.join(args.out, "model")
+    for n in notes:
+        if not os.path.exists(os.path.join(model_dir, f"{n}.npz")):
+            sys.exit(f"{n}: no strings model; run --stage strings first")
+    tag = body_hash(model_dir, notes, opts)
+    gpath = os.path.join(model_dir, "global.npz")
+    if not args.force and os.path.exists(gpath):
+        meta = json.loads(str(np.load(gpath, allow_pickle=False)["meta"]))
+        if meta.get("body_hash") == tag:
+            print(f"body stage: global.npz is up to date ({tag})")
+            return
+    t0 = time.time()
+    poles, results, info = body.run(notes, args.samples, model_dir, opts, jobs=args.jobs,
+                                    log=lambda s: print(s, flush=True))
+    models = {n: mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz")) for n in notes}
+    glob, per = body.finalize(poles, results, models, opts, opts["velocity"])
+    info = {k: v for k, v in info.items()}
+    info["wall_s"] = time.time() - t0
+    k = glob["kind"]
+    info["poles"] = dict(body=int((k == 0).sum()), seed=int((k == 1).sum()), floor=int((k == 2).sum()))
+    info["per_band"] = [int(((glob["band"] == b) & (k != 2)).sum()) for b in range(body.NB)]
+    body.save(model_dir, glob, per, dict(body_hash=tag, opts=opts, info=info, anchors=notes))
+    m = mdl.Model.load(model_dir)
+    m.save_manifest(model_dir, dict(classes=dict(strings=True, body=True, strike=False, release=False),
+                                    source="Salamander Grand Piano V3 (Alexander Holm, CC-BY 3.0)"))
+    print(f"body stage: {info['poles']} poles (counted {info['poles']['body'] + info['poles']['seed']}), "
+          f"per band {info['per_band']}, velocity form {opts['velocity']}, {info['wall_s']:.0f} s wall")
 
 
 def third_oct_distance(a, b, t0, t1):
@@ -229,8 +276,18 @@ def main():
         stage_strings(args, notes, opts)
     elif args.stage == "report":
         stage_report(args, notes)
+    elif args.stage == "body":
+        opts = dict(body.DEFAULTS)
+        for o in args.opt:
+            k, v = o.split("=", 1)
+            if k not in opts:
+                sys.exit(f"unknown option {k}")
+            opts[k] = json.loads(v) if isinstance(opts[k], (tuple, list)) else \
+                (v if isinstance(opts[k], str) else type(opts[k])(json.loads(v)))
+        opts = {k: list(v) if isinstance(v, tuple) else v for k, v in opts.items()}
+        stage_body(args, notes, opts)
     else:
-        sys.exit(f"stage '{args.stage}' is not implemented yet (B5: body, B6: strike)")
+        sys.exit(f"stage '{args.stage}' is not implemented yet (B6: strike)")
 
 
 if __name__ == "__main__":

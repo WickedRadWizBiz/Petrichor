@@ -8,7 +8,8 @@ The in-memory Piano I model and its intermediate on-disk format (plan sections 2
 Every sound is x_ch(t) = Re sum_i A_ch,i exp((-s_i + j 2 pi f_i) t) for t >= t_on, in four classes:
 
     S strings   per anchor: poles shared by its 16 layers and 2 channels; complex amplitudes per layer and channel
-    G global    poles shared by every key (body, case, room, undamped strings); amplitudes per anchor (B5)
+    G global    poles shared by every key (body, case, room, undamped strings, the room's noise floor); amplitudes
+                per anchor (B5, resynth/body.py)
     K strike    per anchor: poles, onset delay per mode, amplitudes at 4 layers (B6)
     R release   damper rates, release and pedal modes (B11)
 
@@ -18,7 +19,11 @@ seconds in that frame; its modes are silent before it. Amplitudes are absolute (
 On disk (directory, default build-analysis/model):
     manifest.json        format version, provenance, the list of anchors, which classes are present
     <note>.npz           one anchor: meta (JSON string), strings s_*, strike k_*, release r_* arrays
-    global.npz           class G (when present)
+    global.npz           class G (when present): freq, decay (P,), band (P,) the gate band of each pole, kind (P,)
+                         [0 body pole (pooled ESPRIT), 1 seeded undamped-string pole, 2 noise-floor pole (decay 0)],
+                         velocity ('rank1' or 'free4': which per-anchor form plays), ref_layer, meta (JSON)
+                         per anchor (<note>.npz, prefix g_): amp (16, 2, P) complex free amplitudes per layer
+                         (common frame), gain_db (16, NB) the rank-1 gains per layer and band, floor_db (2, NB)
 Writing the engine blob from this is B7's job (Tools/hybrid/resynth/blob.py).
 
 Velocity (plan 2.5): layer centres are the gate's integer layer velocities (io.layer_centre_velocity). Between two
@@ -27,7 +32,13 @@ centre the layer's own fit is returned exactly; below layer 1, layer 1 scaled by
 16, layer 16. The onset time is interpolated linearly.
 
 Unsampled keys: the nearest anchor in the model (ties to the lower one, as the SFZ zones), transposed by d semitones:
-frequency and decay rate x 2^(d / 12), as resampling does.
+frequency and decay rate x 2^(d / 12), as resampling does. Class G is NOT transposed (plan 2.5): the nearest
+anchor's amplitudes play on the fixed poles.
+
+Class G velocity (plan 2.3): 'rank1' = the reference layer's (v12) complex amplitudes x a real gain per layer and
+band, the gain interpolated in dB between layer centres (below layer 1: - 20 log10(v1 / v)); 'free4' = free complex
+amplitudes at layers 4, 8, 12, 16, interpolated as the strings between those four centres (below v4: x v / v4).
+Noise-floor poles do not depend on velocity (the reference layer's amplitude at every velocity).
 """
 
 import json
@@ -67,11 +78,12 @@ class KeyModel:
                             **_empty_modes(LAYERS))
         self.strike = dict(delay=np.zeros(0), layers=np.array([4, 8, 12, 16]), **_empty_modes(4))
         self.release = {}
+        self.body = {}          # class G amplitudes (prefix g_), see the module doc
 
     # --- persistence
     def save(self, path):
         arrays = {"onset": self.onset, "meta": np.array(json.dumps(self.meta))}
-        for prefix, d in (("s_", self.strings), ("k_", self.strike), ("r_", self.release)):
+        for prefix, d in (("s_", self.strings), ("k_", self.strike), ("r_", self.release), ("g_", self.body)):
             for k, v in d.items():
                 arrays[prefix + k] = np.asarray(v)
         tmp = path + ".tmp.npz"
@@ -85,7 +97,7 @@ class KeyModel:
         m = cls(meta["note"], meta["key"])
         m.meta = meta
         m.onset = z["onset"]
-        for prefix, d in (("s_", m.strings), ("k_", m.strike), ("r_", m.release)):
+        for prefix, d in (("s_", m.strings), ("k_", m.strike), ("r_", m.release), ("g_", m.body)):
             for name in z.files:
                 if name.startswith(prefix):
                     d[name[len(prefix):]] = z[name]
@@ -121,11 +133,65 @@ class KeyModel:
         out[(m0 == 0) & (m1 == 0)] = 0
         return out, float((1 - a) * self.onset[j0] + a * self.onset[j1])
 
+    def gain_at(self, gain_db, velocity):
+        """(NB,) dB gains at `velocity` from a (16, NB) table: linear in dB between layer centres."""
+        w = self.layer_weights(velocity)
+        if len(w) == 1:
+            j, _, scale = w[0]
+            return gain_db[j] + 20.0 * math.log10(scale)
+        (j0, w0, _), (j1, a, _) = w
+        return w0 * gain_db[j0] + a * gain_db[j1]
+
+    def onset_at(self, velocity):
+        w = self.layer_weights(velocity)
+        return float(sum(wt * self.onset[j] for j, wt, _ in w))
+
+    def body_amplitudes(self, glob, velocity, form=None):
+        """(2, P) complex class G amplitudes at `velocity` (common frame) in the form `form` (default: the global
+        file's), and the onset (s)."""
+        form = form or str(glob.get("velocity", "rank1"))
+        amp = self.body["amp"]
+        kind = np.asarray(glob["kind"])
+        floor = kind == 2
+        ref = int(glob.get("ref_layer", 12)) - 1
+        if form == "rank1":
+            g = self.gain_at(self.body["gain_db"], velocity)                    # (NB,)
+            band = np.asarray(glob["band"])
+            out = amp[ref] * (10.0 ** (g[np.clip(band, 0, len(g) - 1)] / 20.0))[None, :]
+        elif form == "free4":
+            out, _ = KeyModel4(self).amplitudes_at(amp[[3, 7, 11, 15]], velocity)
+        elif form == "free16":
+            out, _ = self.amplitudes_at(amp, velocity)
+        else:
+            raise ValueError(form)
+        out = np.where(floor[None, :], amp[ref], out)
+        return out, self.onset_at(velocity)
+
     def string_modes(self, velocity, semitones=0.0):
         """(freq, decay, amp (2, K), onset) of the string modes at a velocity, transposed by `semitones`."""
         r = 2.0 ** (semitones / 12.0)
         amp, onset = self.amplitudes_at(self.strings["amp"], velocity)
         return self.strings["freq"] * r, self.strings["decay"] * r, amp, onset
+
+
+class KeyModel4(KeyModel):
+    """The velocity rule over the four layers 4, 8, 12, 16 only (class G 'free4'), on the parent's onsets."""
+
+    def __init__(self, parent):
+        self.onset = np.asarray(parent.onset)[[3, 7, 11, 15]]
+
+    def layer_weights(self, velocity):
+        c = CENTRES[[3, 7, 11, 15]]
+        v = float(velocity)
+        if v <= c[0]:
+            return [(0, 1.0, max(v, 1e-3) / c[0])]
+        if v >= c[-1]:
+            return [(3, 1.0, 1.0)]
+        j = int(np.searchsorted(c, v, side="right")) - 1
+        if v == c[j]:
+            return [(j, 1.0, 1.0)]
+        a = (v - c[j]) / (c[j + 1] - c[j])
+        return [(j, 1.0 - a, 1.0), (j + 1, a, 1.0)]
 
 
 class Model:
@@ -187,13 +253,20 @@ class Model:
         a = int(ks[np.argmin(d)])
         return self.keys[a], key - a
 
-    def render(self, key, velocity, seconds, pre=0.010):
-        """Strings-only stereo render (n, 2): the common onset frame's t = 0 at `pre` seconds."""
+    def render(self, key, velocity, seconds, pre=0.010, body=True, floor=True, form=None):
+        """Stereo render (n, 2) of the strings and (when present and asked for) class G, without the noise-floor
+        poles if not `floor`: the common onset frame's t = 0 at `pre` seconds."""
         km, d = self.anchor_for(int(key))
         f, s, A, onset = km.string_modes(velocity, d)
         ok = f < 0.49 * FS                     # a far transposition must not alias
         n = int(round(seconds * FS))
-        return synth(f[ok], s[ok], A[:, ok], n, t_start=onset, t0=pre)
+        y = synth(f[ok], s[ok], A[:, ok], n, t_start=onset, t0=pre)
+        g = self.global_modes
+        if body and g is not None and "amp" in km.body:
+            Ab, onset_b = km.body_amplitudes(g, velocity, form)
+            sel = np.ones(len(g["freq"]), bool) if floor else np.asarray(g["kind"]) != 2
+            y += synth(np.asarray(g["freq"])[sel], np.asarray(g["decay"])[sel], Ab[:, sel], n, t_start=onset_b, t0=pre)
+        return y
 
 
 def synth(freq, decay, amp, n, t_start=0.0, t0=0.0, block=4096):

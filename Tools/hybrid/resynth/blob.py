@@ -25,7 +25,21 @@ STRG       per anchor, in KEYS order, per mode, longest-lived first (138 bytes):
            (|A| < 10^(-150/20) x the anchor's largest |A|, or exactly 0); the clamp keeps the weakest kept
            amplitude within 0.005 dB (the rounding) as long as it lies in [-327 dB, +327 dB], asserted by the writer.
            phase: arg A in units of pi / 32768, i16, covers [-pi, pi)
-GLOB       u32 poles (0 for now), later: poles f f32, decay f32; per anchor x channel (i16, i16) per pole; band gains
+GLOB       class G, the global body bank (resynth/body.py); u32 poles P, and if P > 0:
+             u32 bands NB, u8 velocity form (0 = rank1, 1 = free4), u8 reference layer (12), u16 stored layers S
+             (rank1: 1, the reference layer; free4: 4, layers 4, 8, 12, 16)
+             f32 band edges [NB + 1] (Hz; band b is [edge b, edge b+1))
+             per pole (10 bytes): f32 frequency (Hz), f32 decay (1/s; 0 for a noise-floor pole), u8 band, u8 kind
+               (0 body pole from the pooled fit, 1 seeded undamped-string pole, 2 noise-floor pole)
+             u8 stored layer numbers [S] (1-based)
+             per anchor in KEYS order, per stored layer, per channel (L, R), per pole: i16 log-magnitude, i16 phase
+               (the units and the silent value of STRG; the silent floor is re the anchor's largest class G |A|)
+             rank1 only: per anchor in KEYS order, 16 layers x NB: i16 band gain in 0.01 dB (layer-major)
+           Amplitudes are absolute, in the anchor's common frame (the strings' time base). Not transposed for unsampled
+           keys (plan 2.5). Velocity: rank1 = reference amplitude x 10^(gain(v, band) / 20), the gain linear in dB
+           between layer centres, below layer 1: gain(layer 1) + 20 log10(v / v1); free4 = log-magnitude linear and
+           phase by shortest arc between layers 4, 8, 12, 16, below v4: layer 4 x v / v4. Noise-floor poles (kind 2)
+           ignore velocity and the band gains: the reference layer's amplitude at every velocity.
 STRK       u32 strike modes total (0 for now), later per anchor: f, decay, delay u8, 4 layers x 2 channels x (i16, i16)
 RELS       u32 count (0 for now): damper rates, release modes
 PEDL       u32 count (0 for now): pedal mode tables, harm* fits
@@ -36,7 +50,9 @@ META       u32 length + credit string (UTF-8), then u32 anchors, per anchor in K
 Deviations from plan 2.8: HEAD/KEYS gained the layer-centre velocities and per-layer onsets (the engine needs them
 for the interpolation rule of 2.5), STRG stores the log-magnitude absolutely rather than relative to a per-key peak
 (so no offset field is needed), the file has a 8-byte preamble for truncation detection, and the empty later
-sections carry a u32 count so they can grow without a version bump.
+sections carry a u32 count so they can grow without a version bump. GLOB (B5): 27 bands (the gate's third-octave
+bands to 16 kHz, not 24 to 8 kHz), band gains as i16 in 0.01 dB (soft layers sit more than 32 dB under the reference,
+beyond i8 at 0.25 dB), a pole kind (noise-floor poles), and the free4 alternative in the same section.
 
 Velocity rule and nearest anchor are in resynth/model.py (layer_weights, anchor_for); PianoModel.cpp mirrors them.
 """
@@ -123,9 +139,100 @@ def build(model_dir):
     meta = struct.pack("<I", len(credit)) + credit + b"".join(mb)
     body = b"".join([
         section("HEAD", head), section("KEYS", b"".join(kb)), section("STRG", b"".join(sb)),
-        section("GLOB", struct.pack("<I", 0)), section("STRK", struct.pack("<I", 0)),
+        section("GLOB", build_glob(m, keys)), section("STRK", struct.pack("<I", 0)),
         section("RELS", struct.pack("<I", 0)), section("PEDL", struct.pack("<I", 0)), section("META", meta)])
     return MAGIC + struct.pack("<I", 8 + len(body)) + body
+
+
+GLOB_FORMS = ("rank1", "free4")
+FREE4_LAYERS = (4, 8, 12, 16)
+
+
+def glob_layers(form, ref_layer):
+    return (ref_layer,) if form == "rank1" else FREE4_LAYERS
+
+
+def build_glob(m, keys):
+    """The GLOB payload (see the module doc) from model.global_modes and each anchor's body fields."""
+    import numpy as np
+    g = m.global_modes
+    if g is None or len(g["freq"]) == 0 or not all("amp" in m.keys[k].body for k in keys):
+        return struct.pack("<I", 0)
+    P = len(g["freq"])
+    form = str(g["velocity"])
+    ref = int(g["ref_layer"])
+    edges = np.asarray(g["band_edges"], "<f4")
+    nb = len(edges) - 1
+    layers = glob_layers(form, ref)
+    out = [struct.pack("<IIBBH", P, nb, GLOB_FORMS.index(form), ref, len(layers)), edges.tobytes()]
+    band = np.asarray(g["band"])
+    kind = np.asarray(g["kind"])
+    assert band.min() >= 0 and band.max() < nb and kind.max() < 256
+    for i in range(P):
+        out.append(struct.pack("<ffBB", float(g["freq"][i]), float(g["decay"][i]), int(band[i]), int(kind[i])))
+    out.append(bytes(layers))
+    for k in keys:
+        amp = m.keys[k].body["amp"][np.array(layers) - 1]                       # (S, 2, P)
+        q, ph = quantise(amp)
+        out.append(np.stack([q, ph], axis=-1).astype("<i2").tobytes())         # layer, channel, pole, (mag, phase)
+    if form == "rank1":
+        for k in keys:
+            gd = np.asarray(m.keys[k].body["gain_db"], float)
+            assert gd.shape == (LAYERS, nb)
+            qg = np.rint(gd / MAG_STEP_DB)
+            assert np.abs(qg).max() < 32767, "band gain outside the i16 range"
+            out.append(qg.astype("<i2").tobytes())
+    return b"".join(out)
+
+
+def glob_length(P, nb, n_layers, anchors, form):
+    """Bytes a GLOB payload with these counts must have (the audit's structural rule)."""
+    if P == 0:
+        return 4
+    n = 12 + 4 * (nb + 1) + 10 * P + n_layers + anchors * n_layers * 2 * P * 4
+    if form == 0:
+        n += anchors * LAYERS * nb * 2
+    return n
+
+
+def decode_glob(payload, anchors):
+    """GLOB -> dict(poles, form, ref_layer, layers, edges, amp[anchor][layer][ch][pole] = (dB or None, rad),
+    gain_db[anchor] (16 x NB lists)) or None when empty."""
+    P = struct.unpack_from("<I", payload, 0)[0]
+    if P == 0:
+        return None
+    _, nb, form, ref, S = struct.unpack_from("<IIBBH", payload, 0)
+    if len(payload) != glob_length(P, nb, S, anchors, form):
+        raise ValueError("GLOB length does not match its counts")
+    pos = 12
+    edges = list(struct.unpack_from(f"<{nb + 1}f", payload, pos))
+    pos += 4 * (nb + 1)
+    poles = []
+    for _ in range(P):
+        f, d, b, k = struct.unpack_from("<ffBB", payload, pos)
+        poles.append(dict(freq=f, decay=d, band=b, kind=k))
+        pos += 10
+    layers = list(payload[pos:pos + S])
+    pos += S
+    amps = []
+    for _ in range(anchors):
+        vals = struct.unpack_from(f"<{S * 2 * P * 2}h", payload, pos)
+        pos += S * 2 * P * 4
+        a = [[[None] * P for _ in range(2)] for _ in range(S)]
+        for li in range(S):
+            for ch in range(2):
+                for i in range(P):
+                    j = ((li * 2 + ch) * P + i) * 2
+                    q, p = vals[j], vals[j + 1]
+                    a[li][ch][i] = (None if q == SILENT else q * MAG_STEP_DB, p * math.pi / 32768.0)
+        amps.append(a)
+    gains = []
+    if form == 0:
+        for _ in range(anchors):
+            vals = struct.unpack_from(f"<{LAYERS * nb}h", payload, pos)
+            pos += LAYERS * nb * 2
+            gains.append([[vals[l * nb + b] * MAG_STEP_DB for b in range(nb)] for l in range(LAYERS)])
+    return dict(poles=poles, form=GLOB_FORMS[form], ref_layer=ref, layers=layers, edges=edges, amp=amps, gain_db=gains)
 
 
 # --- reading (pure Python, no numpy: also used by audit_blob and the C++ round-trip test)
@@ -158,8 +265,9 @@ def sections(data):
     return res
 
 
-def decode(data):
-    """Decoded tables: {head, anchors: [{key, f1, level_db, onset, modes: [dict]}], credit, meta}"""
+def decode(data, with_glob=False):
+    """Decoded tables: {head, anchors: [{key, f1, level_db, onset, modes: [dict]}], credit, glob (decode_glob, only
+    `with_glob`: it is large in pure Python)}"""
     sec = parse(data)
     for t in ("HEAD", "KEYS", "STRG", "META"):
         if t not in sec:
@@ -188,8 +296,9 @@ def decode(data):
     m = sec["META"]
     n = struct.unpack_from("<I", m, 0)[0]
     credit = m[4:4 + n].decode("utf-8")
+    glob_t = decode_glob(sec["GLOB"], kp) if "GLOB" in sec and with_glob else None
     return dict(head=dict(version=version, layers=layers, anchors=n_anchors, gain=gain, step_db=step, floor_db=floor,
-                          centres=centres), anchors=anchors, credit=credit)
+                          centres=centres), anchors=anchors, credit=credit, glob=glob_t)
 
 
 def note_key(name):
@@ -243,10 +352,48 @@ def cmd_verify(a):
                 worst_db = max(worst_db, abs(db - 20 * math.log10(abs(ref))))
                 dphi = abs(math.degrees(ph - np.angle(ref)))
                 worst_deg = max(worst_deg, min(dphi, 360 - dphi))
+    gw = verify_glob(open(a.blob, "rb").read(), m)
+    worst_db, worst_deg, worst_rel = max(worst_db, gw[0]), max(worst_deg, gw[1]), max(worst_rel, gw[2])
     print(f"verify: {len(d['anchors'])} anchors, worst magnitude error {worst_db:.5f} dB, phase {worst_deg:.5f} deg, "
-          f"frequency/decay relative {worst_rel:.2e}")
+          f"frequency/decay relative {worst_rel:.2e} (GLOB: {gw[3]} poles)")
     if worst_db > 0.0051 or worst_deg > 0.0052 or worst_rel > 1e-6:
         sys.exit("verify: quantisation error above spec")
+
+
+def verify_glob(data, m):
+    """(worst dB, worst degrees, worst relative pole error, poles) of GLOB against the model's class G."""
+    import numpy as np
+    sec = parse(data)
+    keys = sorted(m.keys)
+    gt = decode_glob(sec["GLOB"], len(keys))
+    if gt is None:
+        assert m.global_modes is None or len(m.global_modes["freq"]) == 0
+        return 0.0, 0.0, 0.0, 0
+    g = m.global_modes
+    wr = 0.0
+    for i, p in enumerate(gt["poles"]):
+        wr = max(wr, abs(p["freq"] / g["freq"][i] - 1))
+        if g["decay"][i] > 0:
+            wr = max(wr, abs(p["decay"] / g["decay"][i] - 1))
+        assert p["band"] == g["band"][i] and p["kind"] == g["kind"][i]
+    wdb = wdeg = 0.0
+    for ai, k in enumerate(keys):
+        amp = m.keys[k].body["amp"][np.array(gt["layers"]) - 1]
+        peak = np.abs(amp).max()
+        for li in range(len(gt["layers"])):
+            for ch in range(2):
+                for i in range(len(gt["poles"])):
+                    db, ph = gt["amp"][ai][li][ch][i]
+                    ref = amp[li, ch, i]
+                    if db is None:
+                        assert abs(ref) < peak * 10 ** (SILENT_FLOOR_DB / 20) * (1 + 1e-9)
+                        continue
+                    wdb = max(wdb, abs(db - 20 * math.log10(abs(ref))))
+                    dphi = abs(math.degrees(ph - np.angle(ref)))
+                    wdeg = max(wdeg, min(dphi, 360 - dphi))
+        if gt["form"] == "rank1":
+            wdb = max(wdb, float(np.max(np.abs(np.array(gt["gain_db"][ai]) - m.keys[k].body["gain_db"]))))
+    return wdb, wdeg, wr, len(gt["poles"])
 
 
 def cmd_write(a):
