@@ -28,7 +28,9 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - R1 round 1 (Sonnet 5.5): fix_needed from judge Opus 5.5 (no blockers; 3 majors: two unquoted "findings", coverage gaps
   — release/damper/pedal noise, undamped-string sympathetic ringing, body/room ring-down, unsampled keys; thin JNDs,
   stereo, piano noise model). Critic named plan_tier P2 -> P2 planner (Opus 5.5) scopes round 2 before fixing.
-- U1 round 1 (Sonnet 5.5): built; judge Opus 5.5 reviewing.
+- U1 round 1 (Sonnet 5.5): fix_needed from judge Opus 5.5 (1 major: Keyboard.jsx "thunder after X s" readout; minors:
+  dead code, stale comments, strong-wind interval 2.4-8 s, forced straight-bolt screenshot). Critic named plan_tier P1
+  -> P1 planner (Haiku 5.5) writes plans/u1-round2.md, then builder round 2 at the same tier (fewer blockers).
 - Committed 05f4325 (audit, research round 1, compare tool, --note render, UI round 1) per the stop hook.
 
 ## Next action
