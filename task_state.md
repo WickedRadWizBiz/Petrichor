@@ -24,5 +24,12 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 ## Done
 - Audit measurements (see research/audit-2026-12-10.md).
 
+## Log
+- R1 round 1 (Sonnet 5.5): fix_needed from judge Opus 5.5 (no blockers; 3 majors: two unquoted "findings", coverage gaps
+  — release/damper/pedal noise, undamped-string sympathetic ringing, body/room ring-down, unsampled keys; thin JNDs,
+  stereo, piano noise model). Critic named plan_tier P2 -> P2 planner (Opus 5.5) scopes round 2 before fixing.
+- U1 round 1 (Sonnet 5.5): built; judge Opus 5.5 reviewing.
+- Committed 05f4325 (audit, research round 1, compare tool, --note render, UI round 1) per the stop hook.
+
 ## Next action
-- R1 and U1 running; then P4 plan.
+- R1 round 2 after the P2 scope; U1 verdict; prototype numbers; then P4 plan (Fable).
