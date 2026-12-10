@@ -85,8 +85,15 @@ public:
     /** Strike (or re-strike) the string. velocity01 = MIDI velocity / 127. */
     void strike (int midiKey, float velocity01, const StrikeSettings& settings);
 
-    /** Key released with no pedal: the dampers add a decay rate to every string mode (keys from F#6 up have none). */
+    /** Key released with no pedal: the dampers add a decay rate to every string mode (keys from F#6 up have none).
+        Piano I's rates are the measured ones (PianoModel::damperRate, two per key); II keeps its own law. Only the
+        first call after a strike acts (isReleased()). */
     void startDamper() noexcept;
+
+    /** Piano I's release noise for the latest strike, at the SFZ's level for rel<n> at this moment (velocity
+        tracking and rt_decay over the time since the strike) x (1 - c) x the global gain; invalid for Piano II,
+        the analytic fallback or a blob without release data. */
+    BodyRelease getBodyRelease() const noexcept;
 
     /** Silences the voice at once (all-sound-off). Real-time safe. */
     void kill() noexcept;
@@ -112,6 +119,7 @@ public:
     bool  isActive() const noexcept            { return active; }
     bool  isStealing() const noexcept          { return stealing; }
     bool  isDamped() const noexcept            { return damping; }
+    bool  isReleased() const noexcept          { return released; }
     int   getKey() const noexcept              { return key; }
     float getDistanceFraction() const noexcept { return distanceFraction; }
     float getStrikeDistance() const noexcept   { return strikeDistance; }
@@ -283,7 +291,7 @@ private:
     alignas (32) float monoL[kChunk] {}, monoR[kChunk] {};
 
     // State
-    bool active = false, damping = false, stealing = false, modelStrike = false;
+    bool active = false, damping = false, released = false, stealing = false, modelStrike = false;
     int key = 60;
     float velocity = 0.0f;
     float fundamentalHz = 261.6f;

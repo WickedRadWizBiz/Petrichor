@@ -12,10 +12,16 @@
 //   PetrichorRender --events <events.txt> <seconds> <out.wav> [character]   a short passage with the same bare settings as
 //                                           --note; one event per line `time_s key velocity duration_s` (# comments allowed),
 //                                           note-on at time_s, note-off duration_s later, both sample-accurate
-//                                           (used by Tools/abtest for the blind A/B page)
-// --note and --events read two switches from the environment, the same as Tools/hybrid/render_model.py's:
+//                                           (used by Tools/abtest for the blind A/B page); a line `pedal time_s 1|0`
+//                                           presses or lifts the sustain pedal at time_s
+//   PetrichorRender --body-release <key> <seconds> <out.wav>   Piano I's release noise for <key> alone (PianoBody,
+//                                           gain 1: recording units, as recorded in rel<n>), starting at sample 0
+//   PetrichorRender --body-pedal <table> <seconds> <out.wav>   PEDL table <table> alone (recording units), from sample 0
+//                                           (both for Tools/hybrid/compare_release.py)
+// --note and --events read switches from the environment, the same as Tools/hybrid/render_model.py's:
 //   PETRICHOR_BODY=off    without Piano I's body bank (class G)      PETRICHOR_STRIKE=off   without its strike modes (K)
-// (Tools/hybrid/null_test.py --classes strings uses both to isolate the strings).
+//   PETRICHOR_RELEASE=off without Piano I's release noise            PETRICHOR_PEDAL=off    without its pedal sound
+// (Tools/hybrid/null_test.py --classes strings uses the first two to isolate the strings).
 
 #include <algorithm>
 #include <cmath>
@@ -417,6 +423,34 @@ void applyClassSwitches (PetrichorEngine& e)
 {
     auto off = [] (const char* name) { const char* v = std::getenv (name); return v != nullptr && std::string (v) == "off"; };
     e.setModelClasses (! off ("PETRICHOR_BODY"), ! off ("PETRICHOR_STRIKE"));
+    e.setModelNoises (! off ("PETRICHOR_RELEASE"), ! off ("PETRICHOR_PEDAL"));
+}
+
+/** Piano I's release noise of one key (table >= 0: a PEDL table instead) through PianoBody alone, at gain 1. */
+int renderBodyNoise (int key, int table, double seconds, const std::string& path)
+{
+    PianoBody body;
+    body.prepare (kSampleRate);
+    body.setStereoWidth (EngineParams{}.stereoWidth);
+    if (table >= 0)
+        body.pedal (table, 1.0f);
+    else
+    {
+        BodyRelease r;
+        r.valid = true;
+        r.key = key;
+        r.gain = 1.0f;
+        body.release (r);
+    }
+    const size_t n = (size_t) (seconds * kSampleRate);
+    std::vector<float> left (n), right (n);
+    for (size_t pos = 0; pos < n; pos += 32)
+    {
+        const int chunk = (int) std::min<size_t> (32, n - pos);
+        body.render (left.data() + pos, right.data() + pos, chunk);
+        body.controlTick();
+    }
+    return tools::writeWav24 (path, left, right, kSampleRate) ? 0 : 1;
 }
 
 // One bare note for measurement against the recordings (Tools/hybrid/compare_to_recordings.py):
@@ -452,7 +486,7 @@ int renderBareNote (int key, int velocity, double seconds, float character, floa
 // (process() is split at each event time), note-offs before note-ons that land on the same sample.
 int renderBareEvents (const std::string& eventsPath, double seconds, float character, const std::string& path)
 {
-    struct Ev { long long sample; int order; int key, velocity; };
+    struct Ev { long long sample; int order; int key, velocity; };   // order: 0 off, 1 on, 2 pedal (key 1 down, 0 up)
     std::vector<Ev> evs;
     FILE* f = std::fopen (eventsPath.c_str(), "r");
     if (f == nullptr) { std::fprintf (stderr, "cannot open %s\n", eventsPath.c_str()); return 1; }
@@ -460,6 +494,11 @@ int renderBareEvents (const std::string& eventsPath, double seconds, float chara
     while (std::fgets (line, sizeof line, f) != nullptr)
     {
         double t = 0, dur = 0; int key = 0, vel = 0;
+        if (std::sscanf (line, "pedal %lf %d", &t, &key) == 2)
+        {
+            evs.push_back ({ std::llround (t * kSampleRate), 2, key != 0 ? 1 : 0, 0 });
+            continue;
+        }
         if (line[0] == '#' || std::sscanf (line, "%lf %d %d %lf", &t, &key, &vel, &dur) != 4) continue;
         evs.push_back ({ std::llround (t * kSampleRate), 1, key, vel });
         evs.push_back ({ std::llround ((t + dur) * kSampleRate), 0, key, 0 });
@@ -483,8 +522,9 @@ int renderBareEvents (const std::string& eventsPath, double seconds, float chara
     {
         while (next < evs.size() && evs[next].sample <= (long long) pos)
         {
-            if (evs[next].order == 1) e.noteOn (evs[next].key, evs[next].velocity);
-            else                      e.noteOff (evs[next].key);
+            if (evs[next].order == 2)      e.setSustainPedal (evs[next].key != 0);
+            else if (evs[next].order == 1) e.noteOn (evs[next].key, evs[next].velocity);
+            else                           e.noteOff (evs[next].key);
             ++next;
         }
         size_t chunk = std::min<size_t> (64, n - pos);
@@ -510,6 +550,10 @@ int main (int argc, char** argv)
         std::printf ("%.6f\n", (double) PianoVoice::modelGainDb());
         return 0;
     }
+    if (arg == "--body-release" && argc >= 5)
+        return renderBodyNoise (std::atoi (argv[2]), -1, std::atof (argv[3]), argv[4]);
+    if (arg == "--body-pedal" && argc >= 5)
+        return renderBodyNoise (0, std::atoi (argv[2]), std::atof (argv[3]), argv[4]);
     if (arg == "--events" && argc >= 5)
         return renderBareEvents (argv[2], std::atof (argv[3]), argc > 5 ? (float) std::atof (argv[5]) : 0.0f, argv[4]);
     if (arg == "--calibrate")

@@ -30,6 +30,7 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
 
     body.prepare (sampleRate);
     body.setStereoWidth (params.stereoWidth);
+    pedalRng.setSeed (0x9EDA1u);
 
     sympathetic.prepare (sampleRate);
     for (auto* b : { &voiceLeft, &voiceRight, &bodyLeft, &bodyRight, &pianoMono, &pianoLeft, &pianoRight, &patterLeft, &patterRight })
@@ -182,29 +183,64 @@ void PetrichorEngine::noteOff (int midiKey) noexcept
 
         slot.keyHeld = false;
         if (! sustainPedal && ! slot.hasPending)
-            slot.voice.startDamper();
+            releaseVoice (slot);
     }
+}
+
+void PetrichorEngine::releaseVoice (VoiceSlot& slot) noexcept
+{
+    auto& v = slot.voice;
+    if (! v.isActive() || v.isReleased())
+        return;
+    body.release (v.getBodyRelease());
+    v.startDamper();
 }
 
 void PetrichorEngine::setSustainPedal (bool down) noexcept
 {
+    // Piano I's pedal sound on each edge (the SFZ's pedalD at CC64 127, pedalU at 0): one of the recordings'
+    // variants of that kind, chosen by the seeded generator, at its volume x (1 - c) x the global gain.
+    const float pianoI = 1.0f - clampf (params.character, 0.0f, 1.0f);
+    const auto& pm = PianoModel::instance();
+    if (! down && sustainPedal)
+        body.liftPedal();
+    if (down != sustainPedal && pianoI > 0.0f && pm.pedalTables() > 0)
+    {
+        const int kind = down ? PianoModel::kPedalDown : PianoModel::kPedalUp;
+        int count = 0;
+        for (int t = 0; t < pm.pedalTables(); ++t)
+            count += pm.pedalKind (t) == kind ? 1 : 0;
+        if (count > 0)
+        {
+            int pick = (int) (pedalRng.nextU32() % (uint32_t) count);
+            for (int t = 0; t < pm.pedalTables(); ++t)
+                if (pm.pedalKind (t) == kind && pick-- == 0)
+                {
+                    body.pedal (t, pianoI * dbToGain (PianoVoice::modelGainDb() + pm.pedalVolumeDb (t)));
+                    break;
+                }
+        }
+    }
+
     sustainPedal = down;
     if (down)
         return;
 
     for (auto& slot : voices)
         if (! slot.keyHeld && ! slot.hasPending && slot.voice.isActive())
-            slot.voice.startDamper();
+            releaseVoice (slot);
 }
 
 void PetrichorEngine::allNotesOff() noexcept
 {
+    if (sustainPedal)
+        body.liftPedal();
     sustainPedal = softPedal = false;
     for (auto& slot : voices)
     {
         slot.keyHeld = false;
         slot.hasPending = false;
-        slot.voice.startDamper();
+        releaseVoice (slot);
     }
 }
 
@@ -256,9 +292,11 @@ void PetrichorEngine::controlTick (float dt) noexcept
 
     air.controlTick (ws, params.windAir * overlayAmount (params.windBlend), dt);
 
-    // Free strings ring along with the grand (I); a Rhodes (II) has none.
+    // Free strings ring along with the grand (I); a Rhodes (II) has none. With the pedal up only the undamped
+    // strings are free, and Piano I's measured body bank already holds them: the combs' pedal-up share is 0 for I.
     sympathetic.setTuning (params.tuningA4Hz);
-    sympathetic.setState (params.resonance * (1.0f - clampf (params.character, 0.0f, 1.0f)), sustainPedal, dt);
+    sympathetic.setState (params.resonance * (1.0f - clampf (params.character, 0.0f, 1.0f)), sustainPedal, dt,
+                          0.25f * clampf (params.character, 0.0f, 1.0f));
 
     VoiceWindSettings vw;
     vw.fuse   = fuseAmount (params.windBlend);
@@ -278,7 +316,7 @@ void PetrichorEngine::controlTick (float dt) noexcept
             slot.hasPending = false;
             strikeVoice (slot.voice, slot.pendingKey, slot.pendingVelocity, strikeSettings);
             if (! slot.keyHeld && ! sustainPedal)
-                slot.voice.startDamper();
+                releaseVoice (slot);
         }
 
         if (slot.voice.isActive())

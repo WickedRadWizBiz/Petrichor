@@ -1,6 +1,7 @@
 #include "PianoBody.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 #include <complex>
 #include <numeric>
@@ -79,10 +80,25 @@ void PianoBody::prepare (double sampleRate)
     for (auto* v : { &kZr, &kZi, &kCr, &kCi, &kLr, &kLi, &kRr, &kRi, &kInjLr, &kInjLi, &kInjRr, &kInjRi })
         v->assign ((size_t) kPoolSlots, 0.0f);
     kStart.assign ((size_t) kPoolSlots, -1);
-    staged.assign ((size_t) std::max (1, pm.maxStrikeModes() * BodyStrike::kMaxTaps), Staged{});
+    kTag.assign ((size_t) kPoolSlots, 0);
+    staged.assign ((size_t) std::max ({ 1, pm.maxStrikeModes() * BodyStrike::kMaxTaps, pm.maxReleaseLocals(), pm.maxPedalModes() }),
+                   Staged{});
     rankEnergy.assign ((size_t) kPoolSlots + staged.size(), 0.0f);
     rankIndex.assign (rankEnergy.size(), 0);
     dropped.assign (rankEnergy.size(), 0);
+
+    // Class R: the release noise's grid (its stair step; atom starts are whole multiples of it) and, per
+    // release slot, room for every atom of the largest key table.
+    slotOfPole.assign ((size_t) std::max (0, pm.bodyPoles()), -1);
+    for (int i = 0; i < numPoles; ++i)
+        slotOfPole[(size_t) poleIndex[(size_t) i]] = i;
+    stairSamples = std::max (1, (int) std::lround (pm.releaseStair() * fs));
+    stepStairs = std::max (1, (int) std::lround (pm.releaseStep() / std::max (pm.releaseStair(), 1.0e-9)));
+    atomCapacity = pm.hasRelease() ? pm.maxReleaseAtoms() : 0;
+    const size_t stairs = (size_t) kMaxReleases * (size_t) atomCapacity;
+    stairSlot.assign (stairs, 0);
+    for (auto* v : { &stairLr, &stairLi, &stairRr, &stairRi, &stairMr, &stairMi, &stairRm1 })
+        v->assign (stairs, 0.0f);
 
     clear();
 }
@@ -98,7 +114,11 @@ void PianoBody::clear() noexcept
     for (auto* v : { &kZr, &kZi, &kCr, &kCi, &kLr, &kLi, &kRr, &kRi, &kInjLr, &kInjLi, &kInjRr, &kInjRi })
         std::fill (v->begin(), v->end(), 0.0f);
     std::fill (kStart.begin(), kStart.end(), -1);
+    std::fill (kTag.begin(), kTag.end(), (unsigned char) 0);
     poolCount = 0;
+    for (auto& r : releases)
+        r = Release{};
+    releaseCount = 0;
 }
 
 void PianoBody::setStereoWidth (float w) noexcept
@@ -202,10 +222,29 @@ void PianoBody::strike (const BodyStrike& in) noexcept
             st.zr = zr; st.zi = zi; st.cr = cr; st.ci = ci;
             st.lr = l.real(); st.li = l.imag(); st.rr = r.real(); st.ri = r.imag();
             st.start = (int) offset + s.tapDelay[k];
+            st.tag = 0;
             st.energy = std::norm (l) + std::norm (r);
         }
     }
-    if (count == 0)
+    admitStaged (count);
+}
+
+void PianoBody::stage (int& count, double sigma, double omega, std::complex<float> l, std::complex<float> r, int start,
+                       unsigned char tag) noexcept
+{
+    if (count >= (int) staged.size())
+        return;
+    auto& st = staged[(size_t) count++];
+    makePole (sigma, omega, fs, st.zr, st.zi, st.cr, st.ci);
+    st.lr = l.real(); st.li = l.imag(); st.rr = r.real(); st.ri = r.imag();
+    st.start = std::max (0, start);
+    st.energy = std::norm (l) + std::norm (r);
+    st.tag = tag;
+}
+
+void PianoBody::admitStaged (int count) noexcept
+{
+    if (count <= 0)
         return;
 
     // A full pool recycles its quietest slots: the current energy of a sounding slot, the start energy of a
@@ -240,6 +279,7 @@ void PianoBody::strike (const BodyStrike& in) noexcept
                 kLr[w] = kLr[r]; kLi[w] = kLi[r]; kRr[w] = kRr[r]; kRi[w] = kRi[r];
                 kInjLr[w] = kInjLr[r]; kInjLi[w] = kInjLi[r]; kInjRr[w] = kInjRr[r]; kInjRi[w] = kInjRi[r];
                 kStart[w] = kStart[r];
+                kTag[w] = kTag[r];
             }
             ++write;
         }
@@ -249,6 +289,7 @@ void PianoBody::strike (const BodyStrike& in) noexcept
             kZr[w] = kZi[w] = kCr[w] = kCi[w] = kLr[w] = kLi[w] = kRr[w] = kRi[w] = 0.0f;
             kInjLr[w] = kInjLi[w] = kInjRr[w] = kInjRi[w] = 0.0f;
             kStart[w] = -1;
+            kTag[w] = 0;
         }
         poolCount = write;
     }
@@ -264,6 +305,194 @@ void PianoBody::strike (const BodyStrike& in) noexcept
         kLr[w] = kLi[w] = kRr[w] = kRi[w] = 0.0f;
         kInjLr[w] = st.lr; kInjLi[w] = st.li; kInjRr[w] = st.rr; kInjRi[w] = st.ri;
         kStart[w] = std::max (0, st.start);
+        kTag[w] = st.tag;
+    }
+}
+
+//==============================================================================
+void PianoBody::release (const BodyRelease& r) noexcept
+{
+    const auto& pm = PianoModel::instance();
+    if (! r.valid || ! playRelease || ! (r.gain > 0.0f) || ! pm.hasRelease())
+        return;
+    const double dist = (double) std::max (r.absorbingDistance, 0.0f);
+    const int stepSamples = stairSamples * stepStairs;
+
+    // Local modes: into the pool at once, each with its own start.
+    int count = 0;
+    for (int i = 0, n = pm.releaseLocalCount (r.key); i < n; ++i)
+    {
+        const auto m = pm.releaseLocal (r.key, i);
+        if (! ((double) m.freq < 0.49 * fs))
+            continue;
+        const float att = (float) ((double) r.gain * std::exp (-(double) atmos::absorptionCoefficient (m.freq) * dist));
+        stage (count, (double) m.decay, kTwoPiD * (double) m.freq, m.amp[0] * att, m.amp[1] * att, m.startSteps * stepSamples);
+    }
+    admitStaged (count);
+
+    // Atoms on the bank's poles: a release slot (the oldest gives way when every slot is busy).
+    const int atoms = std::min (pm.releaseAtomCount (r.key), atomCapacity);
+    if (atoms <= 0 || numPoles == 0)
+        return;
+    int slot = -1;
+    for (int i = 0; i < kMaxReleases && slot < 0; ++i)
+        if (! releases[i].on)
+            slot = i;
+    if (slot < 0)
+    {
+        slot = 0;
+        for (int i = 1; i < kMaxReleases; ++i)
+            if (releases[i].start < releases[slot].start)
+                slot = i;
+        --releaseCount;
+    }
+    Release& e = releases[slot];
+    e = Release{};
+    e.on = true;
+    e.key = r.key;
+    e.start = e.next = now;
+    e.atoms = atoms;
+    e.gain = r.gain;
+    e.distance = (float) dist;
+    ++releaseCount;
+}
+
+void PianoBody::pedal (int table, float gain) noexcept
+{
+    const auto& pm = PianoModel::instance();
+    if (! playPedal || ! (gain > 0.0f) || table < 0 || table >= pm.pedalTables())
+        return;
+    const int stepSamples = std::max (1, (int) std::lround (pm.pedalStep() * fs));
+    int count = 0;
+    for (int i = 0, n = pm.pedalModeCount (table); i < n; ++i)
+    {
+        const auto m = pm.pedalMode (table, i);
+        if (! ((double) m.freq < 0.49 * fs))
+            continue;
+        stage (count, (double) m.decay, kTwoPiD * (double) m.freq, m.amp[0] * gain, m.amp[1] * gain, m.startSteps * stepSamples,
+               pm.pedalKind (table) == PianoModel::kPedalDown ? kTagPedalDown : 0);
+    }
+    admitStaged (count);
+}
+
+void PianoBody::liftPedal() noexcept
+{
+    // The pedal's dampers fall: the strings its pedal-down sound freed are damped like a key's (the rate of the
+    // key nearest each mode's frequency; none on the undamped keys); its noise modes have long gone.
+    const auto& pm = PianoModel::instance();
+    for (int j = 0; j < poolCount; ++j)
+    {
+        const size_t i = (size_t) j;
+        if (kTag[i] != kTagPedalDown)
+            continue;
+        kTag[i] = 0;
+        const double hz = std::atan2 ((double) kZi[i], (double) kZr[i]) * fs / kTwoPiD;
+        if (! (hz > 0.0))
+            continue;
+        const int key = (int) std::lround (69.0 + 12.0 * std::log2 (hz / 440.0));
+        const float rate = pm.damperRate (std::clamp (key, 21, 108), (float) hz);
+        if (! (rate > 0.0f))
+            continue;
+        const float g = std::exp (-rate / (float) fs);
+        kZr[i] *= g;
+        kZi[i] *= g;
+    }
+}
+
+int64_t PianoBody::nextEvent() const noexcept
+{
+    int64_t next = INT64_MAX;
+    for (int i = 0; i < pendingCount; ++i)
+        next = std::min (next, pending[(size_t) i].when);
+    if (releaseCount > 0)
+        for (const auto& r : releases)
+            if (r.on)
+                next = std::min (next, r.next);
+    return next;
+}
+
+void PianoBody::runReleases (int64_t at) noexcept
+{
+    if (releaseCount <= 0)
+        return;
+    for (int i = 0; i < kMaxReleases; ++i)
+        if (releases[i].on && releases[i].next <= at)
+            stepRelease (i);
+}
+
+void PianoBody::stepRelease (int slot) noexcept
+{
+    const auto& pm = PianoModel::instance();
+    Release& e = releases[slot];
+    const size_t base = (size_t) slot * (size_t) atomCapacity;
+    const int bankEnd = activeGroups * kLanes;
+
+    // The live staircase atoms step: each takes (1 - r) of its own contribution off its pole's state.
+    for (int j = 0; j < e.live;)
+    {
+        const size_t i = base + (size_t) j;
+        const int g = stairSlot[i];
+        const float lr = stairLr[i], li = stairLi[i], rr = stairRr[i], ri = stairRi[i];
+        const float k = stairRm1[i], mr = stairMr[i], mi = stairMi[i];
+        const float nlr = lr * mr - li * mi, nli = lr * mi + li * mr;
+        const float nrr = rr * mr - ri * mi, nri = rr * mi + ri * mr;
+        if (g >= bankEnd || nlr * nlr + nli * nli + nrr * nrr + nri * nri < kSilence)
+        {
+            // Its pole has fallen silent or so has the atom (below -140 dB): it leaves the list.
+            const size_t last = base + (size_t) (e.live - 1);
+            if (g < bankEnd)
+            {
+                gLr[(size_t) g] += lr * k; gLi[(size_t) g] += li * k;
+                gRr[(size_t) g] += rr * k; gRi[(size_t) g] += ri * k;
+            }
+            stairSlot[i] = stairSlot[last];
+            stairLr[i] = stairLr[last]; stairLi[i] = stairLi[last]; stairRr[i] = stairRr[last]; stairRi[i] = stairRi[last];
+            stairMr[i] = stairMr[last]; stairMi[i] = stairMi[last]; stairRm1[i] = stairRm1[last];
+            --e.live;
+            continue;
+        }
+        gLr[(size_t) g] += lr * k; gLi[(size_t) g] += li * k;
+        gRr[(size_t) g] += rr * k; gRi[(size_t) g] += ri * k;
+        stairLr[i] = nlr; stairLi[i] = nli; stairRr[i] = nrr; stairRi[i] = nri;
+        ++j;
+    }
+
+    // The atoms that start on this grid step (their start steps are on the release's step grid).
+    const int64_t grid = (e.next - e.start) / stairSamples;
+    while (e.atom < e.atoms)
+    {
+        const auto a = pm.releaseAtom (e.key, e.atom);
+        if ((int64_t) a.startSteps * stepStairs > grid)
+            break;
+        ++e.atom;
+        const int g = a.pole >= 0 && a.pole < (int) slotOfPole.size() ? slotOfPole[(size_t) a.pole] : -1;
+        if (g < 0)
+            continue;
+        const float att = (float) ((double) e.gain * std::exp (-(double) gAlpha[(size_t) g] * (double) e.distance));
+        const std::complex<float> l = a.amp[0] * att, r = a.amp[1] * att;
+        gLr[(size_t) g] += l.real(); gLi[(size_t) g] += l.imag();
+        gRr[(size_t) g] += r.real(); gRi[(size_t) g] += r.imag();
+        activeGroups = std::max (activeGroups, g / kLanes + 1);
+        if (a.extra > 0.0f && e.live < atomCapacity)
+        {
+            // Its contribution one stair later (just before its first step), and the factor per stair.
+            const double sp = (double) stairSamples / fs;
+            const std::complex<double> zp = std::polar (std::exp (-gSigma[(size_t) g] * sp), std::fmod (gOmega[(size_t) g] * sp, kTwoPiD));
+            const double rr = std::exp (-(double) a.extra * sp);
+            const std::complex<float> zpf = (std::complex<float>) zp, m = (std::complex<float>) (zp * rr);
+            const std::complex<float> vl = l * zpf, vr = r * zpf;
+            const size_t i = base + (size_t) e.live++;
+            stairSlot[i] = g;
+            stairLr[i] = vl.real(); stairLi[i] = vl.imag(); stairRr[i] = vr.real(); stairRi[i] = vr.imag();
+            stairMr[i] = m.real(); stairMi[i] = m.imag();
+            stairRm1[i] = (float) (rr - 1.0);
+        }
+    }
+    e.next += stairSamples;
+    if (e.atom >= e.atoms && e.live == 0)
+    {
+        e.on = false;
+        --releaseCount;
     }
 }
 
@@ -340,13 +569,11 @@ void PianoBody::renderChunk (float* left, float* right, int n) noexcept
         for (int j = 0; j < kLanes; ++j)
             accL[t][j] = accR[t][j] = 0.0f;
 
-    // Class G, split at the samples where pending contacts land.
+    // Class G, split at the samples where pending contacts land and release steps fall.
     int from = 0;
-    while (pendingCount > 0)
+    while (pendingCount > 0 || releaseCount > 0)
     {
-        int64_t next = pending[0].when;
-        for (int i = 1; i < pendingCount; ++i)
-            next = std::min (next, pending[(size_t) i].when);
+        const int64_t next = nextEvent();
         if (next >= now + n)
             break;
         const int at = std::max (from, (int) (next - now));
@@ -362,6 +589,7 @@ void PianoBody::renderChunk (float* left, float* right, int n) noexcept
             else
                 ++i;
         }
+        runReleases (now + at);
     }
     renderGlobal (from, n);
 
@@ -532,9 +760,11 @@ void PianoBody::controlTick() noexcept
         kLr[i] = kLr[last]; kLi[i] = kLi[last]; kRr[i] = kRr[last]; kRi[i] = kRi[last];
         kInjLr[i] = kInjLr[last]; kInjLi[i] = kInjLi[last]; kInjRr[i] = kInjRr[last]; kInjRi[i] = kInjRi[last];
         kStart[i] = kStart[last];
+        kTag[i] = kTag[last];
         kZr[last] = kZi[last] = kCr[last] = kCi[last] = kLr[last] = kLi[last] = kRr[last] = kRi[last] = 0.0f;
         kInjLr[last] = kInjLi[last] = kInjRr[last] = kInjRi[last] = 0.0f;
         kStart[last] = -1;
+        kTag[last] = 0;
         --poolCount;
     }
 }

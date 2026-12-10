@@ -363,7 +363,7 @@ Against the recordings (C2, C4, A4, weather off), the resynthesised Piano I matc
 
 #### Sympathetic resonance (I)
 
-After the "virtual resonance modelling" of digital pianos: undamped strings ring along with whatever is played. `SympatheticResonance` is a bank of 24 tuned feedback combs (A1 to G♯3, whose harmonics cover everything above), each with a one-pole loss filter at 2.6 kHz, fed by the dry piano bus. With the pedal down the strings ring for about 3.5 s; with it up, a faint 0.5 s bloom remains. Level `resonance` × $(1-c)$: a tine piano has no free strings.
+After the "virtual resonance modelling" of digital pianos: undamped strings ring along with whatever is played. `SympatheticResonance` is a bank of 24 tuned feedback combs (A1 to G♯3, whose harmonics cover everything above), each with a one-pole loss filter at 2.6 kHz, fed by the dry piano bus. With the pedal down the strings ring for about 3.5 s. With it up only the undamped strings are free, and Piano I's measured body bank already holds them, so the combs are silent for I (the morph brings back a faint 0.5 s bloom, $0.25c$ of the pedal-down level). Level `resonance` × $(1-c)$: a tine piano has no free strings.
 
 
 The spec treats the hammer strike as an ideal impulse $\delta(t)$ that triggers the weather. Petrichor renders an actual piano for that impulse to strike. The analytic string below is the fallback for Piano I (used only if the measured data cannot be loaded) and the base the tine morphs from.
@@ -424,9 +424,20 @@ A harder strike compresses the felt for less time, so it sounds brighter. The pu
 
 **Hammer jitter:** each strike starts after a random delay of 0 to 1 ms. This stops the notes of a MIDI chord from landing on the same sample and summing into one coherent spike.
 
+#### Release noise and the pedal (I)
+
+When a key is released (its damper lands, or for the undamped keys at their note-off), Piano I plays that key's release noise: the action returning and the felt settling, from the Salamander's rel1–rel88 (0.456 s each, `trigger=release`). It is not played back. `Tools/hybrid/resynth/release.py` fits each recording's third-octave band energies (the gate's own STFT, 2048 / 1024, and its 27 bands) with at most 512 atoms on the body bank's poles plus 16 local modes:
+
+- **Atoms:** an atom adds its amplitude to a class G pole's state at its start (a 256-sample grid, up to 0.36 s). From 500 Hz up an atom may carry an extra decay $e$ of 25 or 60 /s, applied as a staircase: every $\Delta$ = 128 samples the body takes $(1 - e^{-e\Delta})$ of the atom's own contribution off the shared pole (`PianoBody`, class R; the atom's value is tracked open loop), because the bank's mid-range poles ring for seconds and the noise there falls in a tenth of that.
+- **Local modes:** third-octave centres × 20, 40, 80 or 160 /s, their own poles in the transient pool.
+- **Fit:** non-negative band energies by multiplicative updates on the weighted β-divergence (β = 0.5), every atom started with a sine phase (no click), pruned to the budget iteratively (each round keeps the half of the atoms that explain the larger share of the targets and refits; one-shot pruning kept atoms that only worked alongside the ones it dropped), then each atom's sign and gain polished greedily on the real sum's band levels (one pole started twice adds coherently, which the energy fit cannot see).
+- **Level:** the SFZ's rule for the rel regions, $10^{-37/20}\,\frac{1-0.82(1-(v/127)^2)}{1-0.73(1-(v/127)^2)}\,10^{-2\,\mathrm{age}/20}$ (`volume`, `amp_veltrack` against the notes' own, which Piano I does not apply, and `rt_decay` per second of the note's age), × $(1-c)$ × Piano I's global gain, darkened by the strike's distance like the body. With the pedal down the noise waits for the pedal, like the damper.
+
+The sustain pedal's own sound is modes too (`Tools/hybrid/resynth/pedal.py`): pedalD1/2 (the dampers lifting, then the mechanism and the strings it freed ringing for seconds) with at most 256 modes, pedalU1/2 (the dampers falling back) with at most 96, chosen from the body's poles, the first three partials of every key's strings and a sixth-octave grid of noise modes. They play in the transient pool on CC64's edges at the SFZ's −20 dB (down) and −19 dB (up), × $(1-c)$ × the global gain; which of the two recordings of each kind plays is drawn from a seeded generator, so renders stay deterministic. When the pedal lifts, the pedal-down modes still ringing (the strings it freed) are damped at the rate of the key nearest each one (`PianoBody::liftPedal`). `Tools/hybrid/compare_release.py` scores both against the recordings with the gate's metric. The release noise is 1.85 dB from rel<n> (mean over 12 keys, worst 2.13 dB). The pedal is 3.30 dB from its recordings: pedalD1/2 3.14 / 2.99 dB, pedalU1/2 3.57 / 3.51 dB, where the 96-mode budget of the up tables is the limit. The damped tail is not matched yet: against harmL A0–A5 (level-aligned) it is 15.2 dB off. Those recordings' partial balance at the damper's landing differs from the held note's by 10–25 dB per partial. A long tail follows, from the undamped treble strings ringing in sympathy and a residual of the bass partials. Two damper rates per key reproduce neither.
+
 #### Dampers, stealing and level
 
-- **Dampers:** felt dampers have a T60 of $0.6\ \mathrm{s} \cdot 0.2^{(k-21)/68}$, from 0.6 s at A0 to 0.12 s at F6. Keys from F♯6 (MIDI 90) up have no dampers.
+- **Dampers:** a damper adds a decay rate to every string mode of its key when it lands (at note-off with the pedal up, or when the pedal lifts). Piano I's rates are measured (`Tools/hybrid/resynth/release.py`, `PianoModel::damperRate`): each partial of the Salamander's `harmL` / `harmS` recordings (the damped tails of held notes) is tracked, the time its line takes to fall its first 20 dB from the peak gives the observed rate, the partial's own undamped decay is subtracted, and a weighted median per key below and above 1 kHz is smoothed over the 3-key zones: 5.4–12.5 /s below 1 kHz and 2.5–9.3 /s above (47–109 and 22–81 dB/s on top of the string's own decay), A0 to F6. Piano II keeps a T60 of $0.6\ \mathrm{s} \cdot 0.2^{(k-21)/68}$ (0.6 s at A0, 0.12 s at F6); the I ↔ II morph blends the two rates by $c$. Keys from F♯6 (MIDI 90) up have no dampers, as the data shows: rel70 (key 90) rings at its own fundamental before its release noise begins, which no lower key's recording does; that fundamental's line in the tails of keys 90–94 stands 9–24 dB over its neighbours' (89 and below: within 5 dB); and the damped-release recordings stop at 88.
 - **Voice stealing:** when all 64 voices are busy, the engine steals the voice with the least kinetic energy, $\sum \lvert y \rvert^2$, over all modes. Released and pedal-sustained voices go before held ones. The stolen voice fades out over 4 ms, and the new note starts on the first control tick after the fade. Striking a key that is still sounding adds to the string's existing motion rather than restarting it.
 - **Loudness calibration:** Piano I's output gain is $0.1$ times a per-key trim (`kMeasuredTrimDb`, one value per sampled key, interpolated), measured with `PetrichorRender --calibrate 0 1`: every key from A0 to C8 at V = 80 reads −32.1 dB ± 0.8 dB (a few keys in the top octave, where the attack noise is the nearest sample's, up to 3 dB off). The tine (II) uses $10^{9\max(0,\, k_n - 0.35)/20}$ plus its own trim.
 - **Master stage:** a soft knee that is linear up to 0.8 (−1.9 dBFS) and compressed above with $0.8 + 0.2\tanh\!\bigl((\lvert x\rvert - 0.8)/0.2\bigr)$. The output never exceeds 0 dBFS.
@@ -459,9 +470,9 @@ All MIDI channels are treated alike. MIDI is handled in `PluginProcessor::handle
 |---------|-------------|--------|
 | Note-on **key** | `noteOn()` → `PianoVoice::strike()` | Pitch (A4 tuning plus Railsback stretch), $B$, T60, strike point, hammer corner, pan (bass left). Sets the Strouhal obstacle $L = c/f_0$ and therefore the wind LFO tempo. |
 | Note-on **velocity** $V$ | `noteOn()` | Hammer speed $0.35 \cdot 17^{V/127}$ m/s (brightness and contact time) **and** distance $x = x_\mathrm{max}(127 - V)/126$, which sets the tone absorption and the hammer's re-contacts. |
-| Note-off, or note-on with velocity 0 | `noteOff()` | Lowers the damper, unless the sustain pedal is down or the key is F♯6 (MIDI 90) or higher, which has no damper. |
+| Note-off, or note-on with velocity 0 | `noteOff()` | Lowers the damper (Piano I: the measured rates) and plays Piano I's release noise for the key. With the sustain pedal down both wait for the pedal's release. Keys from F♯6 (MIDI 90) up have no damper, but their release noise plays. |
 | Repeated note-on of a sounding key | `noteOn()` | Re-strikes the same voice, adding to its motion. |
-| **CC64** sustain (≥ 64 = down) | `setSustainPedal()` | Dampers stay up; on release, every voice whose key is no longer held is damped. |
+| **CC64** sustain (≥ 64 = down) | `setSustainPedal()` | Dampers stay up; on release, every voice whose key is no longer held is damped (with its release noise). Piano I plays the pedal's own sound on each edge (pedalD / pedalU). |
 | **CC67** soft pedal (≥ 64 = down) | `setSoftPedal()` | Una corda, for notes struck while it is down: hardness −0.25, impulse ×0.75, and (I) 1.5 × the measured aftersound and 0.8 × the attack noise. |
 | **CC120** All Sound Off | `allSoundOff()` | Instant silence: silences every voice, clears the sympathetic strings and releases both pedals. |
 | **CC123** All Notes Off | `allNotesOff()` | Releases both pedals, drops queued notes and damps every voice. Undamped treble strings still ring out. |
@@ -552,6 +563,7 @@ ctest --test-dir build-engine --output-on-failure   # or: ./build-engine/Petrich
 mkdir -p renders
 ./build-engine/PetrichorRender renders               # writes 7 demo WAVs (24-bit, 48 kHz, stereo)
 ./build-engine/PetrichorRender --calibrate           # per-key loudness table
+python3 Tools/hybrid/compare_release.py              # Piano I's release noise, pedal and dampers vs the recordings
 ```
 
 `PetrichorRender <dir>` writes into an existing directory (the default is `.`). Renders are deterministic, so a before/after comparison of the files is a valid regression check.
@@ -585,6 +597,7 @@ The test suite (`Tests/EngineTests.cpp`) has no framework dependency. It runs 66
 - wind overlay leaving pitch alone and wind fuse bending it,
 - overlay rain following the piano, fused rain silent without notes and texturing sustained ones,
 - piano I ↔ II: II rounder than I, harmonic, barking harder when struck harder; sympathetic strings ringing with the pedal,
+- Piano I's release: the measured dampers (a damped key falls ≥ 20 dB within its fitted time, an undamped one loses < 1 dB in the 100 ms after its release), the release noise at the SFZ's level through the body, and the pedal's sound,
 - stability with extreme settings at 96 kHz (finite output, peak ≤ 1),
 - 64 sustained voices with all weather running faster than real time.
 
