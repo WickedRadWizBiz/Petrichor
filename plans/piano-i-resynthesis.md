@@ -516,6 +516,26 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   stretch tolerance) and a physical T60 cap on S, justified by measurement; V4 freshness asserts, audit fails on
   empty or oversized GLOB/STRK, deterministic reduction (two builds of 3 keys byte-identical); V5 null_test adds
   layer-midpoint velocities, two non-anchor keys and a peak ceiling, and passes; V6 tests 0 failures, audit, web.
+- Director additions (2026-12-10): below layer 1 (centre V14) the level follows the Salamander SFZ's velocity gain
+  (amp_veltrack 73 %: 1 + 0.73 ((v / 127)^2 - 1)) re layer 1's centre, within 1 dB; above V14 the recorded layer levels
+  (no veltrack). The engine test testPianoVelocityContinuity (B12's, keys 21, 33, 60, 96, 105) checks V1..127:
+  adjacent level steps <= 1 dB; third-octave band steps <= max(1.5 dB, forced + 0.5 dB), forced = |band(L+1) -
+  band(L)| / (velocity steps between the centres) from the engine's own layer-centre renders (bands within 50 dB of
+  the top); the level falls only inside a segment whose centres fall, by no more than the centres' fall + 0.1 dB in
+  total or in one step; layer centres exact (0.1 dB, null < -40 dB). It prints the forced value beside each failure
+  and must fail on the B6r2 blob. The forced values come from the recordings themselves (layer_level_db and the
+  third-octave bands of the 16 layers): A0 L3->4 1.86 dB per velocity step, C4 L5->6 2.47 dB per step, and C4's level
+  falls 0.15 dB at L14->15 and 0.40 dB at L15->16 - so a blanket 1.5 dB band limit or "no decrease anywhere" would
+  fail on the recordings.
+- Open (B19 report): the level rule is not met by the recordings either. A7's layers 3 -> 4 (V36 -> V40) rise
+  1.41 dB per velocity step (layer_level_db; 4.36 dB over the four steps in the test's own 0.5 s measure of the
+  model, which holds the centres), A5's 1.04 dB, so with exact centres one step there must exceed 1 dB. The test
+  therefore cannot pass on key 105 under any blend rule and is kept out of the suite until the director decides
+  (a forced level limit as for the bands, or other keys). The log/arc rule leaves 8 failures (keys 33, 60, 96, 105:
+  band steps after a centre, C7's K attack cancellation between centres); a crossfade of the two layers' whole
+  models (complex-linear in the common frame, K from each layer's own start, weight (r^a - 1) / (r - 1) on the
+  layers' amplitude ratio r) passes keys 60 and 96 and leaves 1-4 band failures on 21, 33, 105 (Python replica).
+- Tools: Tools/hybrid/check_velocity.py (V1, engine and Python), Tools/hybrid/scan_velocity.py (B12's level scan).
 
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the
