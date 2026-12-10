@@ -209,5 +209,6 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
-  re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B11 (release, dampers,
-  pedal) and B12 (off-anchor keys, velocity). User decisions pending: key balance (recorded by default); rumble level (pure w by default).
+  re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
+  velocity). B11 (release, dampers, pedal; Opus 5.5 high) started in its own worktree from b241ddc: new modules
+  release.py/pedal.py, RELS/PEDL sections appended in blob.py, no edits to strike.py/body.py/build_model.py. User decisions pending: key balance (recorded by default); rumble level (pure w by default).
