@@ -102,6 +102,9 @@ public:
     /** Whether Piano I's release noise and sustain-pedal sound play (both by default; PetrichorRender's
         PETRICHOR_RELEASE / PETRICHOR_PEDAL switch them off, e.g. to isolate the damper). */
     void setModelNoises (bool release, bool pedal) noexcept { body.setNoises (release, pedal); }
+    /** Whether Piano I's release string resonance (HARM) plays and the dampers take their voices' shares of the
+        body bank (both by default; PetrichorRender's PETRICHOR_HARM / PETRICHOR_DAMPBANK). */
+    void setReleaseResonance (bool harm, bool dampBank) noexcept { body.setReleaseResonance (harm, dampBank); }
     const PianoBody& getBody() const noexcept { return body; }
 
 private:
@@ -147,6 +150,8 @@ private:
     // Piano I's body bank and strike modes, shared by every voice (fed at each strike).
     PianoBody body;
     void strikeVoice (PianoVoice& v, int key, float velocity01, const StrikeSettings& s) noexcept;
+    /** The voice's slot index (its owner id in the body), -1 when it is not one of the engine's voices. */
+    int ownerOf (const PianoVoice& v) const noexcept;
     Rng pedalRng;   // which of the pedal recordings' variants plays (seeded: renders are deterministic)
     std::array<KeyRelease, 128> keyRelease {};
     uint64_t clock = 0;   // samples rendered since prepare()

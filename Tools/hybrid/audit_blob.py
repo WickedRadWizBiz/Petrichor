@@ -18,8 +18,10 @@ Lists every section with its size and record count, and FAILS when
      the recording it was derived from (parameters per note vs samples per note below), and so must every release
      key's table (RELS: its 16-byte key record, 12 bytes per atom and 18 per local mode, against the length of its
      rel<n> recording, which the key record stores in ms) and every pedal table (PEDL: its 12-byte header and 18 bytes
-     per mode, against its pedalD/U recording's seconds, stored in the header), all as 16-bit stereo at 48 kHz. A
-     table that names no source length while holding records fails as well;
+     per mode, against its pedalD/U recording's seconds, stored in the header) and every release string resonance
+     table (HARM: its 24-byte table record, 12 bytes per atom and 18 per local mode, against its harm* recording's
+     length, which the table record stores in ms), all as 16-bit stereo at 48 kHz. A table that names no source
+     length while holding records fails as well;
   3. the blob exceeds 4 MB (the budget; target 3 MB).
 """
 
@@ -33,13 +35,55 @@ sys.path.insert(0, os.path.join(HERE, "resynth"))
 import blob as B  # noqa: E402
 
 LIMIT_BYTES = 4 * 1024 * 1024
-BUDGET = dict(strings=512, strike=128, global_poles=2048, other=4096, local=16, pedal={0: 256, 1: 256})
+BUDGET = dict(strings=512, strike=128, global_poles=2048, other=4096, local=16, pedal={0: 256, 1: 256}, harm_tables=256,
+              harm_atoms=2048)
 FS = 48000
 SOURCE_LIMIT = 0.02                     # a table's bytes against its recording's, 16-bit stereo
 
 
 def source_bytes(seconds):
     return seconds * FS * 2 * 2
+
+
+def audit_harm(sec, fails):
+    """HARM (B18): record counts, exact length, and every table under 2 % of its recording (a table holding records
+    without a source length fails)."""
+    cnt = struct.unpack_from("<I", sec["HARM"], 0)[0]
+    print(f"  HARM records: {cnt}")
+    if cnt == 0:
+        if len(sec["HARM"]) != 4:
+            fails.append("HARM: empty table with a payload")
+        return
+    if cnt > BUDGET["harm_tables"]:
+        fails.append(f"HARM: {cnt} tables exceed {BUDGET['harm_tables']}")
+        return
+    try:
+        h = B.decode_harm(sec["HARM"])                  # raises unless the length is exactly its records
+    except (ValueError, struct.error) as e:
+        fails.append(f"HARM: {e}")
+        return
+    atoms = [len(t["atoms"]) for t in h["tables"]]
+    local = [len(t["local"]) for t in h["tables"]]
+    print(f"  HARM: {cnt} tables, atoms per table max {max(atoms)} (total {sum(atoms)}), local modes per table max "
+          f"{max(local)}")
+    if max(atoms) > BUDGET["harm_atoms"] or max(local) > BUDGET["local"]:
+        fails.append(f"HARM: a table holds more than {BUDGET['harm_atoms']} atoms or {BUDGET['local']} local modes")
+    worst = (0.0, None)
+    for i, t in enumerate(h["tables"]):
+        name = f"harm{t['set']} zone {t['zone']}"
+        tb = B.harm_table_bytes(t)
+        if t["source_ms"] <= 0:
+            fails.append(f"HARM table {i} ({name}): {tb} bytes name no source recording length")
+            continue
+        ratio = tb / source_bytes(t["source_ms"] / 1000.0)
+        worst = max(worst, (ratio, (name, tb, t["source_ms"])))
+        if ratio > SOURCE_LIMIT:
+            fails.append(f"HARM table {i} ({name}): {tb} bytes, {ratio:.2%} of its {t['source_ms']} ms recording's "
+                         f"{int(source_bytes(t['source_ms'] / 1000.0))} (limit 2 %)")
+    if worst[1] is not None:
+        name, tb, ms = worst[1]
+        print(f"  HARM: largest share of a source: {name}, {tb} bytes against its {ms} ms recording's "
+              f"{int(source_bytes(ms / 1000.0))} (16-bit stereo): {worst[0]:.2%} (limit 2 %)")
 
 
 def main():
@@ -171,6 +215,7 @@ def main():
                       f"recording's {int(source_bytes(tb['seconds']))}: {ratio:.2%} (limit 2 %)")
                 if ratio > SOURCE_LIMIT:
                     fails.append(f"PEDL table {i} ({name}): {ratio:.2%} of its recording's bytes (limit 2 %)")
+    audit_harm(sec, fails)
     # META: source seconds
     m = sec["META"]
     nc = struct.unpack_from("<I", m, 0)[0]

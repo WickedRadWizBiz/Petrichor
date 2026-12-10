@@ -82,7 +82,8 @@ void PianoBody::prepare (double sampleRate)
     kStart.assign ((size_t) kPoolSlots, -1);
     kTag.assign ((size_t) kPoolSlots, 0);
     staged.assign ((size_t) std::max ({ 1, pm.maxStrikeModes() * BodyStrike::kMaxTaps,
-                                        pm.maxReleaseLocals() + pm.maxReleaseAtoms(), pm.maxPedalModes() }),
+                                        pm.maxReleaseLocals() + pm.maxReleaseAtoms(), pm.maxPedalModes(),
+                                        pm.maxHarmLocals() + pm.maxHarmAtoms(), kMaxFade }),
                    Staged{});
     rankEnergy.assign ((size_t) kPoolSlots + staged.size(), 0.0f);
     rankIndex.assign (rankEnergy.size(), 0);
@@ -93,6 +94,12 @@ void PianoBody::prepare (double sampleRate)
     for (int i = 0; i < numPoles; ++i)
         slotOfPole[(size_t) poleIndex[(size_t) i]] = i;
     releaseStepSamples = std::max (1, (int) std::lround (pm.releaseStep() * fs));
+    harmStepSamples = std::max (1, (int) std::lround (pm.harmStep() * fs));
+
+    // The damper on the bank: every owner's share of the bank's states, and the ranking scratch.
+    for (auto* v : { &sLr, &sLi, &sRr, &sRi })
+        v->assign ((size_t) kMaxOwners * padded, 0.0f);
+    fadeRank.assign (padded, FadeRank{});
 
     clear();
 }
@@ -113,6 +120,13 @@ void PianoBody::clear() noexcept
     for (auto& r : releases)
         r = Release{};
     releaseCount = 0;
+    for (auto* v : { &sLr, &sLi, &sRr, &sRi })
+        std::fill (v->begin(), v->end(), 0.0f);
+    for (int o = 0; o < kMaxOwners; ++o)
+    {
+        shareAt[o] = 0;
+        dampedKey[o] = -1;
+    }
 }
 
 void PianoBody::setStereoWidth (float w) noexcept
@@ -160,6 +174,21 @@ void PianoBody::strike (const BodyStrike& in) noexcept
     }
     const int taps = s.taps;
 
+    // The owner's share of the bank: a new note starts it from zero; any strike lifts the damper off it.
+    if (s.owner >= 0 && s.owner < kMaxOwners)
+    {
+        if (s.fresh)
+        {
+            const size_t base = (size_t) s.owner * (size_t) numGroups * kLanes;
+            for (auto* v : { &sLr, &sLi, &sRr, &sRi })
+                std::fill (v->begin() + (std::ptrdiff_t) base, v->begin() + (std::ptrdiff_t) (base + (size_t) numPoles), 0.0f);
+            shareAt[s.owner] = now;
+        }
+        dampedKey[s.owner] = -1;
+    }
+    else
+        s.owner = -1;
+
     // Class G: one injection per contact, each at its own sample.
     if (playGlobal && numPoles > 0)
         for (int k = 0; k < taps; ++k)
@@ -171,7 +200,7 @@ void PianoBody::strike (const BodyStrike& in) noexcept
             if (pendingCount < kMaxPending)
                 pending[(size_t) pendingCount++] = e;
             else
-                inject (e);    // more than kMaxPending contacts in flight: this one lands at once
+                inject (e, now);    // more than kMaxPending contacts in flight: this one lands at once
         }
 
     // Class K: every strike mode (x contact) staged with its exact first sample and its value there.
@@ -307,26 +336,47 @@ void PianoBody::admitStaged (int count) noexcept
 void PianoBody::release (const BodyRelease& r) noexcept
 {
     const auto& pm = PianoModel::instance();
-    if (! r.valid || ! playRelease || ! (r.gain > 0.0f) || ! pm.hasRelease())
+    if (! r.valid || ! playRelease)
         return;
     const double dist = (double) std::max (r.absorbingDistance, 0.0f);
-    const int stepSamples = releaseStepSamples;
+    if (r.gain > 0.0f && pm.hasRelease())
+        playTable (r.key, -1, r.gain, dist);
+    if (playHarm)
+        for (int i = 0; i < std::min (r.harmCount, BodyRelease::kMaxHarm); ++i)
+            if (r.harmGain[i] > 0.0f && r.harm[i] >= 0 && r.harm[i] < pm.harmTables())
+                playTable (r.key, r.harm[i], r.harmGain[i], dist);
+}
+
+namespace
+{
+    /** Atom i of a release table: the key's RELS table (table < 0) or HARM table `table`. */
+    PianoModel::ReleaseAtom tableAtom (const PianoModel& pm, int key, int table, int i) noexcept
+    {
+        return table < 0 ? pm.releaseAtom (key, i) : pm.harmAtom (table, i);
+    }
+}
+
+void PianoBody::playTable (int key, int table, float gain, double dist) noexcept
+{
+    const auto& pm = PianoModel::instance();
+    const int stepSamples = table < 0 ? releaseStepSamples : harmStepSamples;
 
     // Local modes and the atoms with an extra decay: into the pool at once, each with its own start (an atom with
     // an extra decay rings on its pole's frequency at the pole's decay + its extra, as its own mode).
     int count = 0, plain = 0;
-    for (int i = 0, n = pm.releaseLocalCount (r.key); i < n; ++i)
+    const int locals = table < 0 ? pm.releaseLocalCount (key) : pm.harmLocalCount (table);
+    for (int i = 0; i < locals; ++i)
     {
-        const auto m = pm.releaseLocal (r.key, i);
+        const auto m = table < 0 ? pm.releaseLocal (key, i) : pm.harmLocal (table, i);
         if (! ((double) m.freq < 0.49 * fs))
             continue;
-        const float att = (float) ((double) r.gain * std::exp (-(double) atmos::absorptionCoefficient (m.freq) * dist));
+        const float att = (float) ((double) gain * std::exp (-(double) atmos::absorptionCoefficient (m.freq) * dist));
         stage (count, (double) m.decay, kTwoPiD * (double) m.freq, m.amp[0] * att, m.amp[1] * att, m.startSteps * stepSamples);
     }
-    const int atoms = pm.releaseAtomCount (r.key);
+    const int atoms = table < 0 ? pm.releaseAtomCount (key) : pm.harmAtomCount (table);
     for (int i = 0; i < atoms; ++i)
     {
-        const auto a = pm.releaseAtom (r.key, i);
+        const auto a = tableAtom (pm, key, table, i);
         const int g = a.pole >= 0 && a.pole < (int) slotOfPole.size() ? slotOfPole[(size_t) a.pole] : -1;
         if (g < 0)
             continue;
@@ -335,7 +385,7 @@ void PianoBody::release (const BodyRelease& r) noexcept
             ++plain;
             continue;
         }
-        const float att = (float) ((double) r.gain * std::exp (-(double) gAlpha[(size_t) g] * dist));
+        const float att = (float) ((double) gain * std::exp (-(double) gAlpha[(size_t) g] * dist));
         stage (count, gSigma[(size_t) g] + (double) a.extra, gOmega[(size_t) g], a.amp[0] * att, a.amp[1] * att,
                a.startSteps * stepSamples);
     }
@@ -360,10 +410,12 @@ void PianoBody::release (const BodyRelease& r) noexcept
     Release& e = releases[slot];
     e = Release{};
     e.on = true;
-    e.key = r.key;
+    e.key = key;
+    e.table = table;
+    e.step = stepSamples;
     e.start = e.next = now;
     e.atoms = atoms;
-    e.gain = r.gain;
+    e.gain = gain;
     e.distance = (float) dist;
     ++releaseCount;
     seekRelease (e);
@@ -374,11 +426,11 @@ void PianoBody::seekRelease (Release& e) noexcept
     const auto& pm = PianoModel::instance();
     for (; e.atom < e.atoms; ++e.atom)
     {
-        const auto a = pm.releaseAtom (e.key, e.atom);
+        const auto a = tableAtom (pm, e.key, e.table, e.atom);
         const int g = a.pole >= 0 && a.pole < (int) slotOfPole.size() ? slotOfPole[(size_t) a.pole] : -1;
         if (g >= 0 && ! (a.extra > 0.0f))
         {
-            e.next = e.start + (int64_t) a.startSteps * releaseStepSamples;
+            e.next = e.start + (int64_t) a.startSteps * e.step;
             return;
         }
     }
@@ -458,7 +510,7 @@ void PianoBody::stepRelease (int slot) noexcept
     const int64_t at = e.next;
     while (e.on && e.next == at)
     {
-        const auto a = pm.releaseAtom (e.key, e.atom);
+        const auto a = tableAtom (pm, e.key, e.table, e.atom);
         const int g = slotOfPole[(size_t) a.pole];
         const float att = (float) ((double) e.gain * std::exp (-(double) gAlpha[(size_t) g] * (double) e.distance));
         const std::complex<float> l = a.amp[0] * att, r = a.amp[1] * att;
@@ -471,7 +523,7 @@ void PianoBody::stepRelease (int slot) noexcept
 }
 
 //==============================================================================
-void PianoBody::inject (const Pending& e) noexcept
+void PianoBody::inject (const Pending& e, int64_t at) noexcept
 {
     const auto& pm = PianoModel::instance();
     const BodyStrike& s = e.s;
@@ -482,6 +534,21 @@ void PianoBody::inject (const Pending& e) noexcept
     {
         pm.bodyGainsDb (a, blend, bandGains.data());
         gains = bandGains.data();
+    }
+    // The owner's share, carried to this sample: it gets the same values as the bank.
+    const int o = s.owner >= 0 && s.owner < kMaxOwners ? s.owner : -1;
+    float* shL = nullptr;
+    float* shLi = nullptr;
+    float* shR = nullptr;
+    float* shRi = nullptr;
+    if (o >= 0)
+    {
+        advanceShare (o, at);
+        const size_t base = (size_t) o * (size_t) numGroups * kLanes;
+        shL = sLr.data() + base;
+        shLi = sLi.data() + base;
+        shR = sRr.data() + base;
+        shRi = sRi.data() + base;
     }
     // Each pole's value at the strings' first sample, t_on = onsetSample / fs in the anchor's frame:
     // A e^(lambda t_on) x e^(-alpha(f) x) x tap factor x gain, added to the state that is output next.
@@ -504,17 +571,130 @@ void PianoBody::inject (const Pending& e) noexcept
         if (okL)
         {
             const double m = std::exp ((double) lmL + common), ph = (double) phL + turn;
-            gLr[(size_t) i] += (float) (m * std::cos (ph));
-            gLi[(size_t) i] += (float) (m * std::sin (ph));
+            const float re = (float) (m * std::cos (ph)), im = (float) (m * std::sin (ph));
+            gLr[(size_t) i] += re;
+            gLi[(size_t) i] += im;
+            if (o >= 0)
+            {
+                shL[i] += re;
+                shLi[i] += im;
+            }
         }
         if (okR)
         {
             const double m = std::exp ((double) lmR + common), ph = (double) phR + turn;
-            gRr[(size_t) i] += (float) (m * std::cos (ph));
-            gRi[(size_t) i] += (float) (m * std::sin (ph));
+            const float re = (float) (m * std::cos (ph)), im = (float) (m * std::sin (ph));
+            gRr[(size_t) i] += re;
+            gRi[(size_t) i] += im;
+            if (o >= 0)
+            {
+                shR[i] += re;
+                shRi[i] += im;
+            }
         }
     }
     activeGroups = numGroups;
+    // A contact that lands after its key's damper: moved out at once.
+    if (o >= 0 && dampedKey[o] >= 0)
+        dampAt (o, dampedKey[o], at);
+}
+
+//==============================================================================
+// The damper on the bank (B18).
+void PianoBody::advanceShare (int o, int64_t at) noexcept
+{
+    const int64_t d = at - shareAt[o];
+    if (d <= 0)
+        return;
+    shareAt[o] = at;
+    const double dt = (double) d / fs;
+    const size_t base = (size_t) o * (size_t) numGroups * kLanes;
+    float* lr = sLr.data() + base;
+    float* li = sLi.data() + base;
+    float* rr = sRr.data() + base;
+    float* ri = sRi.data() + base;
+    for (int i = 0; i < numPoles; ++i)
+    {
+        if (lr[i] == 0.0f && li[i] == 0.0f && rr[i] == 0.0f && ri[i] == 0.0f)
+            continue;
+        const double g = std::exp (-gSigma[(size_t) i] * dt);
+        if (! (g > 1.0e-12))
+        {
+            lr[i] = li[i] = rr[i] = ri[i] = 0.0f;
+            continue;
+        }
+        const double ph = std::fmod (gOmega[(size_t) i] * dt, kTwoPiD);
+        const double c = g * std::cos (ph), sn = g * std::sin (ph);
+        const double l0 = lr[i], l1 = li[i], r0 = rr[i], r1 = ri[i];
+        lr[i] = (float) (l0 * c - l1 * sn);
+        li[i] = (float) (l0 * sn + l1 * c);
+        rr[i] = (float) (r0 * c - r1 * sn);
+        ri[i] = (float) (r0 * sn + r1 * c);
+    }
+}
+
+void PianoBody::damp (int owner, int key) noexcept
+{
+    dampAt (owner, key, now);
+}
+
+void PianoBody::dampAt (int owner, int key, int64_t at) noexcept
+{
+    if (owner < 0 || owner >= kMaxOwners || ! dampBank || numPoles == 0)
+        return;
+    const auto& pm = PianoModel::instance();
+    dampedKey[owner] = key;
+    advanceShare (owner, at);
+    const size_t base = (size_t) owner * (size_t) numGroups * kLanes;
+    float* lr = sLr.data() + base;
+    float* li = sLi.data() + base;
+    float* rr = sRr.data() + base;
+    float* ri = sRi.data() + base;
+
+    // Rank the share's poles by what the damper takes off them: the energy that would ring on, integrated,
+    // e / (2 sigma) - e / (2 (sigma + rate)).
+    // (Slots past the bank's active end were silent and are cleared there: the share has nothing to take back.)
+    int count = 0;
+    double total = 0.0;
+    const int active = std::min (numPoles, activeGroups * kLanes);
+    for (int i = active; i < numPoles; ++i)
+        lr[i] = li[i] = rr[i] = ri[i] = 0.0f;
+    for (int i = 0; i < active; ++i)
+    {
+        const float e = lr[i] * lr[i] + li[i] * li[i] + rr[i] * rr[i] + ri[i] * ri[i];
+        if (! (e > 0.0f))
+            continue;
+        const float rate = pm.damperRate (key, (float) (gOmega[(size_t) i] / kTwoPiD));
+        if (! (rate > 0.0f))
+            continue;
+        const double sigma = std::max (gSigma[(size_t) i], 1.0e-3);
+        const double b = (double) e * (double) rate / (sigma * (sigma + (double) rate));
+        fadeRank[(size_t) count++] = { (float) b, rate, i };
+        total += b;
+    }
+    if (count == 0)
+        return;
+    const int keep = std::min (count, kMaxFade);
+    std::partial_sort (fadeRank.begin(), fadeRank.begin() + keep, fadeRank.begin() + count,
+                       [] (const FadeRank& x, const FadeRank& y) { return x.benefit > y.benefit; });
+
+    // Move the largest into the pool at decay + rate until all but kFadeResidual of the benefit is taken.
+    const int start = (int) std::max<int64_t> (0, at - now);
+    int count2 = 0;
+    double taken = 0.0;
+    for (int j = 0; j < keep && taken < (1.0 - kFadeResidual) * total; ++j)
+    {
+        const auto& f = fadeRank[(size_t) j];
+        const size_t i = (size_t) f.slot;
+        stage (count2, gSigma[i] + (double) f.rate, gOmega[i], { lr[i], li[i] }, { rr[i], ri[i] }, start);
+        gLr[i] -= lr[i];
+        gLi[i] -= li[i];
+        gRr[i] -= rr[i];
+        gRi[i] -= ri[i];
+        lr[i] = li[i] = rr[i] = ri[i] = 0.0f;
+        taken += (double) f.benefit;
+    }
+    admitStaged (count2);
 }
 
 //==============================================================================
@@ -557,7 +737,7 @@ void PianoBody::renderChunk (float* left, float* right, int n) noexcept
         {
             if (pending[(size_t) i].when <= now + at)
             {
-                inject (pending[(size_t) i]);
+                inject (pending[(size_t) i], now + at);
                 pending[(size_t) i] = pending[(size_t) --pendingCount];
             }
             else

@@ -89,6 +89,7 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
     strk = Strk{};
     rels = Rels{};
     pedl = Pedl{};
+    harm = Harm{};
     if (src == nullptr || size == 0)
         return;
     bytes.assign (src, src + size);
@@ -102,6 +103,7 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
         strk = Strk{};
         rels = Rels{};
         pedl = Pedl{};
+        harm = Harm{};
     }
 }
 
@@ -116,8 +118,8 @@ bool PianoModel::parse() noexcept
     if ((std::size_t) top.u32() != size)
         return false;
 
-    enum { HEAD, KEYS, STRG, GLOB, STRK, RELS, PEDL, META, kTags };
-    static const char* const names[kTags] = { "HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "META" };
+    enum { HEAD, KEYS, STRG, GLOB, STRK, RELS, PEDL, HARM, META, kTags };
+    static const char* const names[kTags] = { "HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "HARM", "META" };
     Span spans[kTags];
     while (top.pos < size)
     {
@@ -221,6 +223,9 @@ bool PianoModel::parse() noexcept
     if (spans[RELS].present && ! parseRels (spans[RELS].p, spans[RELS].n, (std::size_t) (spans[RELS].p - d)))
         return false;
     if (spans[PEDL].present && ! parsePedl (spans[PEDL].p, spans[PEDL].n, (std::size_t) (spans[PEDL].p - d)))
+        return false;
+    harm = Harm{};
+    if (spans[HARM].present && ! parseHarm (spans[HARM].p, spans[HARM].n, (std::size_t) (spans[HARM].p - d)))
         return false;
 
     // META: the credit string (optional content, but when present it must be inside the section)
@@ -847,6 +852,140 @@ int PianoModel::maxPedalModes() const noexcept
     for (int t = 0; t < pedalTables(); ++t)
         m = std::max (m, pedl.modes[t]);
     return m;
+}
+
+//==============================================================================
+// HARM (B18): the release string resonance.
+bool PianoModel::parseHarm (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept
+{
+    // blob.py HARM: u32 T; if T > 0: f32 start step (s), f32 note veltrack, u8 E, 3 x u8 0, f32 extras [E]; T x 24-byte
+    // table records (u8 set, zone, lokey, hikey, lovel, hivel, u16 source ms for audit_blob, f32 volume dB, amp_veltrack,
+    // rt_decay dB/s, u16 atoms, u16 local modes); then the atoms (12 bytes) and local modes (18 bytes) of every table
+    // in table order, as RELS's.
+    Reader r { p, n };
+    const std::uint32_t T = r.u32();
+    if (! r.ok)
+        return false;
+    if (T == 0)
+        return n == 4;
+    Harm x;
+    x.tables = (int) T;
+    x.step = (double) r.f32();
+    x.noteVeltrack = r.f32();
+    x.extras = (int) r.u8();
+    r.skip (3);
+    if (! r.ok || T > (std::uint32_t) kMaxHarmTables || x.extras > kMaxExtras || ! (x.step > 0.0 && x.step < 1.0)
+        || ! (x.noteVeltrack >= 0.0f && x.noteVeltrack < 1.0f))
+        return false;
+    for (int e = 0; e < x.extras; ++e)
+    {
+        x.extra[e] = r.f32();
+        if (! (x.extra[e] > 0.0f && x.extra[e] < 1.0e5f))
+            return false;
+    }
+    std::size_t atoms = 0, locals = 0;
+    for (int t = 0; t < x.tables; ++t)
+    {
+        x.set[t] = (int) r.u8();
+        x.zone[t] = (int) r.u8();
+        x.lokey[t] = (int) r.u8();
+        x.hikey[t] = (int) r.u8();
+        x.lovel[t] = (int) r.u8();
+        x.hivel[t] = (int) r.u8();
+        r.u16();
+        x.rule[t].volumeDb = r.f32();
+        x.rule[t].veltrack = r.f32();
+        x.rule[t].ageDbPerSecond = r.f32();
+        x.atoms[t] = (int) r.u16();
+        x.locals[t] = (int) r.u16();
+        if (! r.ok || x.set[t] > kHarmV3 || x.lokey[t] > x.hikey[t] || x.hikey[t] > 127 || x.lovel[t] > x.hivel[t]
+            || x.hivel[t] > 127 || ! (std::isfinite (x.rule[t].volumeDb) && std::abs (x.rule[t].volumeDb) < 200.0f)
+            || ! (x.rule[t].veltrack >= 0.0f && x.rule[t].veltrack < 1.0f)
+            || ! (x.rule[t].ageDbPerSecond >= 0.0f && x.rule[t].ageDbPerSecond < 1000.0f)
+            || (std::size_t) x.atoms[t] > kMaxModesPerAnchor || (std::size_t) x.locals[t] > kMaxModesPerAnchor)
+            return false;
+        atoms += (std::size_t) x.atoms[t];
+        locals += (std::size_t) x.locals[t];
+    }
+    if (r.pos + atoms * kRelAtomRecord + locals * kRelModeRecord != n)
+        return false;
+    std::size_t pos = at + r.pos;
+    for (int t = 0; t < x.tables; ++t)
+    {
+        x.atomAt[t] = pos;
+        int lastStart = 0;
+        for (int i = 0; i < x.atoms[t]; ++i, pos += kRelAtomRecord)
+        {
+            // PianoBody walks a table's atoms in start order.
+            const int pole = (int) bytes[pos] | ((int) bytes[pos + 1] << 8), start = (int) bytes[pos + 2];
+            if (pole >= glob.poles || (int) bytes[pos + 3] > x.extras || start < lastStart)
+                return false;
+            lastStart = start;
+        }
+    }
+    for (int t = 0; t < x.tables; ++t)
+    {
+        x.localAt[t] = pos;
+        for (int i = 0; i < x.locals[t]; ++i, pos += kRelModeRecord)
+        {
+            const float f = readF32 (pos), s = readF32 (pos + 4);
+            if (! (std::isfinite (f) && f > 0.0f && f < 1.0e5f && std::isfinite (s) && s >= 0.0f && s < 1.0e5f))
+                return false;
+        }
+    }
+    harm = x;
+    return true;
+}
+
+int PianoModel::harmTablesFor (int key, int velocity, int* out, int max) const noexcept
+{
+    int count = 0;
+    for (int t = 0; t < harmTables() && count < max; ++t)
+        if (key >= harm.lokey[t] && key <= harm.hikey[t] && velocity >= harm.lovel[t] && velocity <= harm.hivel[t])
+            out[count++] = t;
+    return count;
+}
+
+PianoModel::ReleaseAtom PianoModel::harmAtom (int t, int i) const noexcept
+{
+    if (! harmOk (t) || i < 0 || i >= harm.atoms[t])
+        return {};
+    return atomRecord (harm.atomAt[t] + (std::size_t) i * kRelAtomRecord, harm.extra);
+}
+
+PianoModel::ReleaseMode PianoModel::harmLocal (int t, int i) const noexcept
+{
+    if (! harmOk (t) || i < 0 || i >= harm.locals[t])
+        return {};
+    return modeRecord (harm.localAt[t] + (std::size_t) i * kRelModeRecord);
+}
+
+int PianoModel::maxHarmAtoms() const noexcept
+{
+    int m = 0;
+    for (int t = 0; t < harmTables(); ++t)
+        m = std::max (m, harm.atoms[t]);
+    return m;
+}
+
+int PianoModel::maxHarmLocals() const noexcept
+{
+    int m = 0;
+    for (int t = 0; t < harmTables(); ++t)
+        m = std::max (m, harm.locals[t]);
+    return m;
+}
+
+PianoModel::ReleaseAtom PianoModel::atomRecord (std::size_t at, const float* extras) const noexcept
+{
+    ReleaseAtom a;
+    a.pole = (int) bytes[at] | ((int) bytes[at + 1] << 8);
+    a.startSteps = (int) bytes[at + 2];
+    const int e = (int) bytes[at + 3];
+    a.extra = e > 0 ? extras[e - 1] : 0.0f;
+    a.amp[0] = ampAt (at + 4);
+    a.amp[1] = ampAt (at + 8);
+    return a;
 }
 
 int PianoModel::maxStrikeModes() const noexcept

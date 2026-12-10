@@ -1437,8 +1437,19 @@ BodyRelease PianoVoice::getBodyRelease() const noexcept
     const float track = (1.0f - rule.releaseVeltrack * soft) / std::max (1.0f - rule.noteVeltrack * soft, 1.0e-3f);
     r.valid = true;
     r.key = key;
-    r.gain = bodyStrike.gain * track * dbToGain (rule.volumeDb - rule.ageDbPerSecond * timeSinceStrike);
+    r.gain = bodyStrike.gain * track * dbToGain (rule.volumeDb);
+    r.ageDbPerSecond = rule.ageDbPerSecond;
     r.absorbingDistance = bodyStrike.absorbingDistance;
+    // The release string resonance (B18): the SFZ's harm* regions for this key and velocity, each at its own rule.
+    r.harmCount = pm.harmTablesFor (key, (int) std::lround (bodyStrike.velocity), r.harm, BodyRelease::kMaxHarm);
+    for (int i = 0; i < r.harmCount; ++i)
+    {
+        const auto h = pm.harmRule (r.harm[i]);
+        const float t = (1.0f - h.veltrack * soft) / std::max (1.0f - pm.harmNoteVeltrack() * soft, 1.0e-3f);
+        r.harmGain[i] = bodyStrike.gain * t * dbToGain (h.volumeDb);
+        r.harmAgeDbPerSecond[i] = h.ageDbPerSecond;
+    }
+    r.age ((double) timeSinceStrike);
     return r;
 }
 
