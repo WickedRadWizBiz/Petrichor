@@ -1385,8 +1385,10 @@ void PianoVoice::startDamper() noexcept
 
     // Felt dampers. The damper adds a decay rate to every string mode (its pole moves inward); nothing else
     // of the voice is faded. II (and the analytic fallback): one rate, quick in the treble, slower on the heavy
-    // bass strings. I: the rates measured from the Salamander's damped releases (harm*), one for the string
-    // modes below and one above PianoModel's split (1 kHz); the I <-> II morph blends the two rates by c.
+    // bass strings. I: the blob's rates (RELS), one for the string modes below and one above PianoModel's split
+    // (1 kHz): the SFZ's release fade of the held note, 9 / T (T = 1.001 s below key 89, 4 s at 89), as the
+    // sampler plays it; what the strings do after the damper lands is the release string resonance (HARM, played
+    // by PianoBody). The I <-> II morph blends the two rates by c.
     const float t60 = 0.6f * std::pow (0.2f, (float) (std::clamp (key, kLowestKey, kFirstUndampedKey) - kLowestKey) / 68.0f);
     const float coefII = std::exp (-6.91f / (t60 * fs));
     const auto& pm = PianoModel::instance();
