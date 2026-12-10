@@ -125,7 +125,10 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   blob: 1.9x real time (more keys at the 320 cap). The committed blob stays 19-anchor until a fix round (after B10,
   which owns PianoVoice now). B10 was told the working-tree blob was swapped for ~15 min.
 
+- B5 started (Opus 5.5 high; code, large, script): body bank analysis, Python only (blob written to scratch, not to
+  Source/, while B10 builds).
+
 ## Next action
-- Wait for B10; then fix round "B4xB8 integration" (Opus 5.5 high) with the evidence above; then regenerate/commit the
+- Wait for B10 and B5; then fix round "B4xB8 integration" (Opus 5.5 high) with the evidence above; then regenerate/commit the
   30-anchor blob (blob.py write + audit_blob.py), re-run null_test with the treble;
   then B5 (Opus, body bank) and B10 (Opus, rumble aftertouch; depends on B8 only).
