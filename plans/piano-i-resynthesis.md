@@ -220,6 +220,10 @@ Target <= 3 MB, hard limit 4 MB (the brief allows 10). Today's blob is 1.57 MB.
 
 ### 2.9 Thunder: the rumble aftertouch
 
+[B17] Superseded by 2.10: the rumble force, its tones and its level prediction are gone; what stays of this section is
+the swell train m(t), the key weight w, the distance fraction d, the two controls, the rumble's own Rng and the damper
+stop. The text below is the design as it was built in B10.
+
 Removed: the roll's low-pass sweep (`updateWeights` thunder branch), the 8-cent pitch sag, the loudness makeup, the
 directly heard body rumble (the SVF noise), `getThunderRoll` / `getThunderCutoffHz`. Kept: velocity = distance, crack,
 re-contacts, exact absorption, `thunderKeyWeight`.
@@ -272,6 +276,59 @@ about 1 dB (the user's "10 % weight" in volume); it changes pitch, timbre, beati
 - Wind fuse: pitch (f ~ U^delta) stays; the timbre sweep and tilt are normalised to the open-loop predicted mode
   energies, so they recolour without changing the level.
 - Overlay layers (audible rain and wind) are not part of this item.
+
+[builder B17] As built.
+
+Common: every storm effect now only rotates poles (wind pitch, rumble sag, rain kicks) or reweights modes (wind timbre,
+rumble darkening). A reweighting is level-held by one gain g = sqrt(sum_c P_c / sum_c P_c w_c^2), where P_c is the
+open-loop predicted output power of cluster c (modes within 4 Hz: unison strings and the fitted near-cancelling pairs
+add coherently, e.g. 1175.11 / 1175.30 Hz with outputs -0.16 / +0.14; an incoherent per-mode reference was 5 dB wrong
+at D#3) and w_c its strongest mode's weight. P_c comes from `startReference()`: the strike's note state through the
+re-contact taps M(z), plus the crack's exact deposit crackDrive sum_p f_c[p] z^-p (the crack force is built at the strike,
+so it is known; the first version added it as incoherent power and the level drifted +3 dB late at max), both referred
+to the first contact (the jitter sample), turned by z0^32 per control period and by the damper, applied lazily
+(`flushReference()`, binary powers) and re-summed every >= 8 control periods. Nothing reads the live state.
+Storm bends turn each cluster by its centre's omega (a common ratio used to scale the unison beat rates too, which
+moved 300 ms frames by +-2 dB); the hammer glide (II) still turns each mode by its own, so bare renders are unchanged.
+
+- Rumble: f'/f = 2^(-20 D m / 1200), w_n = (|H_r(f_n)| / |H_r(f_1)|)^(0.45 D m), level-held; D = mix (0.6 + 0.4 d) w,
+  H_r = HP1 20 Hz x LP2 Q 0.7 at 90 x 2^-d Hz (`atmos::thunderRumbleMagnitude`). kRumbleSagCents 20, kRumbleDarken 0.45.
+  50 ms fade at the damper; pitch and weights return exactly to the plain note's when the swells end.
+- Rain: per drop, every ringing string: detune_m += +-k s_d |BP(f_m)| (band-pass Q 0.6 at 0.3 x impact centre),
+  decaying with 40 ms; k = 40 sqrt(fuse level min(density, 2) / grain rate) cents (<= 20), so the RMS detune is about
+  40 sqrt(fuse level min(density, 2) tau / 2) whatever the drop rate. Sign random per string; sharp for a bubble (the
+  overlay's odds: surface x 0.45 over 1 mm, x 0.1 below), after the Minnaert bubble's rising chirp. Detune clamp +-2 %.
+- Wind: pitch law unchanged; the bend grows in over the voice's first strike, 1 - e^(-t / 120 ms): the body's class-K
+  strike modes are not bent, and a string bent away from them from the first sample moved A6's first 300 ms by
+  -1.1 dB (the same in the old build). The +-15 % amplitude swell is removed; the sweep and tilt are level-held.
+
+Default depths, from the research (found by web search, or from memory where marked (m); Scite was over its monthly
+quota, so none of these is Scite-verified):
+- Pitch: frequency difference limens for tones near 1 kHz are about 0.2 % (~3 cents), larger below 500 Hz and for
+  short tones (Moore 1973/1974; Wier, Jesteadt & Green 1977, JASA 61, 178-184). F0 discrimination of complex tones is
+  as fine when resolved harmonics are present and worse above harmonic rank 6-8 (Bernstein & Oxenham 2003 (m); Mehta &
+  Oxenham 2020, PMC7166120). So: the rumble's default sag of ~4 cents at A1 sits just above threshold (felt as a sag, not heard as
+  a detuned note); fused rain's ~1.3 cents RMS on partials 4-16 is under the 3-cent limen per drop, heard as a shimmer.
+- Level: the intensity JND is about 0.5-1.5 dB for tones and noise (Jesteadt, Wier & Green 1977, JASA 61, 169-177;
+  the near-miss to Weber's law), so K1's 1 dB at the defaults is at the edge of audibility by design.
+- Spectral tilt / shape: a single spectral peak or notch of 1-2 dB is detectable in profile-analysis tasks (Green 1988 (m);
+  Moore, Oldfield & Dooley 1989 (m)), but no direct JND for a broad tilt was found, and listeners can be insensitive to a
+  6 dB/octave tilt in some tasks (Matsui et al.). So the rumble darkens the partials above 8 f1 by ~3.6 dB against
+  partial 1 (2x the peak threshold, at the swell's peak only), and the wind keeps its earlier tilt range (+-0.6).
+- Physics of the sag: f ~ sqrt(T) (Mersenne), so df/f = dT / 2T, with dT = E A dl / l. 1 cent needs dT/T = 1.16e-3,
+  i.e. a bridge displacement of ~6 um per metre of speaking length for steel at ~1 GPa working stress; the bridge and
+  soundboard move under string tension and low-frequency loading by that order (KTH Music Acoustics, "string tension
+  and soundboard", www.speech.kth.se/music/5_lectures/wogram/stringtension.html). The model takes the sag as downward.
+
+Measured (scripts in the B17 scratch: k1.sh, k1_ii.sh, k2.py; 300 ms frames where the bare note is within 40 dB of
+its peak; 14 keys A0-C7 x V 30/80/120, 8 s, after 2 s of weather):
+- K1, fuse only, crack/absorption off: defaults 0.47 dB (before: 36.6 dB), max 0.92 dB (before: 53.9 dB); with the
+  strike on: defaults 0.45 dB (39.4), max (crack 1, absorption 1) 0.89 dB (61.3). Piano II 0.13 / 0.14 dB, the morph
+  at 0.5 0.38 / 0.82 dB. No NaN; peak <= 0.994.
+- K2: rumble at A1 V80, defaults: first swell peak 0.38 s, sag 4.2 cents (partials 2-8; partial 1 reads 5.1), partials
+  above 8 f1 -3.6 dB against partial 1; mix 1: 8.5 cents, -7.6 dB (x2.00, x2.11). Keys 60, 72, 84 bit-identical to mix 0.
+  Rain alone at defaults (blend 1): partials 4-16 at 1.35 (A1), 1.24 (A2), 0.63 (A3) cents RMS (median). Wind pitch
+  vs the old build at C4: RMS 9.17 vs 9.18 cents, difference 0.04 cents RMS after 0.5 s.
 
 ## 3. Build items
 
