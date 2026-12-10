@@ -75,15 +75,16 @@ def audit_harm(sec, fails):
         if t["source_ms"] <= 0:
             fails.append(f"HARM table {i} ({name}): {tb} bytes name no source recording length")
             continue
-        ratio = tb / source_bytes(t["source_ms"] / 1000.0)
+        src = t["source_ms"] * FS * 4 // 1000           # whole ms: exact in integers (2.05 s is not in binary)
+        ratio = tb / src
         worst = max(worst, (ratio, (name, tb, t["source_ms"])))
-        if ratio > SOURCE_LIMIT:
-            fails.append(f"HARM table {i} ({name}): {tb} bytes, {ratio:.2%} of its {t['source_ms']} ms recording's "
-                         f"{int(source_bytes(t['source_ms'] / 1000.0))} (limit 2 %)")
+        if tb * 50 > src:                               # above 2 %, exactly
+            fails.append(f"HARM table {i} ({name}): {tb} bytes, {ratio:.3%} of its {t['source_ms']} ms recording's "
+                         f"{src} (limit 2 %)")
     if worst[1] is not None:
         name, tb, ms = worst[1]
         print(f"  HARM: largest share of a source: {name}, {tb} bytes against its {ms} ms recording's "
-              f"{int(source_bytes(ms / 1000.0))} (16-bit stereo): {worst[0]:.2%} (limit 2 %)")
+              f"{ms * FS * 4 // 1000} (16-bit stereo): {worst[0]:.3%} (limit 2 %)")
 
 
 def main():

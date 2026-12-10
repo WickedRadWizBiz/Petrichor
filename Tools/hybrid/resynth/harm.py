@@ -327,6 +327,184 @@ def save(path, items, ad, glob):
     os.replace(tmp, path)
 
 
+# ----------------------------------------------------------------------------------------------- joint polish
+JOINT_AGES = (0.25, 1.0, 3.0)    # note ages (s) at which a set's table is polished in sum with its zone's V3 table
+JOINT_HALFBINS = 6
+JOINT_PASSES = 4
+JOINT_BATCH = 32
+
+
+def joint_ratios(st, key):
+    """V3's gain over set st's in zone `key` by the SFZ's rule, at JOINT_AGES and the set's middle velocity."""
+    v = (VELOCITIES[st][0] + VELOCITIES[st][1]) // 2
+    return [SR.rule_gain(*SR.group_of(SR.HARM_V3, key), v, age) / SR.rule_gain(*SR.group_of(GROUPS[st], key), v, age)
+            for age in JOINT_AGES]
+
+
+def table_modes(z, t):
+    """(freq, decay + extra, start (samples), amp (J, 2) complex) of table t of a harm.npz: its atoms, then its locals."""
+    a0, a1 = int(z["g_offset"][t]), int(z["g_offset"][t + 1])
+    b0, b1 = int(z["l_offset"][t]), int(z["l_offset"][t + 1])
+    step = int(z["step"])
+    freq = np.concatenate([z["g_pole_freq"][a0:a1], z["l_freq"][b0:b1]])
+    decay = np.concatenate([z["g_pole_decay"][a0:a1] + z["g_extra"][a0:a1], z["l_decay"][b0:b1]])
+    start = np.concatenate([z["g_q"][a0:a1], z["l_q"][b0:b1]]).astype(np.int64) * step
+    amp = np.concatenate([z["g_amp"][a0:a1], z["l_amp"][b0:b1]], axis=0)
+    return freq, decay, start, amp
+
+
+def _mode_batches(freq, decay, start, amp, n, batch=JOINT_BATCH):
+    """Yields (slice, (b, bins, K) STFTs) of each mode's real signal Re(amp e^{(-decay + j 2 pi f)(t - start)}),
+    t >= start, over n samples (gate frames)."""
+    from scipy import signal
+    nn = np.arange(n)
+    for b0 in range(0, len(freq), batch):
+        sl = slice(b0, min(len(freq), b0 + batch))
+        tt = (nn[None, :] - start[sl, None]) / FS
+        on = tt >= 0
+        ttp = np.maximum(tt, 0.0)
+        x = np.where(on, np.abs(amp[sl, None]) * np.exp(-decay[sl, None] * ttp)
+                     * np.cos(2 * np.pi * freq[sl, None] * ttp + np.angle(amp[sl, None])), 0.0)
+        _f, _t, Z = signal.stft(x, FS, nperseg=bf.NPERSEG, noverlap=bf.NPERSEG - bf.HOP, axis=-1)
+        yield sl, Z
+
+
+def joint_polish(set_modes, v3_modes, rec_set, rec_v3, ratios):
+    """Polishes a set's table in sum with its zone's V3 table: the SFZ plays both at every release, and their
+    recordings hold the same strings, so they interfere inside a band and frame by their relative phase, which two
+    energy fits made apart cannot know (the recordings summed with one of them sign-flipped are 3.4-4.4 dB apart in
+    the gate's terms). Each of the set's modes in turn (loudest first) takes the best of: its sign flipped, its gain
+    times 0.71 or 1.41 (within [1/16, 4] of the fit's), or no change, judged on the gate's band levels (mean |dB
+    error| on the gate's mask) of set + r V3 against the recordings' set + r V3 for every r in `ratios` at once (V3's
+    table fixed). -> factors (J, 2) and (before, after) per channel."""
+    freq, decay, start, amp = set_modes
+    n = max(len(rec_set), len(rec_v3))
+    pad = lambda x: np.concatenate([x, np.zeros((n - len(x), 2))]) if len(x) < n else x  # noqa: E731
+    rec_set, rec_v3 = pad(rec_set), pad(rec_v3)
+    K = bf.gate_frames(n)
+    R = len(ratios)
+    J = len(freq)
+    lo = np.clip(np.rint(freq / (FS / bf.NPERSEG)).astype(int) - JOINT_HALFBINS, 0, len(bf._BINS) - 1)
+    hi = np.clip(lo + 2 * JOINT_HALFBINS + 1, 1, len(bf._BINS))
+    # V3's table as a whole, per channel
+    vf, vd, vs, va = v3_modes
+    B = [np.zeros((len(bf._BINS), K), complex) for _ in range(2)]
+    for sl, Z in _mode_batches(vf, vd, vs, va[:, 0], n):
+        B[0] += Z[:, :, :K].sum(axis=0)
+    for sl, Z in _mode_batches(vf, vd, vs, va[:, 1], n):
+        B[1] += Z[:, :, :K].sum(axis=0)
+    factors = np.ones((J, 2))
+    report = []
+    for ch in range(2):
+        parts = [None] * J
+        Ztot = np.zeros((len(bf._BINS), R * K), complex)
+        for k, r in enumerate(ratios):
+            Ztot[:, k * K:(k + 1) * K] += r * B[ch]
+        for sl, Z in _mode_batches(freq, decay, start, amp[:, ch], n):
+            Z = Z[:, :, :K]
+            for i, j in enumerate(range(sl.start, sl.stop)):
+                zj = np.tile(Z[i, lo[j]:hi[j]], (1, R))
+                parts[j] = zj
+                Ztot[lo[j]:hi[j]] += zj
+        T, W = [], []
+        for r in ratios:
+            Eb = bf.band_energy(rec_set[:, ch] + r * rec_v3[:, ch])[:, :K]
+            Tdb = 10 * np.log10(Eb + 1e-14)
+            fl = 10 * np.log10(np.percentile(Eb, 5, axis=1) + 1e-14)
+            T.append(Tdb)
+            W.append(((Tdb > Tdb.max(axis=0, keepdims=True) - 50) & (Tdb > fl[:, None] + 10)).astype(float))
+        T, W = np.concatenate(T, axis=1), np.concatenate(W, axis=1)
+        E = bf.IND @ (np.abs(Ztot) ** 2)
+
+        def cost(Eb, rows):
+            return np.abs(10 * np.log10(Eb + 1e-14) - T[rows]) * W[rows]
+
+        before = float(cost(E, slice(None)).sum() / max(W.sum(), 1))
+        g = np.ones(J)
+        mags = np.abs(amp[:, ch])
+        for _p in range(JOINT_PASSES):
+            changed = 0
+            for j in np.argsort(-mags):
+                bands = bf._BAND_OF_BIN[lo[j]:hi[j]]
+                ok = bands >= 0
+                if not ok.any() or mags[j] == 0:
+                    continue
+                Zs = Ztot[lo[j]:hi[j]]
+                bb = bands[ok]
+                ub, first = np.unique(bb, return_index=True)
+                base = cost(E[ub], ub).sum()
+                best = (-1e-9, None, None, None)
+                for c in bf.FACTORS:
+                    gn = g[j] * c
+                    if not (bf.G_MIN <= abs(gn) <= bf.G_MAX):
+                        continue
+                    Zn = Zs + (gn - g[j]) * parts[j]
+                    d = (np.abs(Zn) ** 2 - np.abs(Zs) ** 2)[ok]
+                    Enew = np.maximum(E[ub] + np.add.reduceat(d, first, axis=0), 0.0)
+                    delta = cost(Enew, ub).sum() - base
+                    if delta < best[0]:
+                        best = (delta, gn, Zn, Enew)
+                if best[1] is not None:
+                    Ztot[lo[j]:hi[j]] = best[2]
+                    E[ub] = best[3]
+                    g[j] = best[1]
+                    changed += 1
+            if changed == 0:
+                break
+        E = bf.IND @ (np.abs(Ztot) ** 2)
+        after = float(cost(E, slice(None)).sum() / max(W.sum(), 1))
+        factors[:, ch] = g
+        report.append((round(before, 3), round(after, 3)))
+    return factors, report
+
+
+def _joint_one(item):
+    """One zone and set: the joint polish's factors (a worker of joint()'s pool)."""
+    st, key = item
+    z, samples = _WORK["z"], _WORK["samples"]
+    names = [str(s) for s in z["names"]]
+    t, v = names.index(file_name(st, key)), names.index(file_name("V3", key))
+    factors, rep = joint_polish(table_modes(z, t), table_modes(z, v), load(samples, st, key), load(samples, "V3", key),
+                                joint_ratios(st, key))
+    return item, t, factors, rep
+
+
+def joint(path, out, samples, zones=None, jobs=1):
+    """Applies the joint polish to the L and S tables of harm.npz `path` (each zone's V3 table as fitted) -> `out`."""
+    z = dict(np.load(path, allow_pickle=False))
+    if int(z.get("joint", 0)):
+        print(f"{path}: already polished jointly")
+        return
+    names = [str(s) for s in z["names"]]
+    items = [(st, key) for st in ("L", "S") for key in (zones or ZONES)
+             if file_name(st, key) in names and file_name("V3", key) in names]
+    _WORK.update(z=z, samples=samples)
+    if jobs > 1:
+        import multiprocessing as mp
+        pool = mp.get_context("fork").Pool(jobs)
+        results = pool.imap(_joint_one, items)
+    else:
+        pool, results = None, map(_joint_one, items)
+    for (st, key), t, factors, rep in results:
+        a0, a1 = int(z["g_offset"][t]), int(z["g_offset"][t + 1])
+        b0, b1 = int(z["l_offset"][t]), int(z["l_offset"][t + 1])
+        na = a1 - a0
+        z["g_amp"][a0:a1] *= factors[:na]
+        z["l_amp"][b0:b1] *= factors[na:]
+        print(f"  joint {file_name(st, key):10s} with V3 at r = "
+              + " ".join(f"{20 * np.log10(r):+.1f}" for r in joint_ratios(st, key))
+              + f" dB: mean |dB error| L {rep[0][0]:.2f} -> {rep[0][1]:.2f}, R {rep[1][0]:.2f} -> {rep[1][1]:.2f}",
+              flush=True)
+    if pool is not None:
+        pool.close()
+        pool.join()
+    z["joint"] = np.int32(1)
+    tmp = out + ".tmp.npz"
+    np.savez_compressed(tmp, **z)
+    os.replace(tmp, out)
+    print(f"wrote {out} (joint polish)")
+
+
 _WORK = {}
 
 
@@ -351,13 +529,17 @@ def main():
     p.add_argument("--report", default=None, help="write the fit evidence as JSON")
     p.add_argument("--jobs", type=int, default=1, help="tables fitted in parallel (each is seeded by its zone and set: "
                                                        "the result does not depend on this)")
+    p.add_argument("--joint-only", action="store_true", help="only the joint polish, on the existing harm.npz")
     a = p.parse_args()
     out = a.out or os.path.join(a.model_dir, "release", "harm.npz")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    zones = ZONES if not a.zones else [int(z) if z.isdigit() else rio.note_key(z) for z in a.zones]
+    if a.joint_only:
+        joint(os.path.join(a.model_dir, "release", "harm.npz"), out, a.samples, zones, a.jobs)
+        return
     m = rmodel.Model.load(a.model_dir)
     if m.global_modes is None:
         sys.exit("harm: the model has no class G (global.npz): the tables are projected onto its poles")
-    zones = ZONES if not a.zones else [int(z) if z.isdigit() else rio.note_key(z) for z in a.zones]
     assert all(z in ZONES for z in zones), f"harm zones are {ZONES}"
     items = [(st, z) for st in a.sets for z in zones]
     longest = max(sf.info(os.path.join(a.samples, file_name(st, z) + ".flac")).frames for st, z in items)
@@ -387,6 +569,7 @@ def main():
         pool.join()
     save(out, done, ad, m.global_modes)
     print(f"wrote {out}")
+    joint(out, out, a.samples, zones, a.jobs)
     if a.report:
         with open(a.report, "w") as f:
             json.dump(stats, f, indent=1)

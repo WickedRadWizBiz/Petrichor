@@ -108,6 +108,7 @@ public:
     static constexpr int kMaxReleases = 96;    // class R tables in flight (release noise, string resonance)
     static constexpr int kMaxOwners = 64;      // owners of class G shares (the engine's voices)
     static constexpr int kMaxFade = 256;       // class G poles one damper moves into the pool
+    static constexpr double kEndRate = 100.0;  // 1/s: a release table's fade where its recording ends (-43 dB in 50 ms)
 
     void prepare (double sampleRate);
     void clear() noexcept;
@@ -170,7 +171,9 @@ private:
         int     table = -1;                    // -1: the key's RELS table; else a HARM table
         int     step = 256;                    // samples per start step of that table
         int64_t start = 0;                     // absolute sample of the release's time 0
-        int64_t next = 0;                      // absolute sample of its next atom's start
+        int64_t next = 0;                      // absolute sample of its next atom's start (or of its end)
+        int64_t end = INT64_MAX;               // absolute sample where its recording ends (INT64_MAX: never)
+        bool    ending = false;                // every atom is in: the next event is the end
         int     atom = 0, atoms = 0;           // next atom, the table's atom count
         float   gain = 0.0f, distance = 0.0f;
     };
@@ -178,11 +181,14 @@ private:
     void renderChunk (float* left, float* right, int n) noexcept;
     int64_t nextEvent() const noexcept;
     void runReleases (int64_t at) noexcept;
-    void stepRelease (int slot) noexcept;
+    void stepRelease (int slot, int64_t at) noexcept;      // at: the sample the bank is at
     /** Moves a release's cursor past the atoms that do not go to the bank, and sets its next event (or ends it). */
     void seekRelease (Release& e) noexcept;
     /** One release table from now: RELS of `key` (table -1) or HARM table `table`, at `gain`. */
     void playTable (int key, int table, float gain, double distance) noexcept;
+    /** Ends release slot `slot` at absolute sample `at` (the sampler's region stops with its recording): its pool
+        modes fade at kEndRate from there, its atoms on the bank leave the bank, and the slot is free. */
+    void endTable (int slot, int64_t at) noexcept;
     /** Carries owner o's share of the bank to absolute sample `at` (exact poles). */
     void advanceShare (int o, int64_t at) noexcept;
     /** damp() at absolute sample `at` (the bank's state is that sample's: between chunks `now`, inside one the
@@ -220,8 +226,10 @@ private:
     int poolCount = 0;
     std::vector<float> kZr, kZi, kCr, kCi, kLr, kLi, kRr, kRi, kInjLr, kInjLi, kInjRr, kInjRi;
     std::vector<int> kStart;                   // samples from the next chunk to the first sample; -1 once started
-    std::vector<unsigned char> kTag;           // kTagPedalDown: the pedal-down sound's mode (damped by liftPedal())
-    static constexpr unsigned char kTagPedalDown = 1;
+    std::vector<unsigned char> kTag;           // kTagPedalDown: the pedal-down sound's mode (damped by liftPedal());
+                                               // kTagRelease + s: a mode of release slot s (faded by endTable())
+    static constexpr unsigned char kTagPedalDown = 1, kTagRelease = 2;
+    static_assert (kTagRelease + kMaxReleases <= 255, "a release slot's tag must fit a byte");
     // Staging for one strike's modes (x taps) and the recycling scratch.
     struct Staged
     {
@@ -241,6 +249,10 @@ private:
     Release releases[kMaxReleases];
     int releaseCount = 0, releaseStepSamples = 256, harmStepSamples = 512;
     bool playHarm = true, dampBank = true;
+    // A table's end: its atoms' values on the bank, summed per slot (endTable() scratch, zero between uses).
+    std::vector<std::complex<double>> endL, endR;
+    std::vector<unsigned char> endMark;
+    std::vector<int> endSlots;
 
     // The damper on the bank (B18): each owner's share of the class G states (owner-major, padded slots), as at
     // sample shareAt[o]; the key whose damper has landed on it (-1: none; its later contacts are moved at once).

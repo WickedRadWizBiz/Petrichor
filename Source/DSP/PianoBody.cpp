@@ -95,6 +95,10 @@ void PianoBody::prepare (double sampleRate)
         slotOfPole[(size_t) poleIndex[(size_t) i]] = i;
     releaseStepSamples = std::max (1, (int) std::lround (pm.releaseStep() * fs));
     harmStepSamples = std::max (1, (int) std::lround (pm.harmStep() * fs));
+    endL.assign (padded, {});
+    endR.assign (padded, {});
+    endMark.assign (padded, 0);
+    endSlots.assign (padded, 0);
 
     // The damper on the bank: every owner's share of the bank's states, and the ranking scratch.
     for (auto* v : { &sLr, &sLi, &sRr, &sRi })
@@ -336,10 +340,10 @@ void PianoBody::admitStaged (int count) noexcept
 void PianoBody::release (const BodyRelease& r) noexcept
 {
     const auto& pm = PianoModel::instance();
-    if (! r.valid || ! playRelease)
+    if (! r.valid)
         return;
     const double dist = (double) std::max (r.absorbingDistance, 0.0f);
-    if (r.gain > 0.0f && pm.hasRelease())
+    if (playRelease && r.gain > 0.0f && pm.hasRelease())
         playTable (r.key, -1, r.gain, dist);
     if (playHarm)
         for (int i = 0; i < std::min (r.harmCount, BodyRelease::kMaxHarm); ++i)
@@ -360,20 +364,42 @@ void PianoBody::playTable (int key, int table, float gain, double dist) noexcept
 {
     const auto& pm = PianoModel::instance();
     const int stepSamples = table < 0 ? releaseStepSamples : harmStepSamples;
+    const int locals = table < 0 ? pm.releaseLocalCount (key) : pm.harmLocalCount (table);
+    const int atoms = table < 0 ? pm.releaseAtomCount (key) : pm.harmAtomCount (table);
+    if (locals + atoms <= 0)
+        return;
+
+    // A release slot: it walks the atoms that join the bank and ends the table where its recording ends, as the
+    // sampler's region does (the oldest slot gives way, ending at once, when every slot is busy).
+    int slot = -1;
+    for (int i = 0; i < kMaxReleases && slot < 0; ++i)
+        if (! releases[i].on)
+            slot = i;
+    if (slot < 0)
+    {
+        slot = 0;
+        for (int i = 1; i < kMaxReleases; ++i)
+            if (releases[i].start < releases[slot].start)
+                slot = i;
+        endTable (slot, now);
+    }
+    const double seconds = table < 0 ? pm.releaseSeconds (key) : pm.harmSeconds (table);
+    const int64_t length = seconds > 0.0 ? (int64_t) std::llround (seconds * fs) : INT64_MAX;
+    const unsigned char tag = length < INT64_MAX ? (unsigned char) (kTagRelease + slot) : (unsigned char) 0;
 
     // Local modes and the atoms with an extra decay: into the pool at once, each with its own start (an atom with
-    // an extra decay rings on its pole's frequency at the pole's decay + its extra, as its own mode).
+    // an extra decay rings on its pole's frequency at the pole's decay + its extra, as its own mode), tagged with the
+    // slot for the end. A mode that would start after the recording's end never plays.
     int count = 0, plain = 0;
-    const int locals = table < 0 ? pm.releaseLocalCount (key) : pm.harmLocalCount (table);
     for (int i = 0; i < locals; ++i)
     {
         const auto m = table < 0 ? pm.releaseLocal (key, i) : pm.harmLocal (table, i);
-        if (! ((double) m.freq < 0.49 * fs))
+        if (! ((double) m.freq < 0.49 * fs) || (int64_t) m.startSteps * stepSamples >= length)
             continue;
         const float att = (float) ((double) gain * std::exp (-(double) atmos::absorptionCoefficient (m.freq) * dist));
-        stage (count, (double) m.decay, kTwoPiD * (double) m.freq, m.amp[0] * att, m.amp[1] * att, m.startSteps * stepSamples);
+        stage (count, (double) m.decay, kTwoPiD * (double) m.freq, m.amp[0] * att, m.amp[1] * att, m.startSteps * stepSamples,
+               tag);
     }
-    const int atoms = table < 0 ? pm.releaseAtomCount (key) : pm.harmAtomCount (table);
     for (int i = 0; i < atoms; ++i)
     {
         const auto a = tableAtom (pm, key, table, i);
@@ -385,28 +411,17 @@ void PianoBody::playTable (int key, int table, float gain, double dist) noexcept
             ++plain;
             continue;
         }
+        if ((int64_t) a.startSteps * stepSamples >= length)
+            continue;
         const float att = (float) ((double) gain * std::exp (-(double) gAlpha[(size_t) g] * dist));
         stage (count, gSigma[(size_t) g] + (double) a.extra, gOmega[(size_t) g], a.amp[0] * att, a.amp[1] * att,
-               a.startSteps * stepSamples);
+               a.startSteps * stepSamples, tag);
     }
     admitStaged (count);
+    if (tag == 0 && (plain <= 0 || numPoles == 0))
+        return;                                // nothing for a slot to do
 
-    // The other atoms join their poles' states at their starts: a release slot (the oldest gives way when every
-    // slot is busy).
-    if (plain <= 0 || numPoles == 0)
-        return;
-    int slot = -1;
-    for (int i = 0; i < kMaxReleases && slot < 0; ++i)
-        if (! releases[i].on)
-            slot = i;
-    if (slot < 0)
-    {
-        slot = 0;
-        for (int i = 1; i < kMaxReleases; ++i)
-            if (releases[i].start < releases[slot].start)
-                slot = i;
-        --releaseCount;
-    }
+    // The other atoms join their poles' states at their starts.
     Release& e = releases[slot];
     e = Release{};
     e.on = true;
@@ -414,7 +429,8 @@ void PianoBody::playTable (int key, int table, float gain, double dist) noexcept
     e.table = table;
     e.step = stepSamples;
     e.start = e.next = now;
-    e.atoms = atoms;
+    e.end = length < INT64_MAX ? now + length : INT64_MAX;
+    e.atoms = numPoles > 0 ? atoms : 0;
     e.gain = gain;
     e.distance = (float) dist;
     ++releaseCount;
@@ -430,10 +446,106 @@ void PianoBody::seekRelease (Release& e) noexcept
         const int g = a.pole >= 0 && a.pole < (int) slotOfPole.size() ? slotOfPole[(size_t) a.pole] : -1;
         if (g >= 0 && ! (a.extra > 0.0f))
         {
-            e.next = e.start + (int64_t) a.startSteps * e.step;
+            const int64_t at = e.start + (int64_t) a.startSteps * e.step;
+            if (at >= e.end)
+                break;                         // the recording has ended before this one starts
+            e.next = at;
             return;
         }
     }
+    if (e.end < INT64_MAX)
+    {
+        e.ending = true;
+        e.next = e.end;
+        return;
+    }
+    e.on = false;
+    --releaseCount;
+}
+
+void PianoBody::endTable (int slot, int64_t at) noexcept
+{
+    Release& e = releases[slot];
+    if (! e.on)
+        return;
+    const auto& pm = PianoModel::instance();
+
+    // Its modes in the pool fade from here (their poles moved, as liftPedal() does; within this chunk, since the
+    // pool renders whole chunks); one that has not started yet never will.
+    const unsigned char tag = (unsigned char) (kTagRelease + slot);
+    const float fade = (float) std::exp (-kEndRate / fs);
+    for (int j = 0; j < poolCount; ++j)
+    {
+        const size_t i = (size_t) j;
+        if (kTag[i] != tag)
+            continue;
+        kTag[i] = 0;
+        kZr[i] *= fade;
+        kZi[i] *= fade;
+        if (kStart[i] >= 0)
+            kInjLr[i] = kInjLi[i] = kInjRr[i] = kInjRi[i] = 0.0f;
+    }
+
+    // Its atoms on the bank, each carried exactly from its start to `at` and summed per slot, leave the bank: into
+    // the pool at the pole's decay + kEndRate, the largest first (up to kMaxFade of them, until all but kFadeResidual
+    // of the energy is taken); the rest are taken out at once.
+    const int active = std::min (numPoles, activeGroups * kLanes);
+    int touched = 0;
+    for (int i = 0; i < e.atom; ++i)
+    {
+        const auto a = tableAtom (pm, e.key, e.table, i);
+        const int g = a.pole >= 0 && a.pole < (int) slotOfPole.size() ? slotOfPole[(size_t) a.pole] : -1;
+        if (g < 0 || g >= active || a.extra > 0.0f)
+            continue;
+        const int64_t t0 = e.start + (int64_t) a.startSteps * e.step;
+        if (t0 > at)
+            continue;
+        const size_t s = (size_t) g;
+        const double dt = (double) (at - t0) / fs;
+        const double m = std::exp (-gSigma[s] * dt), ph = std::fmod (gOmega[s] * dt, kTwoPiD);
+        const std::complex<double> z (m * std::cos (ph), m * std::sin (ph));
+        const float att = (float) ((double) e.gain * std::exp (-(double) gAlpha[s] * (double) e.distance));   // as stepRelease
+        const std::complex<float> l = a.amp[0] * att, r = a.amp[1] * att;
+        if (! endMark[s])
+        {
+            endMark[s] = 1;
+            endSlots[(size_t) touched++] = g;
+        }
+        endL[s] += std::complex<double> (l) * z;
+        endR[s] += std::complex<double> (r) * z;
+    }
+    double total = 0.0;
+    for (int k = 0; k < touched; ++k)
+    {
+        const size_t s = (size_t) endSlots[(size_t) k];
+        const double en = std::norm (endL[s]) + std::norm (endR[s]);
+        fadeRank[(size_t) k] = { (float) en, (float) kEndRate, (int) s };
+        total += en;
+    }
+    const int keep = std::min (touched, kMaxFade);
+    std::partial_sort (fadeRank.begin(), fadeRank.begin() + keep, fadeRank.begin() + touched,
+                       [] (const FadeRank& x, const FadeRank& y) { return x.benefit > y.benefit; });
+    const int start = (int) std::max<int64_t> (0, at - now);
+    int count = 0;
+    double taken = 0.0;
+    for (int k = 0; k < keep && taken < (1.0 - kFadeResidual) * total; ++k)
+    {
+        const size_t s = (size_t) fadeRank[(size_t) k].slot;
+        const std::complex<float> l (endL[s]), r (endR[s]);
+        stage (count, gSigma[s] + kEndRate, gOmega[s], l, r, start);
+        taken += (double) fadeRank[(size_t) k].benefit;
+    }
+    for (int k = 0; k < touched; ++k)
+    {
+        const size_t s = (size_t) endSlots[(size_t) k];
+        gLr[s] -= (float) endL[s].real();
+        gLi[s] -= (float) endL[s].imag();
+        gRr[s] -= (float) endR[s].real();
+        gRi[s] -= (float) endR[s].imag();
+        endL[s] = endR[s] = {};
+        endMark[s] = 0;
+    }
+    admitStaged (count);
     e.on = false;
     --releaseCount;
 }
@@ -498,17 +610,22 @@ void PianoBody::runReleases (int64_t at) noexcept
         return;
     for (int i = 0; i < kMaxReleases; ++i)
         if (releases[i].on && releases[i].next <= at)
-            stepRelease (i);
+            stepRelease (i, at);
 }
 
-void PianoBody::stepRelease (int slot) noexcept
+void PianoBody::stepRelease (int slot, int64_t bankAt) noexcept
 {
-    // The release's atoms that start now (those without an extra decay) join their poles' states.
+    // The release's atoms that start now (those without an extra decay) join their poles' states; or its end.
     // seekRelease() leaves the cursor on an atom for the bank that starts at e.next.
     const auto& pm = PianoModel::instance();
     Release& e = releases[slot];
+    if (e.ending)
+    {
+        endTable (slot, bankAt);
+        return;
+    }
     const int64_t at = e.next;
-    while (e.on && e.next == at)
+    while (e.on && ! e.ending && e.next == at)
     {
         const auto a = tableAtom (pm, e.key, e.table, e.atom);
         const int g = slotOfPole[(size_t) a.pole];
@@ -520,6 +637,8 @@ void PianoBody::stepRelease (int slot) noexcept
         ++e.atom;
         seekRelease (e);
     }
+    if (e.on && e.ending && e.next <= bankAt)
+        endTable (slot, bankAt);
 }
 
 //==============================================================================

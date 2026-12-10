@@ -1678,7 +1678,7 @@ void testRelease()
         e.setParams (q);
         e.setModelClasses (classes, classes);
         e.setModelNoises (noise, noise);
-        e.setReleaseResonance (harmOn, true);
+        e.setReleaseResonance (harmOn && noise, true);     // the release's sounds: noise and resonance together
         render (e, seconds, l, r, [&] (size_t pos) {
             if (pos == 0) e.noteOn (key, velocity);
             if (release && pos == off) e.noteOff (key);
@@ -1731,18 +1731,28 @@ void testRelease()
         }
         std::vector<double> yl (n, 0.0), yr (n, 0.0);
         const size_t stepSamples = (size_t) std::llround (pm.releaseStep() * kFs);
-        auto add = [&] (double sigma, double hz, std::complex<float> aL, std::complex<float> aR, int startSteps)
+        // The table ends where its recording does: from there every mode fades at kEndRate on top of its decay
+        // (the pool from the start of that 32-sample chunk, as it renders whole chunks).
+        const size_t end = (size_t) std::llround (pm.releaseSeconds (key) * kFs);
+        auto add = [&] (double sigma, double hz, std::complex<float> aL, std::complex<float> aR, int startSteps, bool pool)
         {
-            if (! (hz < 0.49 * kFs))
+            const size_t from = (size_t) startSteps * stepSamples, fadeAt = pool ? end / 32 * 32 : end;
+            if (! (hz < 0.49 * kFs) || from >= end)
                 return;
             const std::complex<double> rot = std::exp (std::complex<double> (-sigma / kFs, 2.0 * M_PI * hz / kFs));
+            const double fade = std::exp (-PianoBody::kEndRate / kFs);
             std::complex<double> zl (aL.real(), aL.imag()), zr (aR.real(), aR.imag());
-            for (size_t i = (size_t) startSteps * stepSamples; i < n; ++i)
+            for (size_t i = from; i < n; ++i)
             {
                 yl[i] += 0.25 * zl.real();
                 yr[i] += 0.25 * zr.real();
                 zl *= rot;
                 zr *= rot;
+                if (i >= fadeAt)
+                {
+                    zl *= fade;
+                    zr *= fade;
+                }
             }
         };
         int extra = 0;
@@ -1752,12 +1762,13 @@ void testRelease()
             if (pm.bodyKind (a.pole) == PianoModel::kBodyNoiseFloor)
                 continue;
             extra += a.extra > 0.0f ? 1 : 0;
-            add ((double) pm.bodyDecay (a.pole) + (double) a.extra, (double) pm.bodyFreq (a.pole), a.amp[0], a.amp[1], a.startSteps);
+            add ((double) pm.bodyDecay (a.pole) + (double) a.extra, (double) pm.bodyFreq (a.pole), a.amp[0], a.amp[1], a.startSteps,
+                 a.extra > 0.0f);
         }
         for (int i = 0; i < pm.releaseLocalCount (key); ++i)
         {
             const auto m = pm.releaseLocal (key, i);
-            add ((double) m.decay, (double) m.freq, m.amp[0], m.amp[1], m.startSteps);
+            add ((double) m.decay, (double) m.freq, m.amp[0], m.amp[1], m.startSteps, true);
         }
         double e = 0, d = 0;
         for (size_t i = 0; i < n; ++i)
@@ -1964,7 +1975,7 @@ void testReleaseResonance()
 
     EngineParams p = dryParams();
     p.resonance = 0.0f;
-    const size_t off = (size_t) (0.5 * kFs);               // the release after 0.5 s (a block boundary of render())
+    const size_t off = 188 * 128;                          // the release after 0.501 s (a block boundary of render())
     auto play = [&] (int key, int velocity, bool harm, bool damp, bool noise, std::vector<float>& l, std::vector<float>& r,
                      double seconds = 1.6)
     {
@@ -2031,7 +2042,7 @@ void testReleaseResonance()
             d += (x - yl[i]) * (x - yl[i]);
         }
         const double nullDb = 10.0 * std::log10 (d / std::max (e, 1e-30));
-        CHECK (tables == 2 && e > 0.0 && nullDb < -30.0, "key %d V%d: the string resonance is its %d tables at the SFZ's level (null %.1f dB)",
+        CHECK (tables == 2 && e > 0.0 && nullDb < -55.0, "key %d V%d: the string resonance is its %d tables at the SFZ's level (null %.1f dB)",
                key, velocity, tables, nullDb);
         std::printf ("  key %d V%d: harm%s + harmV3 vs the body's tables at the SFZ level: null %.1f dB\n", key, velocity,
                      velocity >= 45 ? "L" : "S", nullDb);

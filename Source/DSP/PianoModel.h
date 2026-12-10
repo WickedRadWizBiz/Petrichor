@@ -194,6 +194,8 @@ public:
     ReleaseAtom releaseAtom (int key, int i) const noexcept;
     int   releaseLocalCount (int key) const noexcept  { return relKeyOk (key) ? rels.locals[key - rels.firstKey] : 0; }
     ReleaseMode releaseLocal (int key, int i) const noexcept;
+    /** The length of the key's rel recording (s; 0 when the blob does not say): the sampler's region ends there. */
+    double releaseSeconds (int key) const noexcept    { return relKeyOk (key) ? rels.sourceMs[key - rels.firstKey] * 1.0e-3 : 0.0; }
     int   maxReleaseAtoms() const noexcept;
     int   maxReleaseLocals() const noexcept;
 
@@ -227,6 +229,8 @@ public:
     HarmRule harmRule (int t) const noexcept          { return harmOk (t) ? harm.rule[t] : HarmRule{}; }
     float harmNoteVeltrack() const noexcept           { return harm.noteVeltrack; }
     double harmStep() const noexcept                  { return harm.step; }
+    /** Table t's recording length (s): the sampler's region ends there. */
+    double harmSeconds (int t) const noexcept         { return harmOk (t) ? harm.sourceMs[t] * 1.0e-3 : 0.0; }
     int   harmAtomCount (int t) const noexcept        { return harmOk (t) ? harm.atoms[t] : 0; }
     ReleaseAtom harmAtom (int t, int i) const noexcept;
     int   harmLocalCount (int t) const noexcept       { return harmOk (t) ? harm.locals[t] : 0; }
@@ -273,6 +277,7 @@ private:
         float damp[kMaxRelKeys][2] {};
         int atoms[kMaxRelKeys] {}, locals[kMaxRelKeys] {};
         std::size_t atomAt[kMaxRelKeys] {}, localAt[kMaxRelKeys] {};   // byte offsets in `bytes`
+        int sourceMs[kMaxRelKeys] {};                                   // each key's rel recording (ms)
     };
     struct Pedl
     {
@@ -294,6 +299,7 @@ private:
         int set[kMaxHarmTables] {}, zone[kMaxHarmTables] {}, lokey[kMaxHarmTables] {}, hikey[kMaxHarmTables] {};
         int lovel[kMaxHarmTables] {}, hivel[kMaxHarmTables] {};
         HarmRule rule[kMaxHarmTables] {};
+        int sourceMs[kMaxHarmTables] {};                       // each table's recording (ms)
         int atoms[kMaxHarmTables] {}, locals[kMaxHarmTables] {};
         std::size_t atomAt[kMaxHarmTables] {}, localAt[kMaxHarmTables] {};   // byte offsets in `bytes`
     };

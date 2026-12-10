@@ -684,7 +684,7 @@ bool PianoModel::parseRels (const std::uint8_t* p, std::size_t n, std::size_t at
         x.damp[k][0] = r.f32();
         x.damp[k][1] = r.f32();
         const std::uint32_t na = r.u32(), nl = r.u16();
-        r.u16();
+        x.sourceMs[k] = (int) r.u16();
         if (! r.ok || na > kMaxModesPerAnchor || nl > kMaxModesPerAnchor
             || ! (x.damp[k][0] >= 0.0f && x.damp[k][0] < 1.0e4f) || ! (x.damp[k][1] >= 0.0f && x.damp[k][1] < 1.0e4f))
             return false;
@@ -892,7 +892,7 @@ bool PianoModel::parseHarm (const std::uint8_t* p, std::size_t n, std::size_t at
         x.hikey[t] = (int) r.u8();
         x.lovel[t] = (int) r.u8();
         x.hivel[t] = (int) r.u8();
-        r.u16();
+        x.sourceMs[t] = (int) r.u16();
         x.rule[t].volumeDb = r.f32();
         x.rule[t].veltrack = r.f32();
         x.rule[t].ageDbPerSecond = r.f32();
