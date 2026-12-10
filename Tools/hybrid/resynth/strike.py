@@ -10,8 +10,12 @@ start). Mode i starts at delay_i on that clock (0.25 ms steps), the same for eve
 
     x_ch(t) = Re B_ch,i exp(lambda_i (t - t_i)),  t >= t_i,  t_i = onset(v) - pre + delay_i  (common frame)
 
-B is the complex amplitude at the mode's own start, stored per layer (all 16 since B6; `layers`) and channel; between
-layer centres complex-linear in velocity, below layer 1 x v / v1 (model.strike_weights). The plan's 4 stored layers
+B is the complex amplitude at the mode's own start, stored per layer (all 16 since B6; `layers`) and channel. Between
+layer centres the renderers blend it as every class (B19, model.strike_modes / PianoModel::strikeAmplitudeAt):
+log-magnitude linear and the shortest arc in the anchor's common frame (the strike frame moves with the onset, up to
+19 ms between layers: a complex-linear blend in it swung K against S and G by +-7 dB per velocity step); below layer 1
+the SFZ gain (model.sfz_gain). The fit itself (16 stored layers = the fitted layers) is the identity at the centres, so
+model.strike_weights' rule only matters for the experiments with fewer stored layers. The plan's 4 stored layers
 (4, 8, 12, 16) were measured too few: the residual a K mode fits is not smooth in velocity, so interpolating four
 independent fits left the in-between layers at attack 3.0-3.6 dB (1.8-2.1 at the stored ones; C3 over all 16 layers),
 and one fit through the linear rule over all 16 layers only evened the two out (C6: 3.27 dB mean either way); with 16
@@ -115,6 +119,11 @@ DEFAULTS = dict(
                             # the level and peak of the first 50 ms), weighted relative to the band terms (see
                             # BandSystem.set_time_domain)
     td_end=0.050,           # s after the onset (K's clock: + pre)
+    energy_bound=4.0,       # B19: per layer and channel, the K modes' own energies over the fit window (each mode
+                            # alone, summed) may not exceed this x the larger of the recording's and the S + G
+                            # residual's energy there; above it the ridge grows x10 per step. Near-collinear modes
+                            # (companions of one pole, ESPRIT poles beside them) otherwise cancel each other at
+                            # amplitudes of 10^2-10^4 x the recording (A1 layer 1: 828-4027 against a 0.09 peak)
     gcomp_n=16,             # B6 r2: > 0 also offers build-up companions of the class G poles that carry the most
                             # energy in the first td_end s (this many poles; same added decays as `companions`): G
                             # starts at the layer onset (the gate's 1 % crossing), up to 17 ms before the strike
@@ -450,12 +459,21 @@ class BandSystem:
         return G, r, tot
 
 
-def joint_solve(G, r, tot, alpha, removal=False, ridge=1e-7):
+def mode_energy(decay, starts, n):
+    """(K,) energy over samples [start, n) of Re(B z^m) per |B|^2 (the closed form of |B|^2 sum e^(-2 sigma m) / 2)."""
+    d = np.maximum(np.asarray(decay, float), 1e-9) / FS
+    L = np.maximum(n - np.asarray(starts, float), 0.0)
+    return 0.5 * (1.0 - np.exp(-2.0 * d * L)) / (1.0 - np.exp(-2.0 * d))
+
+
+def joint_solve(G, r, tot, alpha, removal=False, ridge=1e-7, bound=None):
     """The amplitudes at the stored layers, per channel, that fit every fitted layer through the velocity rule: layer
     l's amplitudes are sum_s alpha[l, s] B_s (model.strike_weights: complex-linear in velocity between the stored
     layers), so the in-between layers are fitted, not left to interpolation. G, r, tot: per track (layer-major,
     2 channels). Returns amps (S, 2, K) complex, err (2,), tot (2,), removal costs (2, K) (exact for one removal:
-    v^T (H^-1)_ii^-1 v over the mode's 2 S real unknowns)."""
+    v^T (H^-1)_ii^-1 v over the mode's 2 S real unknowns).
+    bound (B19, the every-layer case only): (coef (K,), limit (T,)): per track, sum_i coef_i |B_i|^2 <= limit, else
+    the ridge of that track's solve grows x10 per step (up to 12 steps, then the amplitudes are scaled to the limit)."""
     L, S = alpha.shape
     K2 = G.shape[1]
     K = K2 // 2
@@ -470,16 +488,29 @@ def joint_solve(G, r, tot, alpha, removal=False, ridge=1e-7):
                 if K == 0:
                     err[c] += tot[t]
                     continue
-                H = G[t].copy()
-                H[np.diag_indices(K2)] += ridge * np.trace(H) / K2
+                trace = np.trace(G[t]) / K2
+                rho = ridge
+                for step in range(13):
+                    H = G[t].copy()
+                    H[np.diag_indices(K2)] += rho * trace
+                    if removal:
+                        Hi = np.linalg.inv(H)
+                        b = Hi @ r[t]
+                    else:
+                        b = np.linalg.solve(H, r[t])
+                    if bound is None:
+                        break
+                    e = float(np.sum(bound[0] * (b[0::2] ** 2 + b[1::2] ** 2)))
+                    if e <= bound[1][t]:
+                        break
+                    if step == 12:
+                        b = b * math.sqrt(bound[1][t] / e)
+                        break
+                    rho *= 10.0
                 if removal:
-                    Hi = np.linalg.inv(H)
-                    b = Hi @ r[t]
                     for i in range(K):
                         v = b[2 * i:2 * i + 2]
                         rem[c, i] += float(v @ np.linalg.solve(Hi[2 * i:2 * i + 2, 2 * i:2 * i + 2], v))
-                else:
-                    b = np.linalg.solve(H, r[t])
                 err[c] += max(tot[t] - float(b @ r[t]), 0.0)
                 amps[li, c] = b[0::2] + 1j * b[1::2]
         return amps, err, totc, rem
@@ -554,9 +585,16 @@ def analyse(samples, note, km, glob, opts, log=None):
     system.set_time_domain(recs, res, c_dec, c_fr, c_st, opts)
     tot0 = None
     rounds = 0
+    # B19: the energy bound per track (layer-major, channels): the window K is fitted over, both signals
+    e_rec = np.array([np.sum(x[:, ch] ** 2) for x in recs for ch in range(2)])
+    e_res = np.array([np.sum(x[:, ch] ** 2) for x in res for ch in range(2)])
+    limit = opts["energy_bound"] * np.maximum(e_rec, e_res)
+    coef_all = mode_energy(c_dec, c_st, system.n)
     while True:
         G, r, tt = system.normal(keep)
-        amps, err, tot, rem = joint_solve(G, r, tt, alpha, removal=len(keep) > budget, ridge=opts["ridge"])
+        bound = (coef_all[keep], limit) if opts.get("energy_bound", 0) > 0 else None
+        amps, err, tot, rem = joint_solve(G, r, tt, alpha, removal=len(keep) > budget, ridge=opts["ridge"],
+                                          bound=bound)
         del G, r
         if tot0 is None:
             tot0 = tot

@@ -714,16 +714,21 @@ def run(notes, samples, model_dir, opts, jobs=4, log=print, poles_cache=None):
                 cs[b][0] += R
                 cs[b][1] += u
 
+    # B19: the workers' results are reduced in key order, not completion order, so the float sums (and the poles) do
+    # not depend on scheduling
     with _pool(jobs) as pool:
-        for note, covs, rt in pool.imap_unordered(job_cov, [(n, samples, model_dir, opts) for n in notes]):
-            if sums is None:
-                rates = rt
-                sums = [[[np.zeros_like(R), 0] for R, _ in cov] for cov in covs]
-                gsums = [[[[np.zeros_like(R), 0] for R, _ in cov] for cov in covs] for _ in range(groups)]
-            assert np.allclose(rt, rates), "track rates differ between anchors"
-            add(sums, covs)
-            if groups:
-                add(gsums[group_of(note)], covs)
+        done = {note: (covs, rt) for note, covs, rt in
+                pool.imap_unordered(job_cov, [(n, samples, model_dir, opts) for n in notes])}
+    for note in sorted(done, key=rio.note_key):
+        covs, rt = done[note]
+        if sums is None:
+            rates = rt
+            sums = [[[np.zeros_like(R), 0] for R, _ in cov] for cov in covs]
+            gsums = [[[[np.zeros_like(R), 0] for R, _ in cov] for cov in covs] for _ in range(groups)]
+        assert np.allclose(rt, rates), "track rates differ between anchors"
+        add(sums, covs)
+        if groups:
+            add(gsums[group_of(note)], covs)
     info["tracks_per_band"] = [[int(u) for _, u in cs] for cs in sums]
     for cs in sums:
         log(f"covariances: {time.time() - t0:.0f} s; tracks per band " + " ".join(str(u) for _, u in cs))
@@ -756,10 +761,13 @@ def run(notes, samples, model_dir, opts, jobs=4, log=print, poles_cache=None):
         err = np.zeros(NB)
         cnt = np.zeros(NB)
         with _pool(jobs) as pool:
-            for note, rm, e, c in pool.imap_unordered(job_rank, [(n, samples, model_dir, opts, poles) for n in notes]):
-                rem += rm
-                err += e
-                cnt += c
+            done = {note: (rm, e, c) for note, rm, e, c in
+                    pool.imap_unordered(job_rank, [(n, samples, model_dir, opts, poles) for n in notes])}
+        for note in sorted(done, key=rio.note_key):                   # key order: deterministic sums (B19)
+            rm, e, c = done[note]
+            rem += rm
+            err += e
+            cnt += c
         cn = counted(poles, opts)
         n_c = int(cn.sum())
         log(f"round {r}: {n_c} counted poles, pooled relative error per band (dB): " +
@@ -883,13 +891,17 @@ def save(model_dir, glob, per_anchor, meta):
         path = os.path.join(model_dir, note + ".npz")
         km = mdl.KeyModel.load(path)
         km.body = dict(d)
+        km.meta["body_hash"] = meta.get("body_hash")          # which bank these fields belong to (B19 freshness)
         km.save(path)
 
 
 # ------------------------------------------------------------------------------------------------
 # band gains and the floor in the gate's own band-level domain
 
-GAIN_GRID_DB = np.concatenate([[-200.0], np.arange(-40.0, 20.01, 0.25)])
+# B19: a finite floor (no exact zero): a band gain of 0 made its poles silent at that stored layer, and the velocity
+# rule (log-magnitude between the stored layers) then silenced them for every velocity up to the next layer (C1 26 %,
+# D#1 51 % of class G's energy). -60 dB keeps such a band inaudible at its layer and interpolable beside it.
+GAIN_GRID_DB = np.arange(-60.0, 20.01, 0.25)
 
 
 def _stft_bands(x, nb=NB):
@@ -1039,7 +1051,6 @@ def fit_gate_gains(gf, terms, floor_init, opts):
     windows) over the layers; alternating gains (shared by the channels) and floors (shared by the layers)."""
     L = len(gf.layers)
     g_lin = 10 ** (GAIN_GRID_DB / 20)
-    g_lin[0] = 0.0
     gains = np.ones((L, NB))
     F = np.array(floor_init, float)                                            # (2, NB) linear power
     fgrid = 10 ** (np.arange(-12.0, 12.01, 0.5) / 10)

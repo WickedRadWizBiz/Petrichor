@@ -37,8 +37,9 @@ GLOB       class G, the global body bank (resynth/body.py); u32 poles P, and if 
              rank1 only: per anchor in KEYS order, 16 layers x NB: i16 band gain in 0.01 dB (layer-major)
            Amplitudes are absolute, in the anchor's common frame (the strings' time base). Not transposed for unsampled
            keys (plan 2.5). Velocity: rank1 = reference amplitude x 10^(gain(v, band) / 20), the gain linear in dB
-           between layer centres, below layer 1: gain(layer 1) + 20 log10(v / v1); free4 = log-magnitude linear and
-           phase by shortest arc between layers 4, 8, 12, 16, below v4: layer 4 x v / v4. Noise-floor poles (kind 2)
+           between layer centres, below layer 1: gain(layer 1) + the SFZ gain re its centre (B19); free4 = log-magnitude linear and
+           phase by shortest arc between layers 4, 8, 12, 16, below v4: layer 4 x v / v4 down to layer 1's centre,
+           below it x the SFZ gain re that centre (B19, as the strings: see KEYS/STRG). Noise-floor poles (kind 2)
            ignore velocity and the band gains: the reference layer's amplitude at every velocity.
 STRK       class K, the strike modes (resynth/strike.py); u32 strike modes total M, and if M > 0:
              u8 stored layers S (16 since B6), u8 stored layer numbers [S] (1-based: 1 .. 16), u16 0,
@@ -52,10 +53,12 @@ STRK       class K, the strike modes (resynth/strike.py); u32 strike modes total
                anchor's largest class K |A|)
            Mode i of an anchor at velocity v: x_ch(t) = Re A_ch,i(v) exp((-decay_i + j 2 pi f_i)(t - t_i)) for t >= t_i,
            t_i = onset(v) - pre + delay_i x step in the anchor's common frame (onset(v): the KEYS onsets interpolated as
-           the strings'), and nothing before t_i. A is the amplitude AT the mode's own start. Velocity: complex-linear
-           in velocity between the stored layers' centres, A(v) = (1 - a) A_j + a A_j+1 (NOT log-magnitude/phase:
-           the analysis fits every layer through this linear rule), below the first stored layer: that layer
-           x v / v_first, above the last: the last (model.strike_weights). Not transposed (plan 2.5).
+           the strings'), and nothing before t_i. A is the amplitude AT the mode's own start. Velocity (B19, the rule
+           of every class): log-magnitude linear and the shortest arc in the common frame between the stored layers'
+           centres, |A(v)| = |A_j|^(1-a) |A_j+1|^a, arg A(v) = arg A_j + a (wrap(arg A_j+1 - arg A_j - w dt) + w dt),
+           w = 2 pi f_i, dt = onset_j+1 - onset_j (the stored layers' KEYS onsets); below the first stored layer:
+           that layer x sfz_gain(v) / sfz_gain(v_first), above the last: the last (model.strike_modes). Not
+           transposed (plan 2.5).
 RELS       u32 count (0 for now): damper rates, release modes
 PEDL       u32 count (0 for now): pedal mode tables, harm* fits
 META       u32 length + credit string (UTF-8), then u32 anchors, per anchor in KEYS order:
@@ -67,7 +70,7 @@ for the interpolation rule of 2.5), STRG stores the log-magnitude absolutely rat
 (so no offset field is needed), the file has a 8-byte preamble for truncation detection, and the empty later
 sections carry a u32 count so they can grow without a version bump. STRK (B6): the stored layers, K's clock
 offset and the delay step in its header, a mode kind, the delay in 0.25 ms steps (up to 63.75 ms), and all 16 layers
-(the plan said 4; measured too few, see resynth/strike.py), complex-linear in velocity. GLOB (B5):
+(the plan said 4; measured too few, see resynth/strike.py); B19: blended as the other classes. GLOB (B5):
 27 bands (the gate's third-octave bands to 16 kHz, not 24 to 8 kHz), band gains as i16 in 0.01 dB (soft layers
 sit more than 32 dB under the reference, beyond i8 at 0.25 dB), a pole kind (noise-floor poles), and the free4 alternative in the same section.
 
@@ -129,6 +132,7 @@ def build(model_dir):
     m = rmodel.Model.load(model_dir)
     keys = sorted(m.keys)
     assert keys, f"no anchors in {model_dir}"
+    m.check_fresh()                 # B19: every class fitted on the others as they are now (model.Model.check_fresh)
     centres = [rio.layer_centre_velocity(l) for l in range(1, LAYERS + 1)]
 
     head = struct.pack("<IIIfff", VERSION, LAYERS, len(keys), 1.0, MAG_STEP_DB, SILENT_FLOOR_DB) + bytes(centres)
@@ -174,6 +178,7 @@ def build_strk(m, keys):
     tabs = [m.keys[k].strike for k in keys]
     M = sum(len(t.get("freq", ())) for t in tabs)
     if M == 0:
+        assert not m.manifest.get("classes", {}).get("strike"), "manifest says class K is present but it is empty"
         return struct.pack("<I", 0)
     layers = None
     pres = set()
@@ -194,6 +199,9 @@ def build_strk(m, keys):
         assert np.all(np.abs(steps * STRK_STEP - np.asarray(t["delay"], float)) < 1e-9), "delay off the 0.25 ms grid"
         assert steps.min() >= 0 and steps.max() <= 255
         q, ph = quantise(np.asarray(t["amp"]))                     # (S, 2, K)
+        lost = np.where(q == SILENT, np.abs(np.asarray(t["amp"])) ** 2, 0.0).sum(axis=(1, 2))
+        assert np.all(lost <= 1e-9 * np.maximum((np.abs(np.asarray(t["amp"])) ** 2).sum(axis=(1, 2)), 1e-300)), \
+            "the silent floor (re the anchor's K peak) drops a layer's energy: an outsized K amplitude"
         kind = np.asarray(t.get("kind", np.zeros(K)), int)
         for i in range(K):
             out.append(struct.pack("<ffBB", float(t["freq"][i]), float(t["decay"][i]), int(steps[i]), int(kind[i])))
@@ -287,6 +295,8 @@ def build_glob(m, keys):
     import numpy as np
     g = m.global_modes
     if g is None or len(g["freq"]) == 0 or not all("amp" in m.keys[k].body for k in keys):
+        assert not m.manifest.get("classes", {}).get("body"), \
+            "manifest says class G is present but global.npz or an anchor's G fields are missing"
         return struct.pack("<I", 0)
     P = len(g["freq"])
     form = str(g["velocity"])

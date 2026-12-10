@@ -60,12 +60,37 @@ HRFIT_SECONDS = {"A0": 8.0, "C2": 8.0, "C4": 6.0, "A4": 5.0, "C6": 3.0, "C8": 2.
 
 
 def code_hash(opts):
+    """Key of a strings fit: the code it runs (resynth io/esprit/strings/model, the shared partial estimator in
+    analyse_salamander.py, and layer_level_db, whose values the cache stores) and the options (with the room lines)."""
+    import inspect
     h = hashlib.sha256()
     for name in ("io.py", "esprit.py", "strings.py", "model.py"):
         with open(os.path.join(HERE, "resynth", name), "rb") as f:
             h.update(f.read())
+    with open(os.path.join(HERE, "analyse_salamander.py"), "rb") as f:
+        h.update(f.read())
+    h.update(inspect.getsource(layer_level_db).encode())
     h.update(json.dumps(opts, sort_keys=True).encode())
     return h.hexdigest()[:16]
+
+
+def room_lines(args):
+    """The room's stationary lines (resynth/room.py) over all 30 anchors' tails, cached in <out>/cache (keyed by the
+    recordings' path and room.py's source); the strings stage drops components that sit on them (B19)."""
+    import inspect
+    from resynth import room
+    h = hashlib.sha256((os.path.realpath(args.samples) + inspect.getsource(room)).encode()).hexdigest()[:16]
+    path = os.path.join(args.out, "cache", f"room_lines_{h}.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    notes = rio.anchor_notes()
+    tails = room.tail_spectra(args.samples, notes, {n: [0.0] * 16 for n in notes}, args.jobs)
+    lines = [round(float(x), 4) for x in room.room_lines(tails)]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(lines, f)
+    return lines
 
 
 def _strings_job(a):
@@ -135,9 +160,12 @@ def stage_strings(args, notes, opts):
     return results
 
 
-def body_hash(model_dir, notes, opts):
-    """Code, options and the strings fits the body stage depends on."""
+def body_hash(model_dir, notes, opts, poles_from=None):
+    """Code, options and the strings fits the body stage depends on (and a fixed pole set, when given)."""
     h = hashlib.sha256()
+    if poles_from:
+        with open(poles_from, "rb") as f:
+            h.update(f.read())
     for name in ("io.py", "esprit.py", "strings.py", "model.py", "body.py", "room.py"):
         with open(os.path.join(HERE, "resynth", name), "rb") as f:
             h.update(f.read())
@@ -156,7 +184,8 @@ BODY_FINAL_OPTS = ("velocity", "reference_layer", "gain_t0", "gain_attack", "gai
 BODY_POLE_FUNCS = ("band_geometry", "band_of", "anchor_length", "layer_residual", "AnchorTracks", "hankel_cov",
                    "hankel_len", "esprit_segment", "covariances", "max_order", "esprit_poles", "band_columns",
                    "band_fit", "poles_dict", "take", "concat", "fit_anchor_bands", "string_seeds", "merge_poles",
-                   "novel", "counted", "job_cov", "job_rank", "candidate_poles", "room_and_cap", "run")
+                   "novel", "counted", "job_cov", "job_rank", "candidate_poles", "room_and_cap", "run",
+                   "gate_seconds")
 
 
 def poles_hash(model_dir, notes, opts):
@@ -183,7 +212,7 @@ def stage_body(args, notes, opts):
     for n in notes:
         if not os.path.exists(os.path.join(model_dir, f"{n}.npz")):
             sys.exit(f"{n}: no strings model; run --stage strings first")
-    tag = body_hash(model_dir, notes, opts)
+    tag = body_hash(model_dir, notes, opts, args.poles_from)
     gpath = os.path.join(model_dir, "global.npz")
     if not args.force and os.path.exists(gpath):
         meta = json.loads(str(np.load(gpath, allow_pickle=False)["meta"]))
@@ -192,7 +221,12 @@ def stage_body(args, notes, opts):
             return
     t0 = time.time()
     poles_cache = os.path.join(args.out, "cache", f"body_poles_{poles_hash(model_dir, notes, opts)}.npz")
-    if args.force and os.path.exists(poles_cache):
+    if args.poles_from:
+        # B19: keep a released pole set (other tables refer to its indices) whatever the strings fits; only the
+        # amplitudes and gains are refitted
+        poles_cache = args.poles_from
+        print(f"body stage: pole set fixed from {poles_cache}", flush=True)
+    elif args.force and os.path.exists(poles_cache):
         os.remove(poles_cache)
     poles, results, info = body.run(notes, args.samples, model_dir, opts, jobs=args.jobs,
                                     log=lambda s: print(s, flush=True), poles_cache=poles_cache)
@@ -203,7 +237,11 @@ def stage_body(args, notes, opts):
     k = glob["kind"]
     info["poles"] = dict(body=int((k == 0).sum()), seed=int((k == 1).sum()), floor=int((k == 2).sum()))
     info["per_band"] = [int(((glob["band"] == b) & (k != 2)).sum()) for b in range(body.NB)]
-    body.save(model_dir, glob, per, dict(body_hash=tag, opts=opts, info=info, anchors=notes))
+    if args.poles_from:
+        info["poles_from"] = os.path.realpath(args.poles_from)
+    strings_hashes = {n: mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz")).meta.get("strings_hash") for n in notes}
+    body.save(model_dir, glob, per, dict(body_hash=tag, opts=opts, info=info, anchors=notes,
+                                         strings_hashes=strings_hashes))
     m = mdl.Model.load(model_dir)
     m.save_manifest(model_dir, dict(classes=dict(strings=True, body=True, strike=False, release=False),
                                     source="Salamander Grand Piano V3 (Alexander Holm, CC-BY 3.0)"))
@@ -234,8 +272,9 @@ def strike_hash(model_dir, notes, opts):
     for n in notes:
         km = mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz"))
         h.update(f"{n}:{km.meta.get('strings_hash')}".encode())
-        if "amp" in km.body:
-            h.update(np.ascontiguousarray(np.asarray(km.body["amp"])).tobytes())
+        for name in ("amp", "amp_ref", "gain_db"):          # B19: every G field the strike residual reads
+            if name in km.body:
+                h.update(np.ascontiguousarray(np.asarray(km.body[name])).tobytes())
     return h.hexdigest()[:16]
 
 
@@ -252,6 +291,8 @@ def stage_strike(args, notes, opts):
         if args.force or km.meta.get("strike_hash") != tag:
             todo.append(n)
     t0 = time.time()
+    gpath = os.path.join(model_dir, "global.npz")
+    gbody = json.loads(str(np.load(gpath, allow_pickle=False)["meta"])).get("body_hash") if os.path.exists(gpath) else None
     # the keys with the most candidates (bass: many partials) first, for load balance
     todo.sort(key=lambda n: (rio.note_key(n) >= 60, rio.note_key(n)))
     with Pool(max(1, min(args.jobs, max(1, len(todo))))) as pool:
@@ -259,7 +300,8 @@ def stage_strike(args, notes, opts):
             path = os.path.join(model_dir, f"{note}.npz")
             km = mdl.KeyModel.load(path)
             km.strike = {k: np.asarray(v) for k, v in out.items()}
-            km.meta.update(strike_hash=tag, strike_info=info, strike_pre=opts["pre"])
+            km.meta.update(strike_hash=tag, strike_info=info, strike_pre=opts["pre"],
+                           strike_inputs=mdl.strike_inputs(km, gbody))
             km.save(path)
             print(f"{note:>3}: K {info['modes']:3d}/{info['budget']} ({info['companions_kept']} companions; "
                   f"{info['candidates']} candidates), groups {', '.join(f'{g:+.2f}' for g in info['groups_ms'])} ms, "
@@ -291,6 +333,8 @@ def stage_joint(args, notes, opts):
             path = os.path.join(model_dir, f"{note}.npz")
             km = mdl.KeyModel.load(path)
             km.body.update(fields)
+            km.meta["body_hash"] = json.loads(str(np.load(os.path.join(model_dir, "global.npz"),
+                                                          allow_pickle=False)["meta"])).get("body_hash")
             km.meta["joint_info"] = dict(objective_before=float(err[0]), objective_after=float(err[1]),
                                          passes=int(km.meta.get("joint_info", {}).get("passes", 0)) + 1)
             km.save(path)
@@ -373,6 +417,7 @@ def main():
     ap.add_argument("--budget", type=int, default=strings.DEFAULTS["budget"])
     ap.add_argument("--layers", default="8,16", help="report: layers")
     ap.add_argument("--opt", action="append", default=[], help="override an analysis option, name=value (experiments)")
+    ap.add_argument("--poles-from", default=None, help="body: use this cached class G pole set (npz) as it is")
     args = ap.parse_args()
     if os.path.realpath(args.out).startswith(os.path.realpath(os.path.dirname(args.samples))):
         sys.exit("refusing to write next to the recordings")
@@ -390,6 +435,10 @@ def main():
                 sys.exit(f"unknown option {k}")
             opts[k] = type(opts[k])(json.loads(v)) if not isinstance(opts[k], (tuple, list)) else json.loads(v)
         opts["esprit_layers"] = list(opts["esprit_layers"])
+        if not opts["room_lines"]:
+            opts["room_lines"] = room_lines(args)
+        opts["room_lines"] = [float(x) for x in opts["room_lines"]]
+        print("room lines (Hz): " + " ".join(f"{x:.2f}" for x in opts["room_lines"]), flush=True)
         # slowest keys first for load balance: the peak-picked keys below F#5 (many partials at the treble's high
         # fixed order), then the inharmonicity-law keys from the bass up, then the top two octaves
         def cost(n):

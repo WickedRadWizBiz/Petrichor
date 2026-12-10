@@ -15,7 +15,9 @@ Lists every section with its size and record count, and FAILS when
      excerpt of even 0.05 s (2400 samples at 48 kHz) cannot pass: it exceeds every count above and has no record
      to belong to. In addition the total byte count per anchor x layer must stay under 2 % of the samples of
      the recording it was derived from (parameters per note vs samples per note below);
-  3. the blob exceeds 4 MB (the budget; target 3 MB).
+  3. the blob exceeds 4 MB (the budget; target 3 MB);
+  4. GLOB or STRK is empty, or an anchor has no strike modes (Piano I needs both classes everywhere; an empty table
+     means a stage failed or was skipped).
 """
 
 import argparse
@@ -86,6 +88,8 @@ def main():
             fails.append(f"{t}: {cnt} records exceed {lim}")
         if t in ("GLOB", "STRK", "RELS", "PEDL") and cnt == 0 and len(sec[t]) != 4:
             fails.append(f"{t}: empty table with a payload")
+        if t in ("GLOB", "STRK") and cnt == 0:
+            fails.append(f"{t}: empty (Piano I needs class {'G' if t == 'GLOB' else 'K'}; a stale or failed stage)")
         if t == "GLOB" and cnt > 0:
             _, nb, form, _ref, n_layers = struct.unpack_from("<IIBBH", sec[t], 0)
             want = B.glob_length(cnt, nb, n_layers, keys_n, form)
@@ -106,6 +110,8 @@ def main():
                 fails.append(f"STRK: KEYS strike counts add to {sum(kcounts)}, the section says {cnt}")
             if max(kcounts) > BUDGET["strike"]:
                 fails.append(f"STRK: an anchor holds {max(kcounts)} modes, above the {BUDGET['strike']} limit")
+            if min(kcounts) == 0:
+                fails.append(f"STRK: {kcounts.count(0)} anchor(s) without strike modes")
     # META: source seconds
     m = sec["META"]
     nc = struct.unpack_from("<I", m, 0)[0]
