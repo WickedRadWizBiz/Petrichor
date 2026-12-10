@@ -152,7 +152,25 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   For B13: --calibrate 0 spans -48.8 to -24.6 dB with the recorded balance (24 dB) - check how it is measured and
   bring the spread to the user if it stays that wide.
 
+- B5 round 1 (Opus 5.5 high): class G built - 965 pooled-ESPRIT body poles + 59 confirmed undamped-string seeds
+  (1024 counted) + 25 "noise-floor" poles; velocity rank-1 (free4 only 0.09 dB better: rank-1 kept by the plan's rule);
+  blob 1.13 MB, audit PASS (scratch only, not installed). Director re-ran: Python gate 8 keys with all poles = attack
+  3.72 early 1.81 late 1.72 (all 2.42), partials 0.60, spread 0.1 (reproduces the builder's run); null_test PASS
+  (model30-snapshot, worst as before; Piano II -123.6..-127.6 dB).
+  Director REJECTED the 25 floor poles: they are undamped cosines placed on the gate's own STFT bins (multiples of
+  46.875 Hz), one per gate band - they score the room-noise-only cells by construction and would sound as a faint
+  steady chord, not as room hiss. Without them: attack 3.78 early 2.33 late 5.62 (all 3.91) - late fails <= 3.5, and the
+  loss sits where the recording holds only its room hiss (C6 late 2 -> 10-18 dB, A7 -> 6-8, A4/D#5/F#3 soft layers
+  -> 6-10; A0, C2 unchanged). Room hiss is about -68..-79 dBFS (peaks -8..-12 dBFS). This is the plan's "gate floor"
+  risk: the score is reported beside the floor and the user decides (instrument clean vs a sampler-like per-voice room
+  hiss, which the gate scores 5-9 dB off by construction, Fact 1). Default meanwhile: clean (no room tone).
+  Check 2 (C6 v8 79-800 Hz at 0.64 s within 3 dB): FAIL as written (single frame 7.5 dB; the recording itself jitters
+  2-5 dB frame to frame); 0.2 s power means 18/20 cells within 3 dB, worst -3.9 dB. Carried to B6's joint re-solve.
+  Accepted forward to B6 with: refit without floor poles; per-cell diagnostic splitting the late error into
+  room-noise-only cells vs cells where the piano is >= 6 dB above the room; inspect/cap the 6 poles with T60 > 20 s
+  (63.9/66.6/72.6/120.5/144.8 Hz look like room hum excited per strike; 9166 Hz at 138 s is unphysical).
+
 ## Next action
-- Wait for B5; then B6 (strike modes + attack build-up) and B9 (engine body) (Opus 5.5 high) with the evidence above; then regenerate/commit the
-  30-anchor blob (blob.py write + audit_blob.py), re-run null_test with the treble;
-  then B5 (Opus, body bank) and B10 (Opus, rumble aftertouch; depends on B8 only).
+- B6 (Opus 5.5 high): strike modes + attack build-up + joint re-solve without floor poles; then the Sonnet 5.5 high
+  critic on the analysis code; then B9 (engine body). Pending user decisions: room tone (clean by default), key balance
+  (recorded by default), rumble level (pure w by default).

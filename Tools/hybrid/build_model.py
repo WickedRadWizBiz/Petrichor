@@ -12,7 +12,7 @@ Stages:
     body      class G (B5, resynth/body.py): the global body bank, pooled over the keys given (default and normal
               use: all 30 anchors, since the poles are shared); needs the strings stage first. Writes
               <out>/model/global.npz and the g_ fields of every anchor; skipped when global.npz was built from
-              the same code, options and strings fits (--force recomputes). About 25 minutes on 4 cores.
+              the same code, options and strings fits (--force recomputes). About 13 minutes on 4 cores.
     strike    class K (B6)            - not implemented yet
     report    recording-minus-model residual per time window, in the prototype's (research/prototype/hrfit.py) table
               format, dB re the recording in that window; plus the mode counts per key

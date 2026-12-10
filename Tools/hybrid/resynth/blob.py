@@ -152,6 +152,15 @@ def glob_layers(form, ref_layer):
     return (ref_layer,) if form == "rank1" else FREE4_LAYERS
 
 
+def glob_table(km, form, ref, layers):
+    """(S, 2, P) the stored class G amplitudes of one anchor: rank1 stores the reference row (KeyModel.body_reference),
+    the free forms their layers."""
+    import numpy as np
+    if form == "rank1":
+        return km.body_reference(form, int(ref) - 1)[None]
+    return km.body["amp"][np.array(layers) - 1]
+
+
 def build_glob(m, keys):
     """The GLOB payload (see the module doc) from model.global_modes and each anchor's body fields."""
     import numpy as np
@@ -172,7 +181,7 @@ def build_glob(m, keys):
         out.append(struct.pack("<ffBB", float(g["freq"][i]), float(g["decay"][i]), int(band[i]), int(kind[i])))
     out.append(bytes(layers))
     for k in keys:
-        amp = m.keys[k].body["amp"][np.array(layers) - 1]                       # (S, 2, P)
+        amp = glob_table(m.keys[k], form, ref, layers)                           # (S, 2, P)
         q, ph = quantise(amp)
         out.append(np.stack([q, ph], axis=-1).astype("<i2").tobytes())         # layer, channel, pole, (mag, phase)
     if form == "rank1":
@@ -378,7 +387,7 @@ def verify_glob(data, m):
         assert p["band"] == g["band"][i] and p["kind"] == g["kind"][i]
     wdb = wdeg = 0.0
     for ai, k in enumerate(keys):
-        amp = m.keys[k].body["amp"][np.array(gt["layers"]) - 1]
+        amp = glob_table(m.keys[k], gt["form"], gt["ref_layer"], gt["layers"])
         peak = np.abs(amp).max()
         for li in range(len(gt["layers"])):
             for ch in range(2):

@@ -17,22 +17,38 @@ Steps:
  3. Pooled ESPRIT per band over all anchors x layers `esprit_layers` x 2 channels: segment [t_start, the track's last
     frame 6 dB above its floor, at most esprit_seconds], each track RMS-normalised, Hankel covariances accumulated by
     the shift recursion R[i+1, j+1] = R[i, j] - x_i x_j* + x_(i+Nc) x_(j+Nc)* (O(n L) per track), one eigen-
-    decomposition per band, LS-ESPRIT at the band's maximum order.
+    decomposition per band, LS-ESPRIT at the band's maximum order. A second pass on the segments from `tail_start`
+    (bands below tail_max_hz) finds the slow modes that the strong early modes hide (C6's 79-800 Hz bands decay at
+    T60 3-4 s behind 1 s modes); only its new poles are added (novel(): not within half the mean bandwidth of an
+    existing pole of similar decay).
  4. Undamped strings: the string modes of the anchors from `seed_key` up (F#6 .. C8) with T60 >= seed_t60 are seeded
     into their bands (merged into an ESPRIT pole closer than `merge_hz`); they compete with the ESPRIT poles in the
     pooled pruning, so a seed is kept only if the pooled fit confirms it.
  5. Pooled pruning to the budget: weighted LS amplitudes for every anchor x esprit layer x channel; the removal cost
     of pole i in one track is |a_i|^2 / (G^-1)_ii (exact for a single removal); summed over tracks relative to each
     track's weighted energy, so every recording counts alike; poles with T60 < min_t60 are class K (B6) and are not
-    counted; the least important counted poles are dropped in `prune_rounds` rounds (refit in between) until
-    `budget` remain. Near-duplicates (closer than merge_hz with decays within a factor 2) are merged first.
+    counted; the least important counted poles are dropped in rounds of at most `prune_share` of them (refit in
+    between; a one-shot drop removed whole bands whose near-twin poles each looked dispensable) until `budget`
+    remain. Near-duplicates (closer than merge_hz with decays within a factor 2) are merged first. Optional extra
+    ESPRIT passes per register (`registers`) were measured worse (denser close poles: ill-conditioned LS) and are off.
  6. Per-anchor amplitudes on the final pole set, weighted LS per layer and channel and band (the band's core poles
     and its neighbours' poles inside its skirts as nuisance columns; the core amplitudes are kept). The fast poles
     (T60 < min_t60) take part in the fit, so the attack does not bias the slow amplitudes, and are dropped after it.
-    Weights: 1 / (envelope + floor) on frames 6 dB above the floor (relative error, as the strings).
- 7. Velocity, both forms are stored: free complex amplitudes per layer (all 16) and the rank-1 form (layer v12's
-    complex amplitudes x a real gain per layer and band, fitted by LS in each band). The renderer uses the form
-    named in the global file (`velocity`), chosen by measurement (plan 2.3's rule).
+    Weights: 1 / (envelope + floor) on frames 6 dB above the floor (relative error, as the strings), plus the noise
+    frames after the active span (at least margin_seconds), so a soft layer's short fit cannot ring on past it.
+ 7. Band gains in the gate's own domain: plain LS projects only the coherent part of the residual and leaves every
+    band 1-10 dB under the recording's band level (the measured lesson), so a real gain per layer and band (shared by
+    the channels; 0 allowed) is fitted by grid search on the gate's mean |dB| error over its early (from gain_t0) and
+    late windows and masked cells, with the strings model in the same STFT frames (power = P0 + g P1 + g^2 P2).
+ 8. The room's noise floor: the gate's floor is the 5th percentile of the whole file, which the recordings' fade-out
+    puts 13-17 dB under their stationary room noise, so the gate scores cells that hold only that noise (C4's 62-157
+    Hz bands from 1 s on, C6 v8 from 0.5 s). One undamped cosine per gate band (the gate STFT bin nearest the band's
+    geometric centre, kind 2, decay 0) carries it; its band power is fitted jointly with the gains (start: the
+    residual's stationary level). It belongs to the note, not the strike: the engine must play it as a background
+    that does not add up per strike.
+ 9. Velocity, both forms are stored: free complex amplitudes per layer (amp, all 16, gains applied) and the rank-1
+    form (amp_ref: layer v12's LS amplitudes, x a real gain per layer and band, gain_db, fitted as in 7 on them). The
+    renderer uses the form named in the global file (`velocity`), chosen by measurement (plan 2.3's rule).
 
 Everything is in track units inside (a real sinusoid of amplitude A has |track| = A / 2); the stored amplitudes are
 real-signal amplitudes in the anchor's common frame, as the strings (x = Re sum A exp(lambda t)).
@@ -64,6 +80,7 @@ DEFAULTS = dict(
     esprit_seconds_low=6.0,  # ... below low_hz (low bands are narrow: few samples per second)
     low_hz=200.0,
     pad_seconds=0.5,        # residual length = gate note length + pad (s), up to the fade
+    margin_seconds=0.3,     # weighted frames after a track's last active frame (s), at least
     fft_seconds=7.0,        # one FFT length for every anchor, so every band has one track rate and carrier
     L_seconds=0.3,          # Hankel window (s) ...
     L_max=320,              # ... at most this many samples
@@ -73,14 +90,20 @@ DEFAULTS = dict(
     env_seconds=0.1,        # envelope smoothing for the weights (s)
     budget=1024,            # counted poles (T60 >= min_t60)
     min_t60=0.06,           # faster poles are class K (B6)
-    prune_rounds=6,
+    prune_rounds_max=12,    # pruning rounds at most (the last drops the whole remaining excess) ...
+    prune_share=0.12,       # ... each dropping at most this share of the counted poles
     merge_hz=0.3,
     seed_key=90,            # undamped strings from F#6 up (plan 2.3 point 4)
     seed_t60=0.3,
-    seed_transpose=True,    # also seed the +-1 semitone neighbours (unsampled undamped keys)
+    seed_transpose=True,
+    tail_start=0.5,         # s: a second ESPRIT pass on the segments from here (0: none) ...
+    tail_max_hz=2600.0,     # ... for the bands below this (its new poles only, see novel())
+    registers=(),           # key bounds of extra per-register ESPRIT passes (same bands, new poles only); () none    # also seed the +-1 semitone neighbours (unsampled undamped keys)
     ridge=1e-6,
     reference_layer=12,
     velocity="rank1",       # the form the renderer plays: 'rank1' or 'free4' (both are stored per anchor)
+    gain_t0=0.25,           # band gains: the gate's early (from gain_t0) and late windows are fitted
+    gain_iterations=2,      # gains <-> floors alternations
     floor=True,             # one noise-floor pole per gate band (the recordings' room noise, see finalize)
     min_decay=0.05,         # 1/s: bounds of a pole's decay
     max_decay=2000.0,
@@ -147,8 +170,10 @@ class AnchorTracks:
         self._w = {}
 
     def weights(self, b):
-        """(w (L, M, 2), active (L, M, 2)): 1 / (envelope + floor) on frames from t_start whose 0.1 s average is
-        6 dB above the floor; zero elsewhere."""
+        """(w (L, M, 2), active (L, M, 2)). Active: frames from t_start whose 0.1 s average is 6 dB above the track's
+        floor. Weight 1 / (envelope + floor) on the active frames and on the frames after them up to a margin
+        (max(margin_seconds, half the active span)): there the recording is at its floor, and the weight keeps a fit
+        from ringing on above it (a soft layer's short active span otherwise lets amplitudes grow without bound)."""
         if b in self._w:
             return self._w[b]
         from scipy.ndimage import uniform_filter1d
@@ -160,9 +185,17 @@ class AnchorTracks:
             .reshape(M, L, C).transpose(1, 0, 2)
         avg = uniform_filter1d(mag, k, axis=1, mode="nearest")
         floor = np.array([_floor(mag[l][valid], band.rate) for l in range(L)])     # (L, C)
-        active = (band.t[None, :, None] >= self.opts["t_start"]) & valid[None, :, None] & \
-            (avg > 2.0 * floor[:, None, :])
-        w = np.where(active, 1.0 / (env + floor[:, None, :] + 1e-30), 0.0)
+        t = band.t
+        base = (t[None, :, None] >= self.opts["t_start"]) & valid[None, :, None]
+        active = base & (avg > 2.0 * floor[:, None, :])
+        used = active.copy()
+        for l in range(L):
+            for ch in range(C):
+                idx = np.nonzero(active[l, :, ch])[0]
+                if len(idx):
+                    t1 = t[idx[-1]] + max(self.opts["margin_seconds"], 0.5 * (t[idx[-1]] - t[idx[0]]))
+                    used[l, :, ch] = base[0, :, 0] & (t >= t[idx[0]]) & (t <= t1)
+        w = np.where(used, 1.0 / (env + floor[:, None, :] + 1e-30), 0.0)
         self._w[b] = (w, active)
         return self._w[b]
 
@@ -196,20 +229,22 @@ def hankel_len(b, opts, rate):
     return int(max(8, min(opts["L_max"], round(opts["L_seconds"] * rate))))
 
 
-def esprit_segment(at, b, li, ch):
-    """The ESPRIT segment of one track: samples from t_start to the last active frame, at most esprit_seconds."""
+def esprit_segment(at, b, li, ch, t_from=0.0):
+    """The ESPRIT segment of one track: active samples from t_from (the tail pass) or t_start to the last active
+    frame, at most esprit_seconds."""
     band = at.bands[b]
     _, active = at.weights(b)
     lo, _, _, _ = band_geometry(b)
     tmax = at.opts["esprit_seconds_low"] if lo < at.opts["low_hz"] else at.opts["esprit_seconds"]
-    idx = np.nonzero(active[li, :, ch] & (band.t < tmax))[0]
+    idx = np.nonzero(active[li, :, ch] & (band.t < tmax) & (band.t >= t_from))[0]
     if len(idx) == 0:
         return None
     return at.tracks[b][li, idx[0]:idx[-1] + 1, ch]
 
 
-def covariances(at, opts):
-    """Per band: (R (L, L), tracks used) over this anchor's layers and channels (each track RMS-normalised)."""
+def covariances(at, opts, t_from=0.0):
+    """Per band: (R (L, L), tracks used) over this anchor's layers and channels (each track RMS-normalised), on the
+    segments from t_from."""
     out = []
     for b in range(NB):
         L = hankel_len(b, opts, at.bands[b].rate)
@@ -217,7 +252,7 @@ def covariances(at, opts):
         used = 0
         for li in range(len(at.layers)):
             for ch in range(2):
-                x = esprit_segment(at, b, li, ch)
+                x = esprit_segment(at, b, li, ch, t_from)
                 if x is None or len(x) < L + max(4, L // 2):
                     continue
                 x = x / (math.sqrt(np.mean(np.abs(x) ** 2)) + 1e-30)
@@ -253,7 +288,7 @@ def band_columns(poles, b):
 
 def band_fit(at, b, decay, freq, layers=None, ridge=1e-6, removal=False):
     """Weighted LS of every (layer, channel) track of band b onto the modes (decay, freq) (track units, layer frame).
-    Only the span of active frames is used (zero weight elsewhere).
+    Only the span of weighted frames is used (zero weight elsewhere).
 
     Returns dict(a (L, C, K), err (L, C) weighted residual energy, tot (L, C) weighted energy, rem (L, C, K) the
     removal cost of each mode when `removal`: |a_i|^2 / (G^-1)_ii, exact for removing that one mode)."""
@@ -266,13 +301,14 @@ def band_fit(at, b, decay, freq, layers=None, ridge=1e-6, removal=False):
     K = len(decay)
     out = dict(a=np.zeros((Lc, 2, K), complex), err=np.zeros((Lc, 2)), tot=np.zeros((Lc, 2)),
                rem=np.zeros((Lc, 2, K)))
-    any_act = np.nonzero(active.any(axis=(0, 2)))[0]
-    if len(any_act) == 0:
+    any_w = np.nonzero((w > 0).any(axis=(0, 2)))[0]
+    if len(any_w) == 0 or not active.any():
         return out
-    i0, i1 = any_act[0], any_act[-1] + 1
-    w, c = w[:, i0:i1], c[:, i0:i1]
-    out["tot"] = np.sum(np.abs(w * c) ** 2, axis=1)
-    out["err"] = out["tot"].copy()
+    i0, i1 = any_w[0], any_w[-1] + 1
+    w, c, active = w[:, i0:i1], c[:, i0:i1], active[:, i0:i1]
+    out["tot"] = np.sum(np.abs(w * c) ** 2 * active, axis=1)              # active frames: the normaliser
+    out["all"] = np.sum(np.abs(w * c) ** 2, axis=1)
+    out["err"] = out["all"].copy()
     if K == 0:
         return out
     B = band.basis(decay, freq)[i0:i1]                                          # (m, K)
@@ -298,7 +334,7 @@ def band_fit(at, b, decay, freq, layers=None, ridge=1e-6, removal=False):
             except np.linalg.LinAlgError:
                 continue
             out["a"][li, ch] = a
-            out["err"][li, ch] = max(out["tot"][li, ch] - float(np.real(np.vdot(a, r))), 0.0)
+            out["err"][li, ch] = max(out["all"][li, ch] - float(np.real(np.vdot(a, r))), 0.0)
     return out
 
 
@@ -336,45 +372,9 @@ def fit_anchor_bands(at, poles, opts, layers=None, removal=False):
         if removal and core.any():
             rel = fit["rem"][:, :, core] / np.where(ok, fit["tot"], 1.0)[..., None]
             rem[cols[core]] = np.sum(rel * ok[..., None], axis=(0, 1))
-        err[b] = float(np.sum(np.where(ok, fit["err"] / np.where(ok, fit["tot"], 1.0), 0.0)))
+        err[b] = float(np.sum(np.where(ok, fit["err"] / np.where(ok, fit.get("all", fit["tot"]), 1.0), 0.0)))
         cnt[b] = float(ok.sum())
     return dict(a=a, rem=rem, err=err, cnt=cnt)
-
-
-def rank1_gains(at, poles, a_ref, opts):
-    """Real gain per layer and band (L, NB) of the reference amplitudes a_ref (L, 2, P) (track units, already moved to
-    each layer's own frame), LS in each band's track over both channels. The core poles carry the gain; the skirt
-    poles of the lower and the upper neighbour enter with a free gain each. NaN where the band had no active frame."""
-    Lc = len(at.layers)
-    g = np.full((Lc, NB), np.nan)                   # NaN: no active frame in that layer and band
-    for b in range(NB):
-        cols = band_columns(poles, b)
-        if len(cols) == 0:
-            continue
-        core = poles["band"][cols] == b
-        if not core.any():
-            continue
-        band = at.bands[b]
-        w, _ = at.weights(b)
-        Bm = band.basis(poles["decay"][cols], poles["freq"][cols])          # (M, K)
-        for li in range(Lc):
-            cols_m = []
-            for sel in (core, ~core & (poles["band"][cols] < b), ~core & (poles["band"][cols] > b)):
-                cols_m.append(np.stack([Bm[:, sel] @ a_ref[li, ch, cols[sel]] if sel.any() else np.zeros(len(Bm), complex)
-                                        for ch in range(2)], axis=1))           # (M, 2)
-            D = np.stack(cols_m, axis=-1)                                   # (M, 2, 3)
-            y = at.tracks[b][li]                                            # (M, 2)
-            ww = w[li]
-            Dw = (ww[..., None] * D).reshape(-1, 3)
-            yw = (ww * y).reshape(-1)
-            A = np.concatenate([Dw.real, Dw.imag])
-            rhs = np.concatenate([yw.real, yw.imag])
-            used = np.any(A != 0, axis=0)
-            if not used[0]:
-                continue
-            sol, *_ = np.linalg.lstsq(A[:, used], rhs, rcond=None)
-            g[li, b] = sol[0]
-    return g
 
 
 # ------------------------------------------------------------------------------------------------
@@ -419,6 +419,20 @@ def merge_poles(poles, merge_hz):
         if not dup:
             keep.append(i)
     return take(poles, np.array(sorted(keep, key=lambda i: poles["freq"][i]), int))
+
+
+def novel(extra, base):
+    """The poles of `extra` that are not already in `base`: a pole is a repeat when a base pole lies within half the
+    mean -3 dB bandwidth ((s_i + s_j) / (4 pi) Hz, at least 0.3 Hz) and its decay is within a factor 2."""
+    keep = []
+    for i in range(len(extra["freq"])):
+        f, d = extra["freq"][i], extra["decay"][i]
+        tol = np.maximum(0.3, (d + base["decay"]) / (4 * np.pi))
+        rep = (np.abs(base["freq"] - f) < tol) & (np.abs(np.log(np.maximum(base["decay"], 1e-6) / max(d, 1e-6)))
+                                                   < math.log(2.0))
+        if not rep.any():
+            keep.append(i)
+    return take(extra, np.array(keep, int))
 
 
 def counted(poles, opts):
@@ -527,7 +541,8 @@ def job_cov(a):
     note, samples, model_dir, opts = a
     km = _load_km(model_dir, note)
     at = AnchorTracks(samples, note, km, opts["esprit_layers"], opts)
-    return note, covariances(at, opts), [(bd.rate, bd.f_carrier) for bd in at.bands]
+    passes = [0.0] + ([opts["tail_start"]] if opts.get("tail_start", 0) > 0 else [])
+    return note, [covariances(at, opts, t) for t in passes], [(bd.rate, bd.f_carrier) for bd in at.bands]
 
 
 def job_rank(a):
@@ -540,7 +555,9 @@ def job_rank(a):
 
 
 def job_final(a):
-    """All 16 layers: free amplitudes (common frame), rank-1 gains, the floor levels."""
+    """All 16 layers: free LS amplitudes (common frame) of the counted poles; band gains and floors fitted in the
+    gate's band-level domain for both velocity forms (free: per layer on its own LS amplitudes; rank1: per layer on
+    the reference layer's)."""
     note, samples, model_dir, opts, poles = a
     km = _load_km(model_dir, note)
     layers = list(range(1, mdl.LAYERS + 1))
@@ -548,19 +565,26 @@ def job_final(a):
     fit = fit_anchor_bands(at, poles, opts)
     onset = np.asarray(km.onset)[np.array(layers) - 1]
     A = to_common(fit["a"], poles, onset)                                       # (16, 2, P) real-signal amplitudes
+    keep = np.nonzero(counted(poles, opts))[0]
+    pc = take(poles, keep)
+    Ac = A[:, :, keep]
+    # floor start values: the residual's stationary band levels, median over the layers
+    lv = np.array([[stationary_floor(gate_band_levels(r[:, ch])[1]) for ch in range(2)] for r in at.res])
+    floor0 = np.median(lv, axis=0)                                              # (2, NB) dB
+    F0 = np.where(floor0 > -200, 10 ** (floor0 / 10), 0.0) if opts.get("floor", True) else np.zeros_like(floor0)
+    del at
+    gf = GateFrames(samples, note, km, layers, opts)
+    out = dict(amp=Ac, onset=onset, floor0_db=floor0, rel_err=fit["err"] / np.maximum(fit["cnt"], 1))
     ri = opts["reference_layer"] - 1
-    lam = -poles["decay"] + 2j * np.pi * poles["freq"]
-    ref_track = 0.5 * A[ri][None] * np.exp(lam[None, None, :] * onset[:, None, None])   # (16, 2, P), layer frames
-    g = rank1_gains(at, poles, ref_track, opts)                                 # (16, NB)
-    # floor: the residual's stationary band levels, per layer and channel, median over the layers
-    lv = []
-    for r in at.res:
-        lv.append([stationary_floor(gate_band_levels(r[:, ch])[1]) for ch in range(2)])
-    lv = np.array(lv)                                                           # (16, 2, NB)
-    floor_db = np.median(lv, axis=0)
-    # per-band fit quality on every layer (relative weighted error)
-    rel = fit["err"] / np.maximum(fit["cnt"], 1)
-    return note, dict(amp=A, gain=g, floor_db=floor_db, rel_err=rel, onset=onset)
+    for form, amps in (("free", [Ac[li] for li in range(len(layers))]), ("rank1", [Ac[ri]] * len(layers))):
+        terms = [gf.body_terms(li, pc, amps[li]) for li in range(len(layers))]
+        g0 = np.ones((len(layers), NB))
+        e0 = gate_error(gf, terms, g0, F0)
+        gains, F = fit_gate_gains(gf, terms, F0, opts)
+        out[f"gain_{form}"] = gains
+        out[f"floor_{form}"] = F
+        out[f"err_{form}"] = (e0, gate_error(gf, terms, gains, F))
+    return note, out
 
 
 def _pool(jobs):
@@ -594,21 +618,46 @@ def run(notes, samples, model_dir, opts, jobs=4, log=print):
     import time
     t0 = time.time()
     info = {}
-    # 1. pooled covariances (ESPRIT layers)
-    cov_sum, rates = None, None
+    # 1. pooled covariances (ESPRIT layers): over every anchor, and per register (opts["registers"]: key bounds)
+    bounds = list(opts.get("registers", ()))
+    groups = len(bounds) + 1 if bounds else 0
+
+    def group_of(note):
+        return int(np.searchsorted(bounds, rio.note_key(note), side="right"))
+
+    sums, gsums, rates = None, None, None
+
+    def add(dst, covs):
+        for cs, cov in zip(dst, covs):
+            for b, (R, u) in enumerate(cov):
+                cs[b][0] += R
+                cs[b][1] += u
+
     with _pool(jobs) as pool:
-        for note, cov, rt in pool.imap_unordered(job_cov, [(n, samples, model_dir, opts) for n in notes]):
-            if cov_sum is None:
-                cov_sum, rates = [[R.copy(), u] for R, u in cov], rt
-            else:
-                assert np.allclose(rt, rates), "track rates differ between anchors"
-                for b, (R, u) in enumerate(cov):
-                    cov_sum[b][0] += R
-                    cov_sum[b][1] += u
-    info["tracks_per_band"] = [int(u) for _, u in cov_sum]
-    log(f"covariances: {time.time() - t0:.0f} s; tracks per band " + " ".join(str(u) for _, u in cov_sum))
-    # 2. candidate poles, 3. seeds, merge
-    poles = candidate_poles(cov_sum, rates, opts, log)
+        for note, covs, rt in pool.imap_unordered(job_cov, [(n, samples, model_dir, opts) for n in notes]):
+            if sums is None:
+                rates = rt
+                sums = [[[np.zeros_like(R), 0] for R, _ in cov] for cov in covs]
+                gsums = [[[[np.zeros_like(R), 0] for R, _ in cov] for cov in covs] for _ in range(groups)]
+            assert np.allclose(rt, rates), "track rates differ between anchors"
+            add(sums, covs)
+            if groups:
+                add(gsums[group_of(note)], covs)
+    info["tracks_per_band"] = [[int(u) for _, u in cs] for cs in sums]
+    for cs in sums:
+        log(f"covariances: {time.time() - t0:.0f} s; tracks per band " + " ".join(str(u) for _, u in cs))
+    # 2. candidate poles (the whole segment, and the tail pass from tail_start, which finds the slow modes that the
+    # strong early modes hide; then the same per register, whose modes the loudest register hides), 3. seeds, merge
+    poles = candidate_poles(sums[0], rates, opts, log)
+    extra_sets = [("tail", cs) for cs in sums[1:]]
+    for g in range(groups):
+        extra_sets += [(f"register {g}" + (" tail" if i else ""), cs) for i, cs in enumerate(gsums[g])]
+    for name, cs in extra_sets:
+        extra = candidate_poles(cs, rates, opts, lambda *_: None)
+        extra = take(extra, np.nonzero(BAND_EDGES[np.maximum(extra["band"], 0)] < opts["tail_max_hz"])[0])
+        new = novel(extra, poles)
+        log(f"{name} pass: {len(new['freq'])} new poles of {len(extra['freq'])} below {opts['tail_max_hz']:.0f} Hz")
+        poles = concat(poles, new)
     models = [_load_km(model_dir, n) for n in notes]
     sd, sf = string_seeds(models, opts)
     seeds = poles_dict(sd, sf, np.ones(len(sf)))
@@ -619,8 +668,7 @@ def run(notes, samples, model_dir, opts, jobs=4, log=print):
     log(f"candidates {len(poles['freq'])} ({int(counted(poles, opts).sum())} counted, {int((poles['origin'] == 1).sum())} "
         f"seeds of {len(sf)})")
     # 4. pooled pruning to the budget
-    rounds = opts["prune_rounds"]
-    for r in range(rounds + 1):
+    for r in range(opts["prune_rounds_max"] + 1):
         rem = np.zeros(len(poles["freq"]))
         err = np.zeros(NB)
         cnt = np.zeros(NB)
@@ -638,9 +686,12 @@ def run(notes, samples, model_dir, opts, jobs=4, log=print):
                                                                            for e, c in zip(err, cnt)]))
         if n_c <= opts["budget"]:
             break
-        # drop a share of the excess each round (all of it in the last)
+        # drop at most prune_share of the counted poles per round (removal costs are exact for one pole only: a
+        # gradual drop lets a pole's neighbours take over before they are judged themselves)
         excess = n_c - opts["budget"]
-        n_drop = excess if r == rounds - 1 else int(math.ceil(excess / max(1, rounds - 1 - r)))
+        n_drop = min(excess, max(1, int(math.ceil(opts["prune_share"] * n_c))))
+        if r == opts["prune_rounds_max"] - 1:
+            n_drop = excess
         idx = np.nonzero(cn)[0]
         drop = idx[np.argsort(rem[idx], kind="stable")[:n_drop]]
         keep = np.ones(len(poles["freq"]), bool)
@@ -672,10 +723,20 @@ def fill_missing_layers(values_db, valid, level_db):
     return out
 
 
+def _fill_gains(gains, level, ref):
+    """dB gains (16, NB) from linear gains with NaN where a band had no gated cell in a layer: filled from the nearest
+    layer of the same band moved by the layers' recorded level difference; a zero gain is -120 dB."""
+    valid = np.isfinite(gains)
+    gdb = np.where(valid, 20 * np.log10(np.maximum(np.nan_to_num(gains, nan=1.0), 1e-6)), 0.0)
+    return fill_missing_layers(gdb, valid, level)
+
+
 def finalize(poles, results, models, opts, form="rank1"):
     """Final class G: the counted poles (T60 >= min_t60) plus one noise-floor pole per gate band; per-anchor fields.
 
-    Returns (glob dict for global.npz, {note: body dict})."""
+    amp (16, 2, P): the free form, each layer's LS amplitudes x its gate-fitted band gains, floor poles from the free
+    form's floors; gain_db (16, NB): the rank-1 gains on the reference layer's LS amplitudes (amp_ref holds those
+    amplitudes and the rank-1 floors). Returns (glob dict for global.npz, {note: body dict})."""
     keep = np.nonzero(counted(poles, opts))[0]
     ff, fb = floor_poles() if opts.get("floor", True) else (np.zeros(0), np.zeros(0, int))
     P0 = len(keep)
@@ -687,39 +748,29 @@ def finalize(poles, results, models, opts, form="rank1"):
     glob = dict(freq=freq[order], decay=decay[order], band=band[order], kind=kind[order], band_edges=BAND_EDGES,
                 velocity=np.array(form), ref_layer=np.array(opts["reference_layer"]))
     ph = floor_phases(len(ff))
+    ri = opts["reference_layer"] - 1
+    pb = poles["band"][keep]
     out = {}
     for note, r in results.items():
         km = models[note]
         level = np.asarray(km.meta["strings_info"]["layer_level_db"], float)
-        A = r["amp"][:, :, keep]                                               # (16, 2, P0)
-        # layers where a band had no active frame (all zero): filled from the nearest layer, scaled by the level
-        pb = poles["band"][keep]
-        nz = np.zeros((mdl.LAYERS, NB), bool)
-        for b in range(NB):
-            sel = pb == b
-            if sel.any():
-                nz[:, b] = np.abs(A[:, :, sel]).max(axis=(1, 2)) > 0
-        for b in range(NB):
-            sel = np.nonzero(pb == b)[0]
-            ok = np.nonzero(nz[:, b])[0]
-            if len(sel) == 0 or len(ok) == 0:
-                continue
-            for l in np.nonzero(~nz[:, b])[0]:
-                j = ok[np.argmin(np.abs(ok - l))]
-                A[l][:, sel] = A[j][:, sel] * 10 ** ((level[l] - level[j]) / 20)
-        g = np.asarray(r["gain"], float)                                       # (16, NB) real
-        gvalid = np.isfinite(g) & (g > 1e-6)
-        gvalid[opts["reference_layer"] - 1] = True
-        gdb = np.where(gvalid, 20 * np.log10(np.maximum(np.abs(g), 1e-6)), 0.0)
-        gdb = fill_missing_layers(gdb, gvalid, level)
-        gdb[opts["reference_layer"] - 1] = 0.0
-        # noise floor, per channel (velocity independent: the same in every layer)
-        fa = np.stack([floor_amplitudes(r["floor_db"][ch], ff) * np.exp(1j * ph[ch]) for ch in range(2)]) \
-            if len(ff) else np.zeros((2, 0), complex)                                        # (2, F)
-        Af = np.broadcast_to(fa[None], (mdl.LAYERS, 2, len(ff)))
-        amp = np.concatenate([A, Af], axis=2)[:, :, order]
-        out[note] = dict(amp=amp, gain_db=gdb, floor_db=np.asarray(r["floor_db"]),
-                         gain_negative=np.array(int(np.sum(np.nan_to_num(g, nan=1.0) < 0))),
+        A = np.asarray(r["amp"])                                                  # (16, 2, P0) LS, common frame
+        gf_db = _fill_gains(r["gain_free"], level, ri)                            # (16, NB)
+        gr_db = _fill_gains(r["gain_rank1"], level, ri)
+        Afree = A * (10 ** (gf_db[:, pb] / 20))[:, None, :]
+
+        def floor_amp(F):
+            if not len(ff):
+                return np.zeros((2, 0), complex)
+            lv = np.where(F > 0, 10 * np.log10(np.maximum(F, 1e-30)), -300.0)
+            return np.stack([floor_amplitudes(lv[ch], ff) * np.exp(1j * ph[ch]) for ch in range(2)])
+        ffree, frank = floor_amp(r["floor_free"]), floor_amp(r["floor_rank1"])
+        amp = np.concatenate([Afree, np.broadcast_to(ffree[None], (mdl.LAYERS, 2, len(ff)))], axis=2)[:, :, order]
+        ref = np.concatenate([A[ri], frank], axis=1)[:, order]
+        # the rank-1 form's reference row replaces the free table's reference layer only in amp_ref
+        out[note] = dict(amp=amp, amp_ref=ref, gain_db=gr_db,
+                         floor_db=np.where(r["floor_rank1"] > 0, 10 * np.log10(np.maximum(r["floor_rank1"], 1e-30)), -300.0),
+                         err_free=np.asarray(r["err_free"]), err_rank1=np.asarray(r["err_rank1"]),
                          rel_err=np.asarray(r["rel_err"]))
     return glob, out
 
@@ -737,3 +788,159 @@ def save(model_dir, glob, per_anchor, meta):
         km = mdl.KeyModel.load(path)
         km.body = dict(d)
         km.save(path)
+
+
+# ------------------------------------------------------------------------------------------------
+# band gains and the floor in the gate's own band-level domain
+
+GAIN_GRID_DB = np.concatenate([[-200.0], np.arange(-40.0, 20.01, 0.25)])
+
+
+def _stft_bands(x, nb=NB):
+    """Complex STFT (the gate's: 2048 / 1024, Hann, scipy defaults) restricted per band: list of (bins, frames)."""
+    from scipy import signal
+    f, t, Z = signal.stft(x, FS, nperseg=GATE_NPERSEG, noverlap=GATE_NPERSEG // 2)
+    out = []
+    for b in range(nb):
+        sel = (f >= BAND_EDGES[b]) & (f < BAND_EDGES[b + 1])
+        out.append(Z[sel])
+    return t, out
+
+
+def _band_power(zs):
+    return np.array([np.sum(np.abs(z) ** 2, axis=0) for z in zs])            # (NB, frames)
+
+
+class GateFrames:
+    """One anchor's recordings in the gate's frames (trimmed 3 ms before the onset, high-passed as the gate does),
+    the gate's mask and cell weights (early and late windows, each window's cells weighted 1 / count, per layer
+    and channel), and the strings model in the same frames."""
+
+    def __init__(self, samples, note, km, layers, opts):
+        self.layers = list(layers)
+        n = int(round(gate_seconds(note) * FS))
+        self.n = n
+        pre = int(0.003 * FS)
+        self.R, self.mask, self.wt, self.recs, self.offs = [], [], [], [], []
+        self.ZS = []
+        s = km.strings
+        for l in self.layers:
+            x, on = rio.load_layer(samples, note, l)
+            start = max(0, on - pre)
+            full = x[start:]
+            rec = full[:n]
+            if len(rec) < n:
+                rec = np.concatenate([rec, np.zeros((n - len(rec), 2))])
+            d = float(km.onset[l - 1])
+            off = (on - start) / FS                                             # onset within the trimmed file (s)
+            y = mdl.synth(s["freq"], s["decay"], s["amp"][l - 1], n, t_start=d, t0=off - d)
+            Rl, Ml, Wl, ZSl = [], [], [], []
+            for ch in range(2):
+                _, F = gate_band_levels(full[:, ch])
+                gfloor = np.percentile(F, 5, axis=1)
+                t, zr = _stft_bands(rec[:, ch])
+                R = 10 * np.log10(_band_power(zr) + 1e-14)
+                m = (R > R.max(axis=0, keepdims=True) - 50) & (R > gfloor[:, None] + 10)
+                w = np.zeros(R.shape)
+                for t0, t1 in ((opts["gain_t0"], 1.0), (1.0, 1e9)):
+                    sel = (t >= t0) & (t < t1)
+                    cnt = (m[:, sel]).sum()
+                    if cnt:
+                        w[:, sel] = m[:, sel] / cnt
+                _, zs = _stft_bands(y[:, ch])
+                Rl.append(R), Ml.append(m), Wl.append(w), ZSl.append(zs)
+            self.t = t
+            self.R.append(Rl), self.mask.append(Ml), self.wt.append(Wl), self.ZS.append(ZSl)
+            self.offs.append(off)
+        self.onset = np.asarray(km.onset)
+
+    def body_terms(self, li, poles, A):
+        """(P0, P1, P2) per channel, (NB, frames) each: the band power of strings + all body poles is
+        P0 + g P1 + g^2 P2 when band b's own body poles are scaled by g (the others at 1). A: (2, P) common frame."""
+        l = self.layers[li]
+        d = float(self.onset[l - 1])
+        off = self.offs[li]
+        yb = []
+        for b in range(NB):
+            sel = poles["band"] == b
+            yb.append(mdl.synth(poles["freq"][sel], poles["decay"][sel], A[:, sel], self.n, t_start=d, t0=off - d)
+                      if sel.any() else None)
+        out = []
+        for ch in range(2):
+            zs = self.ZS[li][ch]
+            zb = [None if y is None else _stft_bands(y[:, ch])[1] for y in yb]
+            ztot = [zs[b].copy() for b in range(NB)]
+            for z in zb:
+                if z is None:
+                    continue
+                for b in range(NB):
+                    ztot[b] = ztot[b] + z[b]
+            P0, P1, P2 = (np.zeros((NB, len(self.t))) for _ in range(3))
+            for b in range(NB):
+                if zb[b] is None:
+                    P0[b] = np.sum(np.abs(ztot[b]) ** 2, axis=0)
+                    continue
+                zf = ztot[b] - zb[b][b]
+                P0[b] = np.sum(np.abs(zf) ** 2, axis=0)
+                P1[b] = 2 * np.sum(np.real(np.conj(zf) * zb[b][b]), axis=0)
+                P2[b] = np.sum(np.abs(zb[b][b]) ** 2, axis=0)
+            out.append((P0, P1, P2))
+        return out
+
+
+def _objective(P0, P1, P2, F, R, w, g):
+    """sum w |10 log10(P0 + g P1 + g^2 P2 + F) - R| for every gain in g (G,) -> (G,)."""
+    P = P0[None] + g[:, None] * P1[None] + (g ** 2)[:, None] * P2[None] + F
+    return np.sum(w[None] * np.abs(10 * np.log10(np.maximum(P, 1e-14)) - R[None]), axis=-1)
+
+
+def fit_gate_gains(gf, terms, floor_init, opts):
+    """Band gains (L, NB) and the floor powers (2, NB) minimising the gate's weighted |dB| error (early and late
+    windows) over the layers; alternating gains (shared by the channels) and floors (shared by the layers)."""
+    L = len(gf.layers)
+    g_lin = 10 ** (GAIN_GRID_DB / 20)
+    g_lin[0] = 0.0
+    gains = np.ones((L, NB))
+    F = np.array(floor_init, float)                                            # (2, NB) linear power
+    fgrid = 10 ** (np.arange(-12.0, 12.01, 0.5) / 10)
+    for _ in range(opts["gain_iterations"]):
+        for li in range(L):
+            for b in range(NB):
+                if not any(gf.wt[li][ch][b].any() for ch in range(2)):
+                    gains[li, b] = np.nan
+                    continue
+                obj = np.zeros(len(g_lin))
+                for ch in range(2):
+                    P0, P1, P2 = terms[li][ch]
+                    obj += _objective(P0[b], P1[b], P2[b], F[ch, b], gf.R[li][ch][b], gf.wt[li][ch][b], g_lin)
+                gains[li, b] = g_lin[int(np.argmin(obj))]
+        for ch in range(2):
+            for b in range(NB):
+                if F[ch, b] <= 0:
+                    continue
+                cand = F[ch, b] * fgrid
+                obj = np.zeros(len(cand))
+                for li in range(L):
+                    if not gf.wt[li][ch][b].any() or not np.isfinite(gains[li, b]):
+                        continue
+                    P0, P1, P2 = terms[li][ch]
+                    g = gains[li, b]
+                    base = P0[b] + g * P1[b] + g * g * P2[b]
+                    Pm = base[None] + cand[:, None]
+                    obj += np.sum(gf.wt[li][ch][b][None] * np.abs(10 * np.log10(np.maximum(Pm, 1e-14))
+                                                                   - gf.R[li][ch][b][None]), axis=-1)
+                if obj.any():
+                    F[ch, b] = cand[int(np.argmin(obj))]
+    return gains, F
+
+
+def gate_error(gf, terms, gains, F):
+    """The weighted |dB| objective summed over layers and channels (information)."""
+    tot = 0.0
+    for li in range(len(gf.layers)):
+        for ch in range(2):
+            P0, P1, P2 = terms[li][ch]
+            g = np.nan_to_num(gains[li], nan=1.0)[:, None]
+            P = P0 + g * P1 + g * g * P2 + F[ch][:, None]
+            tot += float(np.sum(gf.wt[li][ch] * np.abs(10 * np.log10(np.maximum(P, 1e-14)) - gf.R[li][ch])))
+    return tot / max(1, 2 * len(gf.layers))

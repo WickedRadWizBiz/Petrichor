@@ -23,7 +23,10 @@ On disk (directory, default build-analysis/model):
                          [0 body pole (pooled ESPRIT), 1 seeded undamped-string pole, 2 noise-floor pole (decay 0)],
                          velocity ('rank1' or 'free4': which per-anchor form plays), ref_layer, meta (JSON)
                          per anchor (<note>.npz, prefix g_): amp (16, 2, P) complex free amplitudes per layer
-                         (common frame), gain_db (16, NB) the rank-1 gains per layer and band, floor_db (2, NB)
+                         (common frame; floor poles: the free forms' floor), amp_ref (2, P) the rank-1 form's
+                         reference row (layer ref_layer's LS amplitudes; floor poles: the rank-1 floor), gain_db
+                         (16, NB) the rank-1 gains per layer and band, floor_db (2, NB) the rank-1 floor band levels
+                         (gate dB), err_free / err_rank1 / rel_err (fit information)
 Writing the engine blob from this is B7's job (Tools/hybrid/resynth/blob.py).
 
 Velocity (plan 2.5): layer centres are the gate's integer layer velocities (io.layer_centre_velocity). Between two
@@ -154,18 +157,26 @@ class KeyModel:
         kind = np.asarray(glob["kind"])
         floor = kind == 2
         ref = int(glob.get("ref_layer", 12)) - 1
+        row = self.body_reference(form, ref)
         if form == "rank1":
             g = self.gain_at(self.body["gain_db"], velocity)                    # (NB,)
             band = np.asarray(glob["band"])
-            out = amp[ref] * (10.0 ** (g[np.clip(band, 0, len(g) - 1)] / 20.0))[None, :]
+            out = row * (10.0 ** (g[np.clip(band, 0, len(g) - 1)] / 20.0))[None, :]
         elif form == "free4":
             out, _ = KeyModel4(self).amplitudes_at(amp[[3, 7, 11, 15]], velocity)
         elif form == "free16":
             out, _ = self.amplitudes_at(amp, velocity)
         else:
             raise ValueError(form)
-        out = np.where(floor[None, :], amp[ref], out)
+        out = np.where(floor[None, :], row, out)
         return out, self.onset_at(velocity)
+
+    def body_reference(self, form, ref):
+        """(2, P) the reference row of class G for a form: rank1 uses amp_ref when stored (the reference layer's LS
+        amplitudes with the rank-1 floors), the free forms amp[ref] (their floors)."""
+        if form == "rank1" and "amp_ref" in self.body:
+            return self.body["amp_ref"]
+        return self.body["amp"][ref]
 
     def string_modes(self, velocity, semitones=0.0):
         """(freq, decay, amp (2, K), onset) of the string modes at a velocity, transposed by `semitones`."""
