@@ -91,5 +91,9 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   used try/catch, which the web build (-fno-exceptions) rejects. Removed (it only guarded the one-time load's
   allocation, as PianoHybrid does not); web build now passes (2.6 MB page).
 
+- B8 started early (Opus 5.5 high; code, large, script): its dependencies B2 and B7 are done; it uses the committed
+  19-anchor blob and the frozen snapshot for the Python null test, so it does not wait for B4. After B4, the blob is
+  regenerated and B8's null test re-run with the treble.
+
 ## Next action
-- Wait for B4; then B5 (Opus, body bank). Regenerate the blob from B4's model (blob.py write + audit_blob.py).
+- Wait for B4 and B8; then B5 (Opus, body bank); regenerate the blob from B4's model (blob.py write + audit_blob.py).
