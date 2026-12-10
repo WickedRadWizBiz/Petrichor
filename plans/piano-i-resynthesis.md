@@ -1,0 +1,430 @@
+# Plan P1: Piano I fully synthesized (Salamander-indistinguishable) and the thunder rework
+
+Planner: P4 (Fable 5.2), 2026-12-10. Inputs: task_state.md, research/audit-2026-12-10.md, research/piano-resynthesis.md
+(section 6, section 8, judge notes), research/prototype/*, the engine sources at HEAD 38186b9.
+Out of scope: UI lightning (U1, done).
+Saved by the director from the planner's reply (the planner's tools were read-only). Director notes are marked
+"[director]".
+
+## 0. Acceptance (the brief, restated as checks)
+
+(a) `python3 Tools/hybrid/compare_to_recordings.py <Salamander>/Samples build-engine/PetrichorRender` prints
+    third-octave (all) <= 2.0 dB, partials <= 1.5 dB, velocity-curve spread <= 1.0 dB (the brief says "small"; this plan
+    fixes it at 1.0). The tool is the final authority and its metric code is not changed by any item.
+(b) A blind A/B page (recording vs synthesis, randomized, loudness-matched) that the user judges.
+(c) `./build-engine/PetrichorTests` prints `0 failures`.
+(d) Thunder: at defaults the rumble aftertouch is >= 20 dB under the note; keys from C4 up hear only the strike.
+
+## 1. Facts the design rests on (measured or read in the repo)
+
+1. The gate compares band levels in 46 ms frames, cell by cell (cells within 50 dB of the frame's loudest band and
+   10 dB above the band's floor). For a noise-like band with bandwidth B and frame T, a level estimate has about 2BT
+   degrees of freedom; two independent noise realisations with the same statistics differ by about 2 dB mean |dB| at
+   1 kHz (230 Hz wide) and 5 dB or more below 200 Hz. CONSEQUENCE: a statistical noise model (banded noise bursts,
+   noise tails) cannot reach 2 dB by construction. Everything that carries gated energy must be deterministic: damped
+   sinusoids with fixed complex amplitudes, fitted to the recordings. This is the central architecture decision.
+2. Prototype (hrfit): 3-4 ESPRIT components per partial give -17 dB track error for A0-A4, which is about 1.2 dB in
+   amplitude terms (C2: -12 dB, about 2.2 dB). The first 50 ms and everything between and after the partials is not
+   partials (residual -2 to -5 dB, and -3 to 0 dB after 2 s). The treble fit fails.
+3. Audit: the largest error (20-50 dB from A4 up) is the body and the undamped strings ringing on. For C6 the 79-800 Hz
+   bands still ring at -70 to -89 dB at 0.64 s. These are below the undamped strings' range (F#6 = 1480 Hz and up),
+   so they are soundboard/case modes: a few hundred poles, which is a tractable number.
+   [director] Re-measured 2026-12-10 with the sympathetic combs at their default (resonance 0.5): third-octave attack
+   6.91, early 19.28, late 20.78 (all 15.66) dB, partials 7.13 dB, spread 4.7 dB, against 15.9 / 7.1 / 4.7 with the
+   combs off. The combs supply almost none of the missing body tail.
+4. The SFZ (Data/notes.txt, region.txt, hammer.txt, str_res.txt, pedal.txt, read 2026-12-10):
+   - each sampled key serves itself and +-1 semitone (lokey/hikey, pitch_keycenter); tune_nat is all 0;
+   - keys 89-94 have ampeg_release=3, keys 95-108 have 4 ("Notes without dampers" starts at key 89, so F#6's zone);
+   - rel1..rel88 (0.46 s each, one per key, volume -37, rt_decay 2);
+   - harmL (lovel 45) / harmS (hivel 44) / harmV3 release string resonances (rt_decay 2-9), 23 keys each;
+   - pedalD1/2 (6.4 s) and pedalU1/2 (0.7 s) at volume -20 / -19;
+   - velocity tracking inside a layer is 27 % (CC99 = 0.73).
+5. The engine has no -march flags (baseline SSE2, 4 floats); the Wasm build uses -msimd128. Today's worst case
+   (64 voices, all weather) is about 2.7x real time. `tickModes()` sweeps every mode array once per sample: a loop
+   interchange (lane group outer, samples inner) is the available CPU lever.
+6. `compare_to_recordings.py` imports `LAYER_RANGES, estimate_partials, note_key` from `analyse_salamander.py` and calls
+   the renderer as `<renderer> --note key velocity seconds out.wav character resonance`. Any executable with that
+   command line can be scored, including a Python reference renderer.
+
+## 2. Architecture decisions
+
+### 2.1 One model: resonators excited by the synthesized strike
+
+Piano I's sound is the sum of exponentially damped sinusoids x_ch(t) = Re sum_i A_ch,i exp((-s_i + j w_i)(t - t0)),
+ch = L, R, in four classes. No class stores a waveform; the blob holds only pole and amplitude tables.
+
+| Class | What it is | Poles shared across | Amplitudes | Where it runs | Budget |
+|---|---|---|---|---|---|
+| S strings | partials of the struck strings, 1-4 components each (up to 6 for strong low partials); also phantom/longitudinal lines found as free poles with T60 > 0.3 s | 16 layers, 2 channels (per anchor key) | complex, per layer (16), per channel | the voice | <= 320 per key |
+| G global | soundboard, case and room modes; the undamped treble strings (keys 90-108) and other fixed string segments | every key, layer, channel (instrument property) | complex, per anchor key, per channel, with velocity dependence (2.3) | one engine-level bank | <= 1024 poles |
+| K strike | what G cannot explain in the first 300 ms: hammer/felt, action and key-bottom transients (T60 3-600 ms) | layers, channels (per anchor key) | complex, 4 layers (v4, v8, v12, v16), per channel; onset delay per mode (0.25 ms steps) | engine-level transient pool | <= 64 per key |
+| R release/pedal | damper thump (rel*), pedal noise (pedalD/U), pedal-down string resonance (harm*) | channels | complex per channel | G (projection) + transient pool | rel <= 16 local per key; pedal <= 256 + 96; harm <= 48 per file |
+
+Why global poles for the body: the soundboard, case and room are one linear system; a strike on any key excites the
+same poles with different amplitudes. Sharing them (a) constrains the fit physically (about 1000 poles explain 480
+recordings x 2 channels, far from encoding any one recording), and (b) costs CPU once, not per voice: a strike just
+adds its amplitudes into the bank's state.
+
+"No recorded audio in the sound path" is made checkable: `Tools/hybrid/audit_blob.py` lists the blob sections and
+fails if any section is a time series, and prints parameters per note against samples per note. All classes respond
+to the hammer force (hardness, distance absorption, re-contacts), which a stored sample would not.
+
+Known consequence, stated plainly: like the sampler, a given key and velocity sounds the same on every strike (plus the
+existing 0-1 ms hammer jitter). That is what "indistinguishable from the recordings" asks for.
+
+### 2.2 Strings (class S): analysis
+
+Per anchor key (30), with the recordings high-passed at 16 Hz zero-phase and the 16 layers aligned to a common onset
+(integer samples; the per-layer delay is removed so phases are consistent across layers):
+
+1. Partial frequencies. Bass and middle: peaks of a long-window spectrum averaged over the loud layers (v10-v16, both
+   channels), guided by f_n = n f0 sqrt(1 + B n^2) with B refitted iteratively. From C6 up: plain peak picking (peaks
+   >= 25 dB above the local median, below 16 kHz); the inharmonicity law is not trusted there (this is one of the two
+   causes of the prototype's treble failure).
+2. Tracks. Each partial is demodulated to baseband by frequency-domain band extraction, with bandwidth
+   min(0.45 x spacing, max(40 Hz, 6 x estimated decay rate)). In the treble the spacing is 1-4 kHz, so the band is wide
+   enough for fast decays (the second cause of the failure).
+3. Poles. ESPRIT on the stacked tracks (layers v6-v16 x 2 channels, each RMS-normalised), order 1-4 (up to 6 for the
+   first 8 partials of triple-strung keys), order chosen by ESTER plus the prototype's "keep a component only if it
+   cuts the error by 30 %" rule. Two segments are fitted and merged: early [20 ms, T_a] and late [T_a, T_floor], where
+   T_floor is where the track reaches floor + 6 dB. The late segment supplies the slow poles (the late-tail fix).
+4. Amplitudes. Per layer and channel, weighted least squares with w(t) = 1 / (|smoothed track| + floor), using only
+   frames above floor + 6 dB. This is relative-error (log-domain to first order) weighting, so the loud start no longer
+   dominates.
+5. Refinement. Variable-projection nonlinear least squares (scipy `least_squares`; poles nonlinear and shared,
+   amplitudes linear inside), cost = weighted complex error + lambda x (dB|x| - dB|model|)^2 at a 10 ms hop, the same
+   resolution as the gate's partial metric. Bounds: decay rate 0.02-400 1/s, frequency within half the band.
+6. Budget. Components are ranked by the cost increase when removed and pruned to <= 320 per key (the prototype needs
+   about 260 at A0, 273 at C2, 146 at C4, 103 at A4). The mode order in the blob is by expected lifetime at layer v10,
+   longest first, and is the same for every velocity (the voice trims from the end and re-strikes reuse the states).
+
+### 2.3 Global bank (class G): analysis
+
+1. Residual r = recording - strings model, subtracted in the time domain with the reference renderer (phase exact).
+2. 24 sub-bands from 30 Hz to 8 kHz, each demodulated and decimated to about 3x its bandwidth.
+3. Pooled ESPRIT per band over all 30 anchors x layers {v8, v12, v16} x 2 channels, segment [5 ms, floor + 6 dB or 3 s],
+   each signal RMS-normalised, by accumulating the Hankel covariance (one eigen-decomposition per band). Order by ESTER,
+   capped so the total is <= 1024. Poles with T60 < 60 ms are left to class K. Near-duplicates are merged.
+4. Undamped strings: the string poles of anchors F#6-C8 are seeded into the pool (when another key is struck these
+   strings ring); a seeded pole is kept only if the pooled fit confirms it.
+5. Per-key amplitudes: weighted least squares of each key's residual onto the pole set, per channel.
+   Velocity dependence: the reference layer v12 holds the complex amplitudes; a real gain per layer and band
+   (16 x 24, dB) scales them (a linear body driven by a force whose spectrum changes smoothly with velocity).
+   Decision rule: if this rank-1 form scores more than 0.3 dB worse on the gate than free per-layer amplitudes, store
+   free amplitudes at 4 layers instead (about 1 MB; the blob cap still holds).
+
+### 2.4 Strike modes (class K): analysis
+
+Residual after S and G, per anchor key, 16 sub-bands from 30 Hz to 16 kHz, segment [-2 ms, 300 ms], pooled over layers
+and channels. ESPRIT, keep the <= 64 strongest with T60 3-600 ms; amplitudes at 4 layers x 2 channels. Up to two onset
+groups per key (hammer contact and a delayed one such as the key bottom), found from the residual's energy envelope;
+each mode stores its delay. Treble keys have few string modes, so their unused string budget moves to K (up to 128).
+
+### 2.5 Unsampled keys (58 of 88) and velocity
+
+- Decision: transpose the nearest sampled key, exactly the SFZ's zones (the key itself and +-1 semitone). String
+  poles: frequency x 2^(d/12) and decay rate x 2^(d/12) (what resampling does; 6 %). Reason: beat patterns, false beats
+  and component structure do not correspond between anchors 3 semitones apart, so they cannot be interpolated; and the
+  sampler is the only reference that exists for these keys, so this choice is the only measurable one.
+- G and K are NOT transposed (the body does not change pitch with the key): the nearest anchor's amplitudes are used
+  on the fixed poles. This departs from the sampler by a 6 % formant shift on unsampled keys, on the physically right
+  side; the off-anchor check (B12) scores partials as the gate and third-octave as information.
+- Smoothing the timbre steps between zones (which the sampler also has) is left out; possible follow-up.
+- Tuning: Piano I takes the recorded fundamental of each anchor ("Natural" tuning, the SFZ default) x a4/440. The
+  Railsback/stiff-string laws stay for Piano II and the fallback.
+- Velocity: between layer centres, log-magnitude linear in velocity and phase by shortest arc, per mode and channel.
+  At a layer centre the model is exactly that layer's fit. Below layer 1: the existing 20 log10(v / v1) rule.
+- Level: amplitudes are absolute (no per-layer or per-key normalisation), with one global gain. So the velocity curve
+  and the key balance are the recorded piano's. `kMeasuredTrimDb` (the flat -32 dB trim) is removed; the blob stores
+  each anchor's recorded level and `--calibrate 0` reports the deviation from it. AGENTS directive 8 changes
+  accordingly. This is a visible behaviour change: Piano I's keys are no longer equally loud.
+
+### 2.6 Release, dampers, undamped keys, pedal (class R)
+
+- Damper: at note-off the string modes get an added decay rate (today the whole voice output is faded). The rate per
+  key (two values: partials below and above 1 kHz) is fitted from the string remnant in rel<key>.flac, for all 88 keys.
+- Keys >= 89 have no damper (region.txt; today's constant is 90). The exact first key is confirmed in B11 from the
+  rel* remnants and the recordings' decay, and `kFirstUndampedKey` follows the data.
+- Release noise: rel<key> minus its string remnant is projected onto the global poles (per-key amplitudes), the rest
+  onto <= 16 local modes; injected at note-off with the SFZ's rule (volume -37 dB, rt_decay 2 dB/s of note age).
+- Pedal noise: pedalD1/2 and pedalU1/2 fitted as modes (seeded with the 88 keys' fundamentals plus the global poles;
+  <= 256 and <= 96 modes), injected into the transient pool on CC64 edges at the SFZ's -20 / -19 dB; the two variants
+  alternate by the seeded RNG.
+- Pedal-down string resonance: the 24 combs stay as the model, with level and decay per register calibrated against
+  harm* (fits per file, applied by the SFZ's velocity split at 45). For Piano I the combs' pedal-up share becomes 0:
+  that bloom is already in the measured body, and keeping it would count it twice.
+
+### 2.7 Engine
+
+- `PianoHybrid` becomes `PianoModel` (Source/DSP/PianoModel.h/.cpp, Data/piano_model.bin). No `residual()`, no mu-law.
+- `PianoVoice` holds only string modes for I (and II's modes and thump as today):
+  - `kMaxModes` = 320 (40 groups of 8). State s' = z s + d f(t), driven by the hammer force as today.
+  - Stereo out: yL = Re(cL s), yR = Re(cR s). The state amplitude is the channel-RMS reference amplitude and cL, cR carry
+    the measured channel relation, so everything that works in state units (fused rain drops and hiss, crack drive,
+    reference energy, stealing energy) keeps its meaning.
+  - d = A / F_meas(s_pole), a COMPLEX division by the closed-form transform of the gamma pulse at default hardness,
+    (1 + s theta)^(-kappa). At default settings the free response is exactly the fitted model. Hardness re-voices by
+    F_cur / F_meas, as today but with phase.
+  - Inner loop: lane group outer, samples inner over the <= 32-sample chunk (state and coefficients stay in registers).
+  - Trimming: unchanged idea, modes pre-sorted by lifetime.
+  - The tension-modulation glide is scaled by character c (0 for I: the measured data has the real behaviour).
+- New `PianoBody` (Source/DSP/PianoBody.h/.cpp), one instance in `PetrichorEngine`:
+  - global bank: <= 1024 poles with two states each (L, R); a strike adds amplitude x absorption(f, distance) x
+    F_cur/F_meas x (1 - c); re-contact taps inject delayed, scaled copies; modes sorted by decay, active count trimmed;
+    idle when silent.
+  - transient pool: 1024 slots (pole + L/R state), quietest slot recycled; hosts strike, release and pedal modes;
+    delayed onsets are scheduled at control rate.
+  - cleared by all-sound-off; scaled by piano_level; feeds the sympathetic combs with the voices.
+- Mixing: voices output L/R directly. Key pan and the prompt-minus-aftersound side move into per-mode cL/cR for
+  Piano II (same numbers as today); Piano I has no key pan (its image is measured).
+  `stereo_width`: for I the side is scaled by w / 0.7, so the default 0.7 is "as recorded" and 0 is mono.
+- `PetrichorRender --note` renders factory defaults with the weather off (wind, rain, crack, absorption, rumble = 0);
+  stereo width and resonance at their defaults (the compare tool passes resonance; the judge asked for the combs on).
+- I <-> II morph: per partial, components sorted by energy; component 0 morphs to II's prompt mode and component 1 to
+  II's aftersound (frequencies and decays geometric, amplitudes linear, as today); further components fade with
+  (1 - c); body injection x (1 - c). At c = 1 the I path is skipped: Piano II is unchanged (checked by a null test).
+- Weather under the new model:
+  - wind pitch: bends the string modes only (the body does not detune);
+  - wind timbre: weights multiply cL, cR per mode at control rate;
+  - fused rain: unchanged, in state units, still open-loop from `referenceEnergy`;
+  - crack and re-contacts: in the force that drives the strings, as today; body and strike modes get the felt pulse
+    and the re-contact taps, not the crack (as today, where only the strings receive it for I);
+  - absorption: exact per mode on S, G and K (the two one-pole residual darkening goes with the residual);
+  - sustain: scales the strings' decay only; String Detune: scales each component's offset from its partial's
+    energy-weighted centre by unison / 1.2; una corda: as today, with the non-dominant components x 1.5.
+- CPU estimate: about 2x today's mode count at 1.7x per mode, less about 2x from the loop interchange, plus the shared
+  body (about 4000 rotations per sample worst case): about 1.6x today's cost, so about 1.7x real time for 64 voices.
+  Gate in B14: >= 1.3x natively; Wasm >= 2x real time for 16 voices.
+
+### 2.8 Data format (blob version 2, little-endian, sections with a tag and a byte length)
+
+    HEAD  version 2, sample-rate independent (poles in Hz and 1/s), 16 layer velocities, global gain
+    KEYS  30 anchors: key, recorded f1, recorded level (dB), counts, onset group delays
+    STRG  per anchor, per mode: partial index u8, flags u8, f/f1 f32, decay f32,
+          then 16 layers x 2 channels x (log-magnitude i16 at 0.01 dB, phase i16)        -> 138 bytes per mode
+    GLOB  poles: f f32, decay f32; per anchor x channel: (i16, i16) per pole; 30 x 16 x 24 band gains i8 (0.25 dB)
+    STRK  per anchor, per mode: f, decay, delay u8, 4 layers x 2 channels x (i16, i16)
+    RELS  88 keys: damper rates (2 x f32), global-pole amplitudes for the release, <= 16 local modes
+    PEDL  pedalD x 2, pedalU x 2 mode tables; harm* fits and the comb calibration
+    META  per anchor recorded L/R correlation and band levels (for tests), source credit string (CC-BY 3.0)
+
+Size: strings about 0.7 MB (1.3 MB worst case), global 0.26 MB (1 MB with free layers), the rest under 0.4 MB.
+Target <= 3 MB, hard limit 4 MB (the brief allows 10). Today's blob is 1.57 MB.
+
+### 2.9 Thunder: the rumble aftertouch
+
+Removed: the roll's low-pass sweep (`updateWeights` thunder branch), the 8-cent pitch sag, the loudness makeup, the
+directly heard body rumble (the SVF noise), `getThunderRoll` / `getThunderCutoffHz`. Kept: velocity = distance, crack,
+re-contacts, exact absorption, `thunderKeyWeight`.
+
+Added: a rumble force in the hammer-string contact, summed with the hammer force and applied through the same drive
+d_i, so it reaches the microphones only through the string's own modes.
+
+    f_r(t) = A m(t) LP2(HP1(n(t)))
+    n      white, unit variance, from its own Rng (voice seed x strike count): other random draws do not move
+    HP1    20 Hz one-pole; LP2: two-pole, Q 0.7, corner 90 Hz x 2^(-d)  (d = distance fraction: 90 Hz overhead, 45 Hz far)
+    m(t)   2-4 swells sum a_k (u/tau_k) e^(1 - u/tau_k), first at 30-100 ms, widths (0.12-0.37 s)(0.7 + 0.3 d),
+           later heights (0.55-1) e^(-0.5 t_k / T), T = rumble_decay x (0.5 + 0.5 d), clipped at 1.2
+           (the existing swell generator, reused)
+    drive  string modes below 400 Hz only (the rest are more than 26 dB down in the force and are skipped for CPU)
+    level  A set at strike, open loop: predicted rumble power
+           P = A^2 sum_i |c_i d_i|^2 S(f_i) min(1 / (1 - rho_i^2), tau_eff fs)  equals  (g w a_note)^2
+           a_note = the strike's open-loop RMS; g: -38 + 24 x rumble_mix dB, + 20 log10(0.6 + 0.4 d); w = thunderKeyWeight
+
+- Defaults: rumble_mix 0.5 gives -26 dB under the note (6 dB inside the brief's -20 dB); 1.0 gives -14 dB; 0 is exactly
+  off. rumble_decay 3.5 s. Ids, ranges and defaults in Parameters.h do not change; only the descriptions do.
+- Key dependence: w = 0 from C4 up (hard zero: renders are bit-identical with rumble on or off), rising to 1 at A0;
+  the force spectrum itself only reaches strings with modes below about 200 Hz.
+- It cannot outlast or overtake the note: the energy it adds sits in the note's own modes and decays at their rates,
+  and the damper acts on those modes. It reads no live energy (open loop, as AGENTS requires of fused effects).
+- No pitch change, no filter on the note, nothing heard directly.
+- `StrikeSettings::rollDepth/rollSeconds` become `rumbleLevel/rumbleSeconds`.
+
+## 3. Build items
+
+Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Every item ends with PetrichorTests at
+0 failures for the tests that exist at that point. "Python gate" means `compare_to_recordings.py` run with
+`Tools/hybrid/render_model.py` as the renderer; "engine gate" means the same tool with PetrichorRender.
+
+**B1 Baseline and harness.** Sonnet. Depends: none.
+- Goal: numbers to steer by, without touching the gate's metric.
+- Files: Tools/hybrid/score_all.py (the gate's functions over all 30 anchors x 16 layers, information only),
+  Tools/hybrid/gate_floor.py (the metric between a recording and the same recording plus an independent noise matched
+  to its floor: the part of the gate no model can remove), Tools/hybrid/build_baseline.sh (builds PetrichorRender from
+  the baseline commit into build-baseline/), research/baseline-2026-12-10.md.
+  [director] The baseline is commit 38186b9 by hash, not a pushed git tag (tags are not pushed from this session).
+- Records: the gate with resonance 0 and 0.5, `--calibrate 0/1`, the performance test, six Piano II bare notes.
+- Check: resonance-0 gate reproduces the audit means within 0.2 dB (15.9 / 7.1 / 4.7); scripts exit 0.
+
+**B2 Thunder, part 1: remove the roll.** Sonnet. Depends: none (parallel with B3).
+- Goal: delete the low-pass sweep, pitch sag, makeup and body rumble; rumble_mix is inert until B10.
+- Files: Source/DSP/PianoVoice.h/.cpp, PetrichorEngine.cpp, Tests/EngineTests.cpp (testThunderRollsInTheLowStrings
+  becomes testThunderIsOnlyTheStrike), Source/Plugin/PluginProcessor.cpp comment.
+- Check (test): with rumble_mix 0 and 1, renders of keys 21, 33, 45, 60, 72 are bit-identical; pitch ratio is 1 with
+  the wind off; `thunderKeyWeight` checks stay; 0 failures.
+
+**B3 Analysis: strings, bass and middle, and the reference renderer.** Opus. Depends: B1.
+- Goal: section 2.2 for A0-D#5, plus a numpy renderer of the model.
+- Files: Tools/hybrid/resynth/ (io.py, esprit.py, strings.py, model.py), Tools/hybrid/build_model.py (stages, `--keys`,
+  per-key cache in build-analysis/, 4 processes), Tools/hybrid/render_model.py (same command line as
+  `PetrichorRender --note`). `analyse_salamander.py` keeps exporting `LAYER_RANGES, estimate_partials, note_key`.
+- Check (Python gate, strings only): partials mean <= 2.0 dB over A0, C2, F#3, C4, A4, D#5 and <= 2.5 dB each;
+  the 2 s-end residual at C2 and C4 improves from about 0 dB to <= -8 dB re the recording (hrfit's table format).
+
+**B4 Analysis: treble and the late tail over the whole range.** Opus. Depends: B3.
+- Goal: peak-picked partials, wide bands and floor-aware windows from C6 up; refinement on all 30 anchors.
+- Files: Tools/hybrid/resynth/strings.py, build_model.py.
+- Check (Python gate): partials mean <= 1.4 dB over the 8 gate keys, none above 2.5 dB; score_all partials mean
+  <= 1.8 dB over the 30 anchors.
+
+**B5 Analysis: the global body bank.** Opus. Depends: B4.
+- Goal: section 2.3, including the undamped-string seeds and the velocity rule.
+- Files: Tools/hybrid/resynth/body.py, model.py, build_model.py.
+- Check (Python gate, S + G): third-octave early <= 3.5 and late <= 3.5 dB mean (from 20.1 / 20.8), C6 and A7 early
+  and late <= 5 dB; C6 v8 at 0.64 s: the 79-800 Hz bands within 3 dB of the recording; pole count <= 1024.
+
+**B6 Analysis: strike modes, joint refinement, budgets; the model-level gate.** Opus. Depends: B5.
+- Goal: section 2.4, one joint amplitude re-solve of S + G + K, pruning to the budgets, margin for the engine.
+- Files: Tools/hybrid/resynth/strike.py, model.py, build_model.py.
+- Check (Python gate, full model): third-octave all <= 1.8 dB with attack <= 2.2; partials <= 1.4; spread <= 0.5 dB;
+  score_all: third-octave mean <= 2.3 dB over 480 notes, no note above 4 dB; gate_floor reported beside it.
+
+**B7 Blob version 2 and the C++ loader.** Sonnet. Depends: B3 (format is fixed in 2.8; sections fill as B4-B6 land).
+- Goal: the writer, `PianoModel` (parse once, lookups noexcept and allocation-free), the audit.
+- Files: Tools/hybrid/resynth/blob.py, Tools/hybrid/audit_blob.py, Source/DSP/PianoModel.h/.cpp (replacing
+  PianoHybrid.*), Source/DSP/Data/piano_model.bin, CMakeLists.txt, Tools/BinToCpp.cpp symbol names,
+  Tools/web/build_web.py (source list, blob name).
+- Check: round trip - Python dumps the decoded tables of A0, C4, A7 and a C++ test prints the same values, max
+  relative difference <= 1e-4 (quantisation: <= 0.01 dB, <= 0.01 degrees); audit_blob passes (no time series;
+  size <= 4 MB); a corrupt or missing blob leaves the engine on the analytic fallback without a crash (test).
+
+**B8 Engine: the stereo string voice.** Opus. Depends: B2, B7.
+- Goal: section 2.7 for `PianoVoice`: 320 modes, complex drive, stereo projection, block inner loop, morph mapping,
+  per-mode damper, removal of the residual playback and of `kMeasuredTrimDb`; the engine mixes voice L/R.
+- Files: Source/DSP/PianoVoice.h/.cpp, PetrichorEngine.h/.cpp, Tools/RenderDemo.cpp (`--note` defaults),
+  Tests/EngineTests.cpp (testPianoIIsResynthesised becomes testPianoIIsSynthesised; testPitchAndInharmonicity reads
+  the recorded tuning: rendered f1 within 1 cent of the blob's, within 25 cents of equal temperament).
+- Check: null test, engine strings-only against the Python strings-only render, residual <= -40 dB re the signal on
+  the 8 gate keys x v8, v16; Piano II: null against the baseline build <= -50 dB on six notes and `--calibrate 1`
+  within 0.1 dB; wind-fuse, rain-fuse, character and stability tests pass.
+
+**B9 Engine: the body, and the bare-note gate.** Opus. Depends: B6, B8.
+- Goal: `PianoBody` (global bank, transient pool), strike injection with absorption, hardness and re-contact taps.
+- Files: Source/DSP/PianoBody.h/.cpp, PetrichorEngine.h/.cpp, PianoVoice.cpp (hand-over at strike), CMakeLists.txt,
+  Tools/web/build_web.py, Tests/EngineTests.cpp.
+- Check (engine gate = acceptance (a)): third-octave <= 2.0, partials <= 1.5, spread <= 1.0 dB; null against the
+  Python full render <= -40 dB; test: after a C6 v8 strike the 79-800 Hz bands at 0.64 s are within 6 dB of the
+  blob's stored levels; L/R correlation of A0 and C5 within 0.15 of the recorded values in META.
+
+**B10 Thunder, part 2: the rumble aftertouch.** Opus. Depends: B8.
+- Goal: section 2.9.
+- Files: Source/DSP/PianoVoice.h/.cpp, PetrichorEngine.cpp (`makeStrikeSettings`), Tests/EngineTests.cpp
+  (testThunderRumbleIsAftertouch), frontend/src/params.js (descriptions only).
+- Check (test; "rumble" = default render minus rumble_mix 0 render, same seeds), acceptance (d):
+  1. keys 21, 33, 45, 57 at velocities 40, 80, 120, defaults: rumble RMS <= note RMS - 20 dB in every 100 ms window,
+     and its loudest window is >= note - 36 dB (present, not a no-op);
+  2. keys 60, 72, 96: renders bit-identical with rumble on and off;
+  3. >= 90 % of the rumble's energy lies within 3 % of the note's partial frequencies (driven strings, no body noise);
+  4. third-octave levels above 300 Hz differ by < 1 dB with rumble on or off; pitch ratio unchanged;
+  5. rumble_mix 1: between 6 and 16 dB louder than at 0.5 and <= note - 10 dB; 20 s at extreme settings stays finite.
+
+**B11 Release, dampers, undamped keys, pedal.** Opus. Depends: B9.
+- Goal: section 2.6, analysis and engine.
+- Files: Tools/hybrid/resynth/release.py, pedal.py, blob.py; Tools/hybrid/compare_release.py; Source/DSP/PianoModel.*,
+  PianoBody.*, PianoVoice.cpp (`startDamper`), SympatheticResonance.h (pedal-up share for I, calibration),
+  PetrichorEngine.cpp (CC64 edges), Tests/EngineTests.cpp.
+- Check: compare_release.py (the gate's third-octave metric): synthesized release noise against rel<key> <= 3 dB over
+  12 keys; pedal noise against pedalD/U <= 3 dB; pedal-down resonance against harm* <= 3 dB over 6 keys. Tests: an
+  undamped key (per the data) loses < 1 dB in the 100 ms after note-off compared with held; a damped key falls by
+  >= 20 dB within its fitted time; no recorded-audio section in the blob (audit_blob).
+
+**B12 Off-anchor keys and velocity continuity.** Sonnet. Depends: B9.
+- Goal: verify 2.5; fix what the checks find.
+- Files: Tools/hybrid/compare_offkeys.py (reference = the recording resampled as the SFZ does), Tests/EngineTests.cpp.
+- Check: partials <= 2.0 dB on A#0, C#2, G3, C#4, A#4, B6 (third-octave reported); test: for keys 21, 60, 96, velocity
+  1..127, adjacent velocities differ by <= 1.0 dB in level and <= 1.5 dB in any third-octave band of the first 0.5 s,
+  level is monotone; at each layer centre the render equals the layer model (<= 0.1 dB).
+
+**B13 Weather re-validation, calibration, test suite.** Sonnet. Depends: B9, B10, B11.
+- Goal: the existing interactions measured on the new model; loudness; demos.
+- Files: Tests/EngineTests.cpp, Tools/RenderDemo.cpp (`--calibrate 0` prints deviation from the recorded levels),
+  PianoVoice.cpp constants only if a test shows a level shift.
+- Check: `--calibrate 0 1`: every anchor within 0.5 dB of its recorded level, mean at V = 80 at -32 +- 0.5 dB;
+  `--calibrate 1` unchanged within 0.1 dB; wind-fuse pitch bend and timbre tests, fused-rain open-loop test (no growth
+  at extreme settings), absorption test (per-mode gain on S, G and K) and stability test pass; demos render without
+  NaN or clipping; PetrichorTests 0 failures (acceptance (c)).
+
+**B14 CPU and the WebAssembly build.** Opus. Depends: B9, B10, B11.
+- Goal: real time, natively and in the browser.
+- Files: Source/DSP/PianoVoice.cpp, PianoBody.cpp, Tests/EngineTests.cpp (testPerformance), Tools/web/build_web.py
+  (`--wasm-out`), Tools/web/PetrichorWeb.cpp, Tools/web/bench.mjs and render_note.mjs (node).
+- Check: testPerformance (64 sustained voices, all weather) <= 7.5 s CPU for 10 s (>= 1.3x); bench.mjs: 16 voices with
+  weather >= 2x real time in node's Wasm; Wasm render of 4 notes against native: null <= -60 dB; blob <= 4 MB and the
+  HTML size reported; the page builds and plays (existing shell).
+
+**B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
+- Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the
+  instrument itself never plays a recording.
+- Files: Tools/abtest/build_abtest.py, Tools/abtest/page.html/.js, Tools/abtest/sfz_reference.py (offline rendering of
+  short passages from the recordings by the SFZ's rules).
+- Design: two-alternative forced choice, "which is the recording?", order randomized per trial from a session seed.
+  - Stimuli: the 8 gate keys x 2 velocities (3 s) and 3 short passages, FLAC in the page (no lossy codec). Synthesis
+    is rendered by the Wasm engine in node (render_note.mjs).
+  - Each pair is onset-aligned, equal in length, loudness-matched, and faded out together where the recording comes
+    within 10 dB of its noise floor (the recordings' hiss would otherwise identify them; the page says so).
+  - Hidden controls: recording vs the baseline engine (should be detected) and recording vs recording (chance).
+  - >= 40 scored trials; the page shows the count, a binomial p-value and the controls, and exports JSON. A pass per
+    research section 4: controls detected (>= 80 %), real pairs not distinguished (p > 0.05). The user is the judge.
+  - CC-BY credit to Alexander Holm on the page. A "lite" build (8 notes, 1 passage, <= 8 MB) for hosts with size limits.
+- Check (scripted): loudness difference per pair <= 0.1 dB; onset difference <= 1 ms; a seeded run of 10,000 simulated
+  sessions puts the recording first in 50 +- 1 %; a node script decodes every embedded stimulus; file names and
+  metadata in the page do not reveal which is which.
+
+**B16 Documentation and the final run.** Sonnet; final second opinion Opus 5.5 high. Depends: all.
+- Files: README.md (Piano I section, the formula and parameter tables, thunder section, regeneration command, layout,
+  credit), AGENTS.md (introduction, directives 2, 8, 9, the formula table rows "Thunder roll", "Piano I (measured)",
+  "Sympathetic resonance", "Piano I <-> II"), frontend/src/params.js texts, task_state.md log.
+- Check: a grep script finds no stale term ("attack residual", "250 ms", "mu-law", "two-mode", "roll" in the thunder
+  sense, "kMeasuredTrimDb", "piano_hybrid", "PianoHybrid"); the CC-BY credit is present in README and the blob META;
+  params.js ids, ranges and defaults equal Parameters.h (script); then all gates rerun from a clean build:
+  (a) engine gate, (c) tests, (d) thunder test, B11/B12 checks, B14 numbers, audit_blob.
+
+Order: B1, then B2 beside B3; B4, B5, B6 in sequence with B7 beside them; B8; B9; then B10, B11, B12 in any order;
+B13 and B14; B15; B16. The full analysis is expected to take 3-5 hours on 4 cores (the prototype: 25 minutes for
+6 keys); iterate on the 8 gate keys with `--keys` (about 40 minutes) and run all 30 once per stage.
+
+## 4. Risks and fallbacks
+
+A stage that misses its check after 3 rounds takes the first fallback that applies; if none closes it, the director
+takes the measured numbers to the user. No fallback changes the gate's metric.
+
+| Risk | Sign | Fallback, in order |
+|---|---|---|
+| Treble partials (B4) | C6/A7 partials > 2.5 dB | free sub-band ESPRIT of the whole signal for keys >= C6 (no partial structure); raise the treble budget; accept one key above 2.5 dB if the mean passes |
+| Shared body poles too few (B5) | early/late stuck above 3.5 dB | raise the pole cap to 1536; three pole sets by register (bass, middle, treble bridge); per-key tail modes (<= 96, T60 up to 3 s) in the transient pool, with the CPU re-checked |
+| Gate floor (B6/B9) | score stalls while gate_floor.py shows a comparable value | report the floor beside the score; the user decides between accepting floor + margin and more modes. The tool stays as it is |
+| Attack sounds "ringy" though it scores (B6) | found by listening on the A/B page | more strike modes with amplitudes at 16 layers; second onset group; shorter minimum T60 |
+| Engine does not null against the model (B8/B9) | residual > -40 dB | numeric transform of the sampled force pulse instead of the closed form; double-precision state for the slowest modes |
+| CPU (B14) | < 1.3x native or < 2x Wasm | lower the string cap to 256 with masking-based pruning; run the global bank's modes below 1 kHz at a quarter rate; runtime AVX2 dispatch; a 32-voice cap in the web build only |
+| Velocity interpolation beats (B12) | level steps or phasing between layers | interpolate each partial's components in phase relative to its strongest component; if needed, per-layer onset re-alignment in the analysis |
+| Rank-1 velocity for the body (B5) | > 0.3 dB worse than free amplitudes | store 4 free layers (rule in 2.3) |
+| Unsampled keys audibly stepped (B12/B15) | the user hears zone steps in passages | the sampler has the same steps; if the user wants them gone, interpolate band levels between zones (follow-up, off by default) |
+| Recorded tuning or key balance unwanted | the user dislikes it in the instrument | the retune table (Data/tune_ret.txt) or a flat trim as a later option; no parameter change now |
+| The user tells them apart (B15) | real pairs detected | the exported JSON names the trials; diagnose that component with the gate's per-key rows; two loops, then present the trade-offs |
+| Blob or page size | blob > 4 MB, page too large for the host | i8 phase and 0.05 dB magnitudes for weak modes; the lite page |
+
+## 5. Unverified, carried from the research (does not block)
+
+- Literature tolerances (JNDs for decay, beating, stereo) were not reachable from this session; the brief's 2 dB and
+  1.5 dB stand as the project's tolerances and the blind page decides.
+- Sub-band ESPRIT for dense modal responses is used here on the strength of the prototype, not of a quoted source.
+- Whether the Yamaha C5 has duplex scaling is unknown; the pooled fit finds such poles if they are there.
+
+## Critical files
+
+- Source/DSP/PianoVoice.cpp (and .h): strike(), buildForce(), controlTick(), render(); the voice rework and both thunder items
+- Source/DSP/PianoHybrid.cpp (and .h): becomes PianoModel, blob version 2
+- Source/DSP/PetrichorEngine.cpp: voice mixing, the new PianoBody, pedal edges, makeStrikeSettings()
+- Tools/hybrid/analyse_salamander.py and research/prototype/hrfit.py: the starting point of Tools/hybrid/resynth/
+- Tools/hybrid/compare_to_recordings.py: the gate (read-only authority; its imports and renderer command line must keep working)
+- Tests/EngineTests.cpp, Tools/RenderDemo.cpp, Tools/web/build_web.py: tests, `--note`/`--calibrate`, the Wasm build

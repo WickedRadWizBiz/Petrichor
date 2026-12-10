@@ -42,5 +42,12 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - Prototype saved under research/prototype/ (ESPRIT multi-component fit: low/mid works, attack, late tail and treble do not).
 - P4 planner (Fable 5.2) launched: writes plans/piano-i-resynthesis.md from the audit, research and prototype.
 
+- P4 plan received (Fable 5.2, 16 build items B1-B16), saved by the director to plans/piano-i-resynthesis.md (the
+  planner's tools were read-only). Director review: accepted. Two decisions carried in it, reported to the user:
+  everything gated is deterministic modes (a noise model cannot pass the 2 dB cell metric), and Piano I takes the
+  recorded tuning and key balance (AGENTS directive 8 changes at B13/B16). Baseline = commit 38186b9 by hash (no tag push).
+- Re-measured with the combs on (resonance 0.5): all 15.66 dB, partials 7.13, spread 4.7 (audit file). Combs barely help.
+- Classes: B1 code, normal, script (no model judge; director verifies). B2 code, normal, script (tests; director verifies).
+
 ## Next action
-- Read the P4 plan; start build items in its order (large items: Opus 5.5 builder, Sonnet 5.5 high critic).
+- B1 (Sonnet 5.5 medium) and B2 (Sonnet 5.5 medium) in parallel; then B3 (Opus 5.5 high).
