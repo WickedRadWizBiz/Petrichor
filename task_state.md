@@ -270,6 +270,15 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   the SFZ's amp_veltrack 73 % relative to the layer-1 centre). Verdict: checks 1 and 3 pass; check 2 transferred.
   Merged the two tools (e319ad0).
 
+- B19 question (velocity test feasibility): the recordings themselves force steps above the strict test's 1.5 dB band
+  limit. A0 L3->4 (V36->40) moves one band 7.4 dB over 4 steps (>= 1.86 dB per step). C4 L5->6 moves one band
+  7.4 dB over 3 steps (>= 2.47 dB per step). C4's level falls 0.15 / 0.40 dB at L14->15->16. The B6r2 model at
+  its centres forces 1.78 dB (key 21) and 1.90 dB (key 60). Director decision: the limits are relative to the
+  forced minimum, computed in the test from the engine's own layer-centre renders, with no recordings in the tests.
+  Band step <= max(1.5, forced + 0.5) dB. Level is monotone in the direction the centres move, and a decrease is
+  allowed only where the centres decrease (<= centre fall + 0.1 dB). Level steps <= 1 dB, exact centres and the
+  below-layer-1 SFZ rule are unchanged. Self-check: the test must fail on the B6r2 blob and pass on the fixed one.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
