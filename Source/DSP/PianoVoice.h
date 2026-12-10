@@ -21,8 +21,8 @@ struct StrikeSettings
     float absorption      = 0.5f;    // 0..1, scales alpha(f): how strongly distance darkens the strike
     float crackLevel      = 0.5f;    // broadband crack S(t) = A e^(-t/tau) n(t) in the hammer force
     float multipath       = 0.2f;    // 0..1, rolling multipath in the hammer-string contact
-    float rumbleLevel     = 0.5f;    // 0..1, rumble aftertouch: -38 + 24 x level dB under the note (0 = off)
-    float rumbleSeconds   = 3.5f;    // rumble aftertouch time scale T (s), x (0.5 + 0.5 d)
+    float rumbleLevel     = 0.5f;    // 0..1, rumble modulation depth below C4 (0 = off): sag and darkening scale with it
+    float rumbleSeconds   = 3.5f;    // rumble swell train's time scale T (s), x (0.5 + 0.5 d)
     float character       = 0.0f;    // 0 = I, the Salamander grand (Yamaha C5) synthesised; 1 = II, Rhodes-style tine piano
     float stereoWidth     = 0.7f;    // 0..1; I: 0.7 = as recorded, 0 = mono; II: key pan and mode-pair width
     bool  softPedal       = false;   // una corda
@@ -33,7 +33,7 @@ struct VoiceWindSettings
 {
     float fuse   = 1.0f;  // 0 = overlay only (note untouched), 1 = fully fused
     float pitch  = 0.35f; // how far the note's pitch follows the wind, like an Aeolian tone (f ~ U)
-    float timbre = 0.4f;  // gust-driven brightness tilt + resonant band-pass sweep
+    float timbre = 0.4f;  // gust-driven brightness tilt + resonant band-pass sweep, level-neutral
 };
 
 /**
@@ -61,15 +61,16 @@ struct VoiceWindSettings
     into its aftersound (frequencies and decays geometric, amplitudes linear), the rest fade out.
 
     THUNDER IS THE HAMMER-STRING INTERACTION: velocity is distance, the force carries the crack and
-    the soft re-contacts, and every mode's drive is weighted by exp(-alpha(f) x). Below middle C a
-    gentle rumble "aftertouch" follows: a low-frequency force on the string with thunder's rumble
-    spectrum |HP1 LP2|, one tone per partial below 400 Hz (f_r = A m(t) sum_g b_g cos(W_g t + phi_g)),
-    through the same drives, so it reaches the output only through the string's own modes. Its level
-    A is set open loop at the strike, from the predicted rumble and note powers, so the rumble stays a
-    fixed number of dB under the note (see startRumble()). The damper stops it.
+    the soft re-contacts, and every mode's drive is weighted by exp(-alpha(f) x). Below middle C the
+    rumble follows as a modulation that adds no sound: during each swell m(t) of thunder's swell train
+    the string's pitch sags a few cents and its tone darkens toward thunder's rumble spectrum |HP1 LP2|,
+    level-neutral (see startThunder() and controlTick()). The damper stops it.
 
-    WIND (fused) bends the string modes (f ~ U) and tilts their weights; RAIN (fused) lands on the
-    strings as impulses and hiss, scaled by the strike's open-loop reference energy.
+    THE FUSED STORM CHANGES CHARACTER, NOT LEVEL. WIND (fused) bends the string modes (f ~ U^delta) and
+    recolours them with a band-pass sweep and a brightness tilt, normalised to the strike's open-loop
+    predicted output (startReference()), so the level holds. RAIN (fused) lands as small decaying detune
+    kicks on the partials in each drop's impact band, so the upper partials shimmer. Nothing fused adds
+    energy to the modes.
 */
 class PianoVoice
 {
@@ -94,14 +95,16 @@ public:
     /** Fade out quickly so the voice can be reused (voice stealing). */
     void beginSteal() noexcept;
 
-    /** Called every control period. rainHiss is the fused rain-hiss level relative to the string. */
-    void controlTick (const WindState& wind, const VoiceWindSettings& settings, float rainHiss, float dt) noexcept;
+    /** Called every control period. rainKickCents is the fused rain's detune kick for a drop of typical
+        strength (cents, 0 = no fused rain); the drops themselves arrive through rainDrop(). */
+    void controlTick (const WindState& wind, const VoiceWindSettings& settings, float rainKickCents, float dt) noexcept;
 
     /** Stereo width (0..1), read at control rate; see StrikeSettings::stereoWidth. */
     void setStereoWidth (float width) noexcept;
 
-    /** A raindrop lands on this string. amount is relative to the string's current amplitude. */
-    void rainDrop (float amount, float impactCentreHz) noexcept;
+    /** A raindrop lands on this string: a detune kick of strength x the latest rainKickCents on the partials
+        in its impact band (signed: + sharp, - flat), decaying over kRainKickSeconds. Adds no energy. */
+    void rainDrop (float strength, float impactCentreHz) noexcept;
 
     /** Renders numSamples of stereo output, overwriting left and right. */
     void render (float* left, float* right, int numSamples) noexcept;
@@ -133,11 +136,13 @@ public:
     const float* getForce() const noexcept { return force.data(); }
     /** Frequency of mode i (Hz; 0 for an unused slot), i < getNumActiveModes(). */
     float getModeHz (int i) const noexcept { return i >= 0 && i < kMaxModes ? modeHz[i] : 0.0f; }
-    /** Rumble aftertouch of the latest strike: true while its force runs, the number of modes it drives,
-        and the time (s after the strike) its force ends. */
-    bool  isRumbling() const noexcept          { return rumble.on; }
-    int   getRumbleModeCount() const noexcept  { return rumble.on ? rumble.count : rumble.lastCount; }
-    float getRumbleSeconds() const noexcept    { return rumble.endSeconds; }
+    /** Thunder's rumble modulation of the latest strike: true while it runs, its current depth x envelope
+        D m(t) (0..1.2), and the time (s after the strike) its swell train ends. */
+    bool  isRumbling() const noexcept          { return thunder.on; }
+    float getRumbleEnvelope() const noexcept   { return thunder.current; }
+    float getRumbleSeconds() const noexcept    { return thunder.endSeconds; }
+    /** Fused rain: the current detune of mode i (cents). */
+    float getModeDetuneCents (int i) const noexcept { return i >= 0 && i < kMaxModes ? detune[i] * kCentsPerFraction : 0.0f; }
     /** True when the latest strike came from PianoModel (Piano I or the I <-> II morph). */
     bool usesModel() const noexcept        { return modelStrike; }
     /** What the latest strike hands to the shared body (classes G and K); invalid for Piano II and the fallback.
@@ -152,11 +157,24 @@ public:
     /** Piano I's one global gain from the model's recording units to the output (dB); see PianoVoice.cpp. */
     static float modelGainDb() noexcept;
 
-    /** How strongly thunder's register overlaps a key: 0 from middle C up, rising to 1 at A0 (for the rumble aftertouch). */
+    /** How strongly thunder's register overlaps a key: 0 from middle C up, rising to 1 at A0 (for the rumble). */
     static float thunderKeyWeight (int midiKey) noexcept;
 
-    /** The rumble aftertouch's level across the keys below middle C (amplitude, 1 at A0); 0 from middle C up. */
-    static float rumbleKeyGain (int midiKey) noexcept;
+    /** The rumble modulation's depth D = mix x (0.6 + 0.4 d) x w (0..1): 0 from middle C up or at mix 0.
+        At the swell envelope m the pitch sags kRumbleSagCents x D x m cents and the darkening exponent is
+        kRumbleDarken x D x m (see startThunder()). */
+    static float rumbleDepth (int midiKey, float mix, float distanceFraction) noexcept;
+
+    /** Thunder's rumble modulation at full depth (D = 1, m = 1): pitch sag (cents), and the exponent on
+        thunder's rumble spectrum |HP1 LP2|(f) / |HP1 LP2|(f1) that darkens each mode's weight. */
+    static constexpr float kRumbleSagCents = 20.0f;
+    static constexpr float kRumbleDarken   = 0.45f;
+    /** Fused wind: its pitch bend grows in over a voice's first strike, a smoothstep over this time (s), so
+        the strings stay in phase with the body's unbent strike modes (class K) through the attack. */
+    static constexpr float kWindPitchOnset = 0.25f;
+    /** Fused rain: a drop's detune kick decays with this time constant (s). */
+    static constexpr float kRainKickSeconds = 0.04f;
+    static constexpr float kCentsPerFraction = 1731.2340f; // 1200 / ln 2: a small frequency fraction in cents
 
 private:
     struct HammerSetup
@@ -173,13 +191,14 @@ private:
     void  makePulse (float corner, float order, float impulse, float* out, int& length) const noexcept;
     void  pulseTransform (const float* pulse, int length, int count, float* outRe, float* outIm) const noexcept;
     void  renderChunk (float* left, float* right, int n) noexcept;
-    void  applyPitchRatio (float ratio) noexcept;
-    void  updateWeights (float centreHz, float emphasis, float tilt) noexcept;
+    void  applyPitchRatio (float bend, float glide) noexcept;
+    void  updateWeights (float centreHz, float emphasis, float tilt, float darken) noexcept;
     void  updateCoefficients() noexcept;
     void  trimSilentModes() noexcept;
-    void  startRumble (const StrikeSettings& s, int midiKey) noexcept;
-    void  renderRumble (int n) noexcept;
-    void  endRumble() noexcept;
+    void  startThunder (const StrikeSettings& s, int midiKey) noexcept;
+    void  startReference (bool continuing) noexcept;
+    void  updateClusterPower() noexcept;
+    void  flushReference() noexcept;
 
     float fs = 48000.0f;
 
@@ -199,13 +218,31 @@ private:
     alignas (32) float dIi[kMaxModes] {};
     alignas (32) float stepRe[kMaxModes] {};
     alignas (32) float stepIm[kMaxModes] {};
-    alignas (32) float partShape[kMaxModes] {};  // how a drop on the string reaches each mode
     alignas (32) float crackDrive[kMaxModes] {}; // how the crack's broadband force reaches each mode
-    alignas (32) float hissDrive[kMaxModes] {};
     alignas (32) float weight[kMaxModes] {};
     alignas (32) float modeHz[kMaxModes] {};
     alignas (32) float octaves[kMaxModes] {};    // log2(f_mode / f1), for the brightness tilt
-    alignas (32) float hitShape[kMaxModes] {};   // scratch for rain drops
+    // Fused storm, all open loop. The level reference of every recolouring: the complex state the strikes
+    // leave in each mode (refRe/Im, never the live state), turning at the mode's base pole once per
+    // 32-sample control period (refStep = z0^32); modes within 4 Hz form a cluster (a partial's unison and
+    // its fitted components, which can nearly cancel), whose output adds coherently, and clusters add as
+    // powers (clusterPower: the mid's, clusterSide: the side's, at weight 1). Also thunder's darkening shape
+    // ln(|H_r(f_i)| / |H_r(f1)|) and fused rain's detune (fraction of the mode's frequency).
+    alignas (32) float refRe[kMaxModes] {};
+    alignas (32) float refIm[kMaxModes] {};
+    alignas (32) float refStepRe[kMaxModes] {};
+    alignas (32) float refStepIm[kMaxModes] {};
+    alignas (32) float thunderShape[kMaxModes] {};
+    alignas (32) float detune[kMaxModes] {};
+    alignas (32) float clusterOmega[kMaxModes] {}; // the mode's cluster centre (rad/sample): storm bends move a cluster as a whole
+    int   clusterOf[kMaxModes] {}, clusterLead[kMaxModes] {};
+    float clusterPower[kMaxModes] {}, clusterSide[kMaxModes] {}, clusterRe[4][kMaxModes] {};
+    // The recolouring's level hold: one gain on the output's mid (L + R) / 2 and one on its side (L - R) / 2,
+    // so the mono sum and both channels keep their predicted power (1 and 1 when nothing is recoloured).
+    float gainMid = 1.0f, gainSide = 1.0f;
+    int   clusterCount = 0, clusterAge = 1 << 20;
+    int   refPending = 0;   // control periods the reference has not been turned by yet (flushReference())
+    float refDamp = 1.0f;   // and the damper's decay over them
     // Output coefficient blocks: cL = w (mI + width sI + pl mII + width sII), cR = w (mI - width sI + pr mII - width sII).
     alignas (32) float mIr[kMaxModes] {};
     alignas (32) float mIi[kMaxModes] {};
@@ -223,27 +260,11 @@ private:
     // model's exact one, and this keeps a slow mode's phase and decay true over many seconds.
     alignas (32) float corrRe[kMaxModes] {};
     alignas (32) float corrIm[kMaxModes] {};
-    // The complex state the latest strike leaves in each mode (open loop): the note the rumble is measured against.
+    // The complex state the latest strike leaves in each mode (open loop): the level reference (refRe/Im).
     alignas (32) float noteRe[kMaxModes] {};
     alignas (32) float noteIm[kMaxModes] {};
     int numModes = 0;
     bool poleCorrection = false;
-
-    // Rumble level prediction scratch (kept off the stack, allocated in prepare()). Modes closer than
-    // 4 Hz form a cluster (a partial's unison components): within one the note's and the rumble's
-    // components add coherently (beats included), and clusters add as powers.
-    struct RumbleScratch
-    {
-        int   order[kMaxModes] {}, cluster[kMaxModes] {}, candidates[kMaxModes] {}, tone[kMaxModes] {};
-        float score[kMaxModes] {};
-        float aRe[kMaxModes] {}, aIm[kMaxModes] {}, eRe[kMaxModes] {}, eIm[kMaxModes] {}; // note: c s, its step
-        float crackP[kMaxModes] {}, crackQ[kMaxModes] {};   // the crack's expected output power per mode, its step
-        float sRe[kMaxModes] {}, sIm[kMaxModes] {};    // rumble: each driven mode's state per unit A
-        float qRe[kMaxModes] {}, qIm[kMaxModes] {};    // z^N (one grid step)
-        float kRe[kMaxModes] {}, kIm[kMaxModes] {};    // what one step of its tone at unit m and phase 0 adds
-        float cRe[kMaxModes] {}, cIm[kMaxModes] {};    // mono output coefficient
-    };
-    std::vector<RumbleScratch> rumbleScratch; // one element, allocated in prepare()
 
     // Strike scratch (kept off the stack): the model's modes before they are laid out.
     struct ModelScratch
@@ -269,7 +290,8 @@ private:
     std::vector<float> crackForce, crackScratch; // the crack, kept apart: it drives the modes by their shape
     int maxExcitation = 0, maxForce = 0;
     int forceLength = 0, forcePos = 0, stepAt = -1, measuredLength = 0, currentPulseLength = 0;
-    // The latest contact's taps (gain, delay in samples, one-pole coefficient), for the rumble's note prediction.
+    int forceOrigin = 0; // the first contact's sample in the force (the jitter): the reference's time origin
+    // The latest contact's taps (gain, delay in samples, one-pole coefficient), handed to the body.
     int   tapCount = 0;
     int   tapDelay[8] {};
     float tapGain[8] {}, tapCoef[8] {};
@@ -279,7 +301,6 @@ private:
     alignas (32) float accL[kChunk][kLanes] {};
     alignas (32) float accR[kChunk][kLanes] {};
     alignas (32) float chunkForce[kChunk] {}, chunkDiff[kChunk] {}, chunkCrack[kChunk] {}, chunkStep[kChunk] {};
-    alignas (32) float chunkRumble[kChunk] {};
     alignas (32) float monoL[kChunk] {}, monoR[kChunk] {};
 
     // State
@@ -293,16 +314,18 @@ private:
     float outputGain = 1.0f;
     float distanceFraction = 0.0f, strikeDistance = 0.0f;
     float timeSinceStrike = 0.0f;
+    float windAge = 0.0f; // s since the voice's first strike (the wind bend's onset)
     float glideDepth = 0.0f;
-    float currentRatio = 1.0f;
-    float swellGain = 1.0f, swellTarget = 1.0f, swellStep = 0.0f;
-    float lastCentre = -1.0f, lastEmphasis = -1.0f, lastTilt = 0.0f;
-    float hissAmp = 0.0f;
+    float currentRatio = 1.0f, currentBend = 1.0f, currentGlide = 1.0f; // total = bend x glide
+    float lastCentre = -1.0f, lastEmphasis = -1.0f, lastTilt = 0.0f, lastDarken = 0.0f;
+    int   weightAge = 0;    // control ticks since the weights were last renormalised
+    float rainKick = 0.0f;  // fused rain: kick of a typical drop (cents), from the latest control tick
+    bool  detuning = false; // fused rain: some mode carries a detune
     float character = 0.0f; // I (0) .. II (1) of the latest strike
     float stereoWidth = 0.7f, panL = 0.70710678f, panR = 0.70710678f;
     float attackGain = 1.0f, attackCoef = 1.0f; // II's soft onset
     // Open-loop reference envelope of the strike (captured after contact, decays at the string's
-    // slowest rate). Rain rides on this, never on the live energy, so it cannot sustain itself.
+    // slowest rate): what fused rain chooses its strings by, never the live energy.
     float referenceEnergy = 0.0f, referenceDecay = 0.0f;
     float strikeEnergy = 0.0f; // expected energy of the latest strike, until the contact has delivered it
 
@@ -311,7 +334,7 @@ private:
     float lfoValue = 0.0f;
 
     // Irregular swells t_k, width tau_k, height a_k: r(t) = sum a_k (u/tau_k) e^(1 - u/tau_k), u = t - t_k.
-    // The rumble aftertouch's envelope m(t) = min(r(t), 1.2).
+    // The rumble modulation's envelope m(t) = min(r(t), 1.2).
     struct SwellTrain
     {
         static constexpr int kMaxSwells = 5;
@@ -356,40 +379,21 @@ private:
             return t;
         }
     };
-    float windSwell = 1.0f;
-
-    // The rumble aftertouch: a force on the string, f_r = A m(t) sum_g b_g cos(W_g t + phi_g): thunder's
-    // low-frequency rumble (spectrum |HP1|^2 |LP2|^2) at the string's own clusters g below 400 Hz, where alone
-    // a string answers a force, each with a random phase from its own generator (voice seed x strike count
-    // x key, so no other random sequence moves). By superposition it runs as a small bank beside the main
-    // one: the driven modes' rumble states start at zero, step with the main bank's poles (wind pitch,
-    // damper, pole correction) and output coefficients, and are added into the main states when the force
-    // ends. Only modes within 40 dB of the most strongly driven one get a lane. So the extra cost is only
-    // for the driven modes while the rumble lasts, and with the rumble off the main bank is exactly what it was.
-    static constexpr int kMaxRumbleModes = 128;   // 16 lane groups
-    static constexpr int kMaxRumbleTones = 32;
-    struct Rumble
+    // Thunder's rumble modulation (below middle C): adds no sound. During each swell m(t) the pitch sags
+    // kRumbleSagCents x D x m cents and every mode's weight is darkened by exp(kRumbleDarken x D x m x
+    // thunderShape_i), then renormalised to the open-loop level; the damper fades it out in ~50 ms.
+    // Its own generator (voice seed x strike count x key), so no other random sequence moves.
+    struct Thunder
     {
         bool  on = false;
-        int   count = 0, lastCount = 0;           // driven modes (lanes past count are idle)
-        int   top = 0;                            // the main bank keeps modes [0, top) while the rumble runs
-        int   sample = 0, endSample = 0;          // samples since the strike; when the force stops
-        float endSeconds = 0.0f;
-        float amp = 0.0f, envelope = 0.0f;        // A; m(t) at the end of the latest chunk
-        int   tones = 0, toneTop = 0;             // tones; rounded up to whole lane groups (idle: b = 0)
-        alignas (32) float toneRe[kMaxRumbleTones] {};     // e^(j (W t + phi))
-        alignas (32) float toneIm[kMaxRumbleTones] {};
-        alignas (32) float toneStepRe[kMaxRumbleTones] {}; // e^(j W)
-        alignas (32) float toneStepIm[kMaxRumbleTones] {};
-        alignas (32) float toneAmp[kMaxRumbleTones] {};    // b_g
+        float depth = 0.0f;            // D = mix x (0.6 + 0.4 d) x w
+        float endSeconds = 0.0f;       // the swell train's end, s after the strike
+        float time = 0.0f;             // s since the strike
+        float fade = 1.0f;             // 1, falling to 0 after the damper
+        float current = 0.0f;          // D m(t) x fade at the latest control tick
         SwellTrain swells;
         Rng rng { 0x5EEDu };
-        int index[kMaxRumbleModes] {};
-        alignas (32) float re[kMaxRumbleModes] {}; // state per unit drive s' (the mode's rumble state is D s')
-        alignas (32) float im[kMaxRumbleModes] {};
-        alignas (32) float dr[kMaxRumbleModes] {}; // drive D = dII + dI (0 in idle lanes)
-        alignas (32) float di[kMaxRumbleModes] {};
-    } rumble;
+    } thunder;
     uint32_t voiceSeed = 0, strikeCount = 0;
 
     // II's soundboard knock that accompanies the strike (heard directly, panned with the key).

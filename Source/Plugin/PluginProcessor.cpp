@@ -24,7 +24,7 @@ void PetrichorAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBl
 
 double PetrichorAudioProcessor::getTailLengthSeconds() const
 {
-    // The measured bass strings' aftersound rings for half a minute; the rumble decay (reserved for the rumble aftertouch) on top.
+    // The measured bass strings' aftersound rings for half a minute; the rumble's swell time scale on top.
     return 30.0 + (double) apvts.getRawParameterValue ("rumble_decay")->load();
 }
 

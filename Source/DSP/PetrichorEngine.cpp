@@ -32,7 +32,7 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     body.setStereoWidth (params.stereoWidth);
 
     sympathetic.prepare (sampleRate);
-    for (auto* b : { &voiceLeft, &voiceRight, &bodyLeft, &bodyRight, &pianoMono, &pianoLeft, &pianoRight, &patterLeft, &patterRight })
+    for (auto* b : { &voiceLeft, &voiceRight, &bodyLeft, &bodyRight, &pianoMono, &pianoLeft, &pianoRight })
         b->assign (kControlBlock, 0.0f);
 
     pianoFollow = PianoFollow{};
@@ -63,7 +63,7 @@ StrikeSettings PetrichorEngine::makeStrikeSettings() const noexcept
     s.absorption     = params.airAbsorption;
     s.crackLevel     = params.crackLevel;
     s.multipath      = 0.67f * params.crackLevel; // the hammer's soft re-contacts belong to the strike
-    s.rumbleLevel    = params.rumbleMix;          // rumble aftertouch below C4: -38 + 24 x mix dB under the note
+    s.rumbleLevel    = params.rumbleMix;          // rumble modulation below C4 (pitch sag, darkening): its depth
     s.rumbleSeconds  = params.rumbleDecayS;       // its swell train's time scale T (s)
     s.character      = params.character;
     s.stereoWidth    = params.stereoWidth;
@@ -264,7 +264,7 @@ void PetrichorEngine::controlTick (float dt) noexcept
     vw.fuse   = fuseAmount (params.windBlend);
     vw.pitch  = params.windPitch;
     vw.timbre = params.windTimbre;
-    const float rainHiss = rain.getFusedHiss();
+    const float rainKick = rain.getFusedKickCents();
 
     const StrikeSettings strikeSettings = makeStrikeSettings();
 
@@ -284,39 +284,34 @@ void PetrichorEngine::controlTick (float dt) noexcept
         if (slot.voice.isActive())
         {
             slot.voice.setStereoWidth (params.stereoWidth);
-            slot.voice.controlTick (ws, vw, rainHiss, dt);
+            slot.voice.controlTick (ws, vw, rainKick, dt);
         }
     }
 }
 
 void PetrichorEngine::landDrops() noexcept
 {
-    // Fused rain: each drop lands on a ringing string, more often on the louder ones.
-    const float gain = rain.getFusedDropGain();
-    if (gain <= 0.0f)
+    // Fused rain: every ringing string feels each drop, as a detune kick on the partials in the drop's
+    // impact band (PianoVoice::rainDrop), each string with its own sign, so the shimmer's depth does not
+    // depend on how many notes sound. On standing water (puddles) a drop entrains a bubble whose Minnaert
+    // tone glides upward: with the overlay's bubble odds (surface x 0.45 for drops over 1 mm, x 0.1 below)
+    // the kick goes sharp; otherwise its sign is random. The kicks add no energy to the strings.
+    if (! (rain.getFusedKickCents() > 0.0f) || numDropEvents <= 0)
         return;
 
-    float total = 0.0f;
-    for (const auto& slot : voices)
-        if (slot.voice.isActive() && ! slot.voice.isStealing())
-            total += std::sqrt (slot.voice.getEnergy());
-    if (total <= 0.0f)
-        return;
-
+    const float surface = clampf (params.rainSurface, 0.0f, 1.0f);
     const DropEvent* events = rain.getEvents();
     for (int e = 0; e < numDropEvents; ++e)
     {
-        float pick = dropRng.uniform() * total;
+        const float strength = RainTexture::fusedDropStrength (events[e].amount);
+        const float bubbleOdds = surface * (events[e].diameter > 1.0f ? 0.45f : 0.1f);
         for (auto& slot : voices)
         {
             if (! slot.voice.isActive() || slot.voice.isStealing())
                 continue;
-            pick -= std::sqrt (slot.voice.getEnergy());
-            if (pick <= 0.0f)
-            {
-                slot.voice.rainDrop (RainTexture::fusedDropStrength (events[e].amount) * gain, events[e].centreHz);
-                break;
-            }
+            const bool bubble = dropRng.uniform() < bubbleOdds;
+            const float sign = (bubble || dropRng.uniform() < 0.5f) ? 1.0f : -1.0f;
+            slot.voice.rainDrop (sign * strength, events[e].centreHz);
         }
     }
 }
@@ -374,9 +369,8 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
         pianoMono[(size_t) i] = 0.5f * (pianoLeft[(size_t) i] + pianoRight[(size_t) i]);
     sympathetic.process (pianoMono.data(), pianoLeft.data(), pianoRight.data(), n);
 
-    // Rain overlay goes straight to the mix; its patter modulates the piano when fused.
-    rain.render (left, right, patterLeft.data(), patterRight.data(), n);
-    const float patterDepth = rain.getPatterDepth();
+    // Rain overlay goes straight to the mix (fused rain lives inside the voices, as detune kicks).
+    rain.render (left, right, n);
 
     for (int i = 0; i < n; ++i)
     {
@@ -389,8 +383,8 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
         followEnergy += (double) mono * mono;
         followSlopeEnergy += (double) slope * slope;
 
-        left[i]  += pl * clampf (1.0f + patterDepth * patterLeft[(size_t) i], 0.3f, 1.7f);
-        right[i] += pr * clampf (1.0f + patterDepth * patterRight[(size_t) i], 0.3f, 1.7f);
+        left[i]  += pl;
+        right[i] += pr;
     }
     followSamples += n;
 
