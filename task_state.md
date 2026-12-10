@@ -227,6 +227,23 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   Follow" rises with each note) still make the tail louder at defaults (by design, not the note); referenceEnergy
   has no reader (B16 cleanup); rain kicks against the unbent K modes cost A6 v120 -0.66 dB in its first frame at max.
 
+- B6 round 2 (Opus 5.5 high, main tree). Causes found: (1) the layers' onsets (the gate's 1 % crossing) sit 1-17 ms
+  before the hammer's strike, so S and G, fitted from 20 ms / 5 ms and extrapolated back, rang at full level before
+  the strike (fix: time-domain LS over K's first 50 ms, td_weight 4, and build-up companions for the 16 strongest G
+  poles); (2) G "junk": gate gains compounded across body and joint stages, up to +91 dB in unscored treble cells
+  (fix: one-sided excess term for unscored cells, joint refit on plain LS amplitudes, excess_hold 3). Also fixed:
+  strike_hash ignored G amplitudes, so round 1's post-joint strike pass never ran. v2 room split (room2.py) done.
+  Director verified on the final model: gate8 (Python) attack 1.70 early 1.93 late 6.03 partials 0.59 spread 0.2
+  (round 1: 1.86/1.89/6.04/0.56/0.2); piano cells (v2) attack 1.65 early 1.36 late 1.25 (pass line 2.0; room cells
+  5.61/5.07/10.92); first 50 ms 16/16 within 1.5 dB (worst 1.16; round 1 9/16); budgets 0 over, G 1024 poles (965/59)
+  max T60 23.97 s; blob 2.15 MB audit PASS, verify 0.005 dB, layout identical. Installed; engine clean build 0
+  warnings, 1547 checks 0 failures; engine null vs Python worst -57.0 dB, Piano II -123.6..-127.6 dB; engine gate
+  attack 1.74 early 1.93 late 5.89 partials 0.59 spread 0.2.
+  Verdict: pass. Carried: A7 piano cells attack 2.7-3.2 / early 3.1-3.9 (limit 2.5; the shared G pole set cannot
+  follow A7's decay, three attempts; next lever a treble pole-register pass) -> listen in the A/B, revisit in B12 if
+  audible; the 30 x 16 piano-cell scan (diag2 --keys all --layers all) not yet run (needs ~5 h of 2 cores; run when
+  B11 is done); option to move KEYS onsets to the strike times (changes engine timing) not taken.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
