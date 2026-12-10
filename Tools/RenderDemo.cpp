@@ -1,11 +1,12 @@
 // Offline renderer: plays scripted performances through the engine and writes WAV files.
 //   PetrichorRender <output-dir>            render the demo pieces
 //   PetrichorRender --calibrate [I/II] [step] print per-key loudness at a fixed velocity (0 = I, 1 = II), every step keys
-//   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character] [resonance] [width] [settled]   one bare
-//                                           note, for measurement: factory defaults with the weather off (wind, rain,
-//                                           crack, air absorption, rumble = 0), stereo width as given (default: the
+//   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character] [resonance] [width] [settled] [masterDb]
+//                                           one bare note, for measurement: factory defaults with the weather off (wind,
+//                                           rain, crack, air absorption, rumble = 0), stereo width as given (default: the
 //                                           factory 0.7); settled = 1 starts the engine at these settings instead of
-//                                           gliding from the factory master level (-2 dB) over the first ~50 ms (null tests)
+//                                           gliding from the factory master level (-2 dB) over the first ~50 ms (null
+//                                           tests); masterDb (default 0) leaves headroom under the master's soft knee
 //   PetrichorRender --model-gain            prints Piano I's global gain (dB) from the model's recording units
 //   PetrichorRender --events <events.txt> <seconds> <out.wav> [character]   a short passage with the same bare settings as
 //                                           --note; one event per line `time_s key velocity duration_s` (# comments allowed),
@@ -410,13 +411,13 @@ void calibrate (float character, int step)
 // no weather, no crack, no air absorption; the stereo width as given (the factory default: Piano I's
 // recorded image); sympathetic strings off unless asked for.
 int renderBareNote (int key, int velocity, double seconds, float character, float resonance, float width,
-                    bool settled, const std::string& path)
+                    bool settled, float masterDb, const std::string& path)
 {
     PetrichorEngine e;
     EngineParams p;
     p.windSpeedMs = 0.0f; p.windAir = 0.0f; p.rainLevel = 0.0f; p.rumbleMix = 0.0f;
     p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = resonance; p.stereoWidth = width;
-    p.masterDb = 0.0f; p.character = character;
+    p.masterDb = masterDb; p.character = character;
     if (settled)
         e.setParams (p); // prepare() then starts its smoothed gains at these settings
     e.prepare (kSampleRate, 256);
@@ -483,7 +484,8 @@ int main (int argc, char** argv)
                                argc > 6 ? (float) std::atof (argv[6]) : 0.0f,
                                argc > 7 ? (float) std::atof (argv[7]) : 0.0f,
                                argc > 8 ? (float) std::atof (argv[8]) : EngineParams{}.stereoWidth,
-                               argc > 9 && std::atoi (argv[9]) != 0, argv[5]);
+                               argc > 9 && std::atoi (argv[9]) != 0,
+                               argc > 10 ? (float) std::atof (argv[10]) : 0.0f, argv[5]);
     if (arg == "--model-gain")
     {
         std::printf ("%.6f\n", (double) PianoVoice::modelGainDb());

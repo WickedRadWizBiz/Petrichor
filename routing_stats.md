@@ -10,3 +10,4 @@
 | B7 blob v2 + C++ loader | code, normal, script | Sonnet 5.5 medium | Sonnet 5.5 medium | 1 | director found a web-build defect (try/catch) and fixed it |
 | B8 stereo string voice | code, large, script | Opus 5.5 high | Opus 5.5 high | 1 | director re-ran null test, tests, gate identity, latency |
 | B4 treble + late tail analysis | code, large, script | Opus 5.5 high | Opus 5.5 high | 1 | director re-ran checks; engine integration found 2 failures (separate fix round) |
+| B10 rumble aftertouch (+ B4xB8 integration) | code, large, script | Opus 5.5 high | Opus 5.5 high | 2 | director verified; round 2 for key scaling (user intent) |

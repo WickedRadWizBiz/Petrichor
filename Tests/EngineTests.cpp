@@ -443,7 +443,7 @@ void testThunderRumbleIsAftertouch()
 {
     std::printf ("Thunder: the rumble aftertouch - below C4 only, through the string's own modes, under the note\n");
     CHECK (PianoVoice::rumbleKeyGain (60) == 0.0f && PianoVoice::rumbleKeyGain (96) == 0.0f, "nothing from middle C up");
-    CHECK (PianoVoice::rumbleKeyGain (21) == 1.0f && PianoVoice::rumbleKeyGain (59) > 0.7f, "a gentle lean toward A0");
+    CHECK (PianoVoice::rumbleKeyGain (21) == 1.0f && PianoVoice::rumbleKeyGain (59) < 0.01f, "it grows toward A0, with thunder's register");
 
     // Default parameters with the weather off; "rumble" is a render minus the same render at rumble_mix 0
     // (identical seeds: the rumble draws from its own generator).
@@ -473,44 +473,75 @@ void testThunderRumbleIsAftertouch()
     };
     auto db = [] (double ratio) { return 10.0 * std::log10 (std::max (ratio, 1.0e-30)); };
 
-    // 1, 3, 4, 5: the low strings.
-    constexpr size_t kWin = 4800;          // 100 ms
+    // The rumble against the note in 100 ms windows (while the note is within 60 dB of its loudest): the
+    // largest ratio (the window where the rumble comes closest to the note) and the rumble's total energy.
+    constexpr size_t kWin = 4800; // 100 ms
+    struct Closest { double worst, loudestRatio, energy; };
+    auto closest = [] (const std::vector<float>& off, const std::vector<float>& on) {
+        double noteMax = 0.0;
+        for (size_t w = 0; w + kWin <= off.size(); w += kWin)
+            noteMax = std::max (noteMax, energy (off, w, w + kWin));
+        Closest c { 0.0, 0.0, 0.0 };
+        double loudest = 0.0;
+        for (size_t w = 0; w + kWin <= off.size(); w += kWin)
+        {
+            double en = 0.0, er = 0.0;
+            for (size_t i = w; i < w + kWin; ++i)
+            {
+                const double d = (double) on[i] - off[i];
+                en += (double) off[i] * off[i];
+                er += d * d;
+            }
+            c.energy += er;
+            if (en < 1.0e-6 * noteMax)
+                continue;
+            c.worst = std::max (c.worst, er / en);
+            if (er > loudest) { loudest = er; c.loudestRatio = er / en; }
+        }
+        return c;
+    };
+
+    // 1a: every key below middle C, V 40/80/120: the rumble stays >= 20 dB under the note in every window.
+    // 1b: present at A0 and E1 (within 36 dB of the note where it comes closest).
+    // 1c: its level against the note (V 80) falls toward middle C, with thunder's register.
+    const int vels[3] = { 40, 80, 120 };
+    double sweepWorst = 0.0;
+    int sweepWorstKey = 0, sweepWorstVel = 0;
+    const int ladder[7] = { 21, 28, 33, 40, 45, 52, 57 };
+    double ladderDb[7] = {};
+    for (int key = 21; key < 60; ++key)
+        for (int vel : vels)
+        {
+            const auto off = renderNote (key, vel, 0.0f, 3.5f, 8.0);
+            const auto half = renderNote (key, vel, 0.5f, 3.5f, 8.0);
+            const auto c = closest (off, half);
+            CHECK (db (c.worst) <= -20.0, "key %d V%d: rumble %.1f dB under the note at most", key, vel, -db (c.worst));
+            if (c.worst > sweepWorst) { sweepWorst = c.worst; sweepWorstKey = key; sweepWorstVel = vel; }
+            if (key == 21 || key == 28)
+                CHECK (db (c.worst) >= -36.0, "key %d V%d: rumble present (%.1f dB under the note at its closest)", key, vel, -db (c.worst));
+            for (int k = 0; k < 7; ++k)
+                if (key == ladder[k] && vel == 80) ladderDb[k] = db (c.worst);
+        }
+    bool falling = true;
+    for (int k = 1; k < 7; ++k) falling &= ladderDb[k] < ladderDb[k - 1];
+    CHECK (falling, "rumble against the note falls toward middle C");
+    std::printf ("  keys 21-59 at V 40/80/120: the rumble comes closest to the note at key %d V%d, %.1f dB under it\n",
+                 sweepWorstKey, sweepWorstVel, -db (sweepWorst));
+    std::printf ("  V80, rumble against the note where closest:");
+    for (int k = 0; k < 7; ++k) std::printf (" %d %.1f dB%s", ladder[k], ladderDb[k], k < 6 ? "," : "\n");
+
+    // 3, 4, 5 on A0, A1, A2, A3.
     constexpr size_t kFft = (size_t) 1 << 18; // 5.5 s: bins of 0.18 Hz, finer than 3 % of A0
     const int lowKeys[4] = { 21, 33, 45, 57 };
-    const int vels[3] = { 40, 80, 120 };
     for (int key : lowKeys)
         for (int vel : vels)
         {
             const auto off = renderNote (key, vel, 0.0f, 3.5f, 8.0);
             const auto half = renderNote (key, vel, 0.5f, 3.5f, 8.0);
             const auto full = renderNote (key, vel, 1.0f, 3.5f, 8.0);
-
-            // 1: in every 100 ms window (while the note is within 60 dB of its loudest) the rumble stays
-            // >= 20 dB under the note, and where it is loudest against the note it is within 36 dB of it.
-            double noteMax = 0.0;
-            for (size_t w = 0; w + kWin <= off.size(); w += kWin)
-                noteMax = std::max (noteMax, energy (off, w, w + kWin));
-            double worst = 0.0, worstFull = 0.0, loudest = 0.0, loudestRatio = 0.0, eHalf = 0.0, eFull = 0.0;
-            for (size_t w = 0; w + kWin <= off.size(); w += kWin)
-            {
-                double en = 0.0, eh = 0.0, ef = 0.0;
-                for (size_t i = w; i < w + kWin; ++i)
-                {
-                    en += (double) off[i] * off[i];
-                    const double dh = (double) half[i] - off[i], df = (double) full[i] - off[i];
-                    eh += dh * dh;
-                    ef += df * df;
-                }
-                eHalf += eh;
-                eFull += ef;
-                if (en < 1.0e-6 * noteMax)
-                    continue;
-                worst = std::max (worst, eh / en);
-                worstFull = std::max (worstFull, ef / en);
-                if (eh > loudest) { loudest = eh; loudestRatio = eh / en; }
-            }
-            CHECK (db (worst) <= -20.0, "key %d V%d: rumble %.1f dB under the note at most", key, vel, -db (worst));
-            CHECK (db (worst) >= -36.0, "key %d V%d: rumble present (%.1f dB under the note at its closest)", key, vel, -db (worst));
+            const auto c = closest (off, half), c1 = closest (off, full);
+            const double worst = c.worst, worstFull = c1.worst, loudestRatio = c.loudestRatio;
+            const double eHalf = c.energy, eFull = c1.energy;
 
             // 5: mix 1 is 6-16 dB above mix 0.5 and still >= 10 dB under the note.
             const double step = db (eFull / std::max (eHalf, 1.0e-30));
@@ -874,8 +905,11 @@ void testThunderIsTheHammer()
     CHECK (softSpan > 2.0f * hardSpan && softSpan > 1.5f * drySpan, "a distant strike rolls through several contacts");
     CHECK (dryPeaks == 1, "multipath off: one contact");
 
-    // No separate thunder sound: with the strings removed (crack only, absorbing distance huge),
-    // what reaches the output is the strings' response, so a crack-only strike stays pitched.
+    // No separate thunder sound: a fortissimo strike with the crack at full is heard only through the
+    // string, so its spectrum lies on the string's own modes. "On" means within 0.5 % (at least 2.5 bins)
+    // of a mode frequency of the voice that plays it: real stiff-string partials leave the harmonic grid
+    // (A4's 13th sits at 13.66 f1), so the modes, not harmonics, are the reference. The windows must cover
+    // only a small part of the spectrum, or anything would pass.
     PetrichorEngine e;
     e.prepare (kFs, 512);
     EngineParams p = dryParams();
@@ -884,20 +918,41 @@ void testThunderIsTheHammer()
     std::vector<float> l, r;
     render (e, 0.5, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (69, 127); });
     const auto m = mono (l, r);
+    std::vector<double> modes;
+    {
+        PianoVoice v;
+        v.prepare (kFs, 1);
+        StrikeSettings st;
+        st.a4Hz = p.tuningA4Hz;
+        st.unisonCents = p.unisonCents;
+        st.character = p.character;
+        v.strike (69, 1.0f, st);
+        for (int i = 0; i < v.getNumActiveModes(); ++i)
+            if (v.getModeHz (i) > 0.0f) modes.push_back (v.getModeHz (i));
+    }
     const size_t n = 8192;
     const auto mag = magnitudeSpectrum (m, 0, n);
-    double onPartials = 0.0, total = 0.0;
+    double onModes = 0.0, onHarmonics = 0.0, total = 0.0, covered = 0.0, bins = 0.0;
     for (size_t i = 1; i < mag.size(); ++i)
     {
         const double f = (double) i * kFs / (double) n;
-        const double harmonic = f / 440.0;
         const double p2 = mag[i] * mag[i];
         total += p2;
-        if (f > 300.0 && std::abs (harmonic - std::round (harmonic)) < 0.04 * std::max (1.0, std::round (harmonic) * 0.5))
-            onPartials += p2;
+        if (f <= 300.0)
+            continue;
+        bool near = false;
+        for (double mf : modes) near |= std::abs (f - mf) <= std::max (0.005 * mf, 2.5 * kFs / (double) n);
+        const double harmonic = f / 440.0;
+        onModes += near ? p2 : 0.0;
+        onHarmonics += std::abs (harmonic - std::round (harmonic)) < 0.04 * std::max (1.0, std::round (harmonic) * 0.5) ? p2 : 0.0;
+        covered += near ? 1.0 : 0.0;
+        bins += 1.0;
     }
-    std::printf ("  crack energy on string partials: %.1f %%\n", 100.0 * onPartials / total);
-    CHECK (onPartials / total > 0.8, "the crack is heard through the string, not beside it");
+    std::printf ("  crack energy on the string's %zu modes: %.1f %% (their windows cover %.1f %% of the spectrum); "
+                 "on the harmonic grid: %.1f %%\n", modes.size(), 100.0 * onModes / total, 100.0 * covered / bins,
+                 100.0 * onHarmonics / total);
+    CHECK (onModes / total > 0.95, "the crack is heard through the string, not beside it");
+    CHECK (covered / bins < 0.25, "the mode windows are narrow enough to tell (%.1f %% of the spectrum)", 100.0 * covered / bins);
 }
 
 void testWindFuse()

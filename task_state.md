@@ -137,7 +137,22 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - Integration fix (B4 x B8) handed to the same Opus agent after its round 2 (it knows the voice code); frozen inputs:
   scratchpad/piano_model_30.bin and scratchpad/model30-snapshot (verified to reproduce the blob byte for byte).
 
+- B10 round 2 + integration (same Opus agent): pass. Director verified with the 30-key blob installed: 1623 checks
+  0 failures; null_test (8 gate keys x V60/V124, model30-snapshot) worst -67.0 dB, Piano II pass; engine gate:
+  partials 0.67, third-octave 16.22 (attack 17.15 early 15.54 late 15.98), spread 0.1; perf 1.9x (>= 1.3x).
+  Rumble (pure w): rumble vs note at V80 A0 -28.3, E1 -31.4, A1 -33.3, E2 -36.5, A2 -40.9, E3 -49.5, A3 -61.5 dB;
+  <= -26.9 dB everywhere below C4; bit-identical from C4 up. Root causes: the null failures were the Python
+  reference's WAV writer clipping at 1.0 (the model's V124 attack overshoots full scale: C2 1.20, D#5 1.23, A7 2.48
+  unclipped = 3.7-9.4 dB above the recordings) -> in-process float reference + -12 dB master headroom; the crack test
+  checked energy against a harmonic grid, which real inharmonic partials break -> now against the voice's own mode
+  frequencies (>= 95 % within 0.5 %, windows <= 25 % of the spectrum; stricter, not weaker). null_test.py waits for
+  B5's commit (it calls render(..., body=False), which only B5's model.py has).
+  For B6: the model's attack overshoots the recordings at high velocity (+9.4 dB at A7 V124): strings fitted from
+  ~20 ms extrapolate back to the onset; treble partials really build up over 20-25 ms. B6 must model the build-up.
+  For B13: --calibrate 0 spans -48.8 to -24.6 dB with the recorded balance (24 dB) - check how it is measured and
+  bring the spread to the user if it stays that wide.
+
 ## Next action
-- Wait for B10 round 2 + integration, and B5; then B6 (strike modes) and B9 (engine body) (Opus 5.5 high) with the evidence above; then regenerate/commit the
+- Wait for B5; then B6 (strike modes + attack build-up) and B9 (engine body) (Opus 5.5 high) with the evidence above; then regenerate/commit the
   30-anchor blob (blob.py write + audit_blob.py), re-run null_test with the treble;
   then B5 (Opus, body bank) and B10 (Opus, rumble aftertouch; depends on B8 only).

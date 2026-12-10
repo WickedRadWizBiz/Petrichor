@@ -45,7 +45,7 @@ export const PARAMS = [
   { id: "air_absorption", name: "Air Absorption", short: "Air Abs.", unit: "", min: 0, max: 1, def: 0.35, centre: 0, group: "thunder",
     desc: "How strongly distance darkens the strike: every partial's excitation is weighted by e^(−α(f)·x), α ∝ f²." },
   { id: "rumble_mix", name: "Rumble", short: "Rumble", unit: "", min: 0, max: 1, def: 0.5, centre: 0, group: "thunder",
-    desc: "Thunder's rumble pressing on the low strings after the strike, like an aftertouch on the hammer: below middle C, a few low swells heard only through the string's own partials, 26–30 dB under the note at 0.5 (14–18 dB at 1, off at 0)." },
+    desc: "Thunder's rumble pressing on the low strings after the strike, like an aftertouch on the hammer: below middle C, a few low swells heard only through the string's own partials, strongest at A0 (26–30 dB under the note at 0.5, 14–18 dB at 1, off at 0) and fading toward middle C." },
   { id: "rumble_decay", name: "Rumble Decay", short: "Decay", unit: "s", min: 0.5, max: 12, def: 3.5, centre: 4, group: "thunder",
     desc: "How long the rumble keeps pressing on the low strings; distant (soft) strikes roll longer. Releasing the key (without the pedal) stops it." },
 
