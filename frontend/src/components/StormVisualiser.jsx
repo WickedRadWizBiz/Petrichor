@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { getParamValue, getTelemetry, subscribeTelemetry, useParam, useTelemetry } from "../juce";
-import { StormScene, SOUND_TIME_COMPRESSION } from "../storm/scene";
+import { StormScene } from "../storm/scene";
 import { N0, terminalVelocity, marshallPalmerLambda } from "../storm/atmos";
-import { SPEED_OF_SOUND, clamp, formatDistance, noteName } from "../params";
+import { clamp, formatDistance, noteName } from "../params";
 
 function readParams() {
   return {
@@ -26,45 +26,22 @@ function prefersReducedMotion() {
 //==============================================================================
 // Overlays
 
-function BoltIcon({ className }) {
-  return (
-    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
-      <path d="M9.6 1 3.8 9h3.6L6.2 15l6-8.2H8.6L9.6 1Z" fill="#f3e188" />
-    </svg>
-  );
-}
-
 function StrikeCard({ strike }) {
   if (!strike) {
     return (
       <div className="overlay-card text-mist-400">
-        <div className="eyebrow mb-1 flex items-center gap-1.5">
-          <BoltIcon className="h-3 w-3 opacity-60" /> Waiting for a strike
-        </div>
+        <div className="eyebrow mb-1">Last note</div>
         <div className="text-[0.66rem] leading-snug">Play the keys below. Velocity sets the distance.</div>
       </div>
     );
   }
-  const delay = strike.distance / SPEED_OF_SOUND;
-  const closeness = clamp(1 - strike.distance / Math.max(strike.maxDistance, 1), 0, 1);
   return (
-    <div className="overlay-card" key={strike.n} data-testid="strike-card">
-      <div className="eyebrow mb-1 flex items-center gap-1.5 !text-bolt-400">
-        <BoltIcon className="h-3 w-3" /> Strike {strike.n}
-      </div>
+    <div className="overlay-card" data-testid="strike-card">
+      <div className="eyebrow mb-1">Last note</div>
       <div className="flex items-baseline gap-2 whitespace-nowrap">
-        <span className="font-display text-[1.25rem] font-semibold leading-none text-mist-100">{noteName(strike.key)}</span>
+        <span className="font-display text-[1.1rem] font-semibold leading-none text-mist-100">{noteName(strike.key)}</span>
         <span className="num text-[0.7rem] text-mist-300">V {Math.round(strike.velocity)}</span>
-      </div>
-      <div className="num mt-1 whitespace-nowrap text-[0.66rem] text-mist-300">
-        {formatDistance(strike.distance)} &middot; thunder +{delay.toFixed(1)} s
-      </div>
-      <div className="mt-1.5 h-[3px] w-full overflow-hidden rounded-full bg-mist-600/30">
-        <div className="h-full rounded-full bg-bolt-400" style={{ width: `${Math.max(3, closeness * 100)}%` }} />
-      </div>
-      <div className="mt-0.5 flex justify-between text-[0.55rem] uppercase tracking-[0.12em] text-mist-500">
-        <span>far</span>
-        <span>overhead</span>
+        <span className="num text-[0.66rem] text-mist-400">{formatDistance(strike.distance)}</span>
       </div>
     </div>
   );
@@ -167,8 +144,6 @@ function Overlays({ strike }) {
         <DropSpectrum t={t} baseRate={rain.value} />
       </div>
       <div className="pointer-events-none absolute bottom-[0.8rem] right-[0.8rem] max-w-[46%] text-right text-[0.6rem] leading-snug text-mist-500">
-        <span className="text-bolt-400/80">&#9675;</span> thunder wavefront, sound shown {SOUND_TIME_COMPRESSION}&times; faster
-        <br />
         gust sheets: fBm, H = 1/3 (Kolmogorov)
       </div>
     </>
@@ -218,7 +193,6 @@ export default function StormVisualiser() {
           distance: t.lastStrikeDistance,
           maxDistance: getParamValue("storm_distance"),
         };
-        if (!document.hidden) scene.strike(info);
         setStrike({ ...info, n: ++strikeN });
       }
     });

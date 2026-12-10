@@ -1,0 +1,28 @@
+# Task state — Piano I resynthesis, thunder, lightning (work-intake job)
+
+## Objective
+Piano I fully synthesized yet indistinguishable from the Salamander C5 recordings; thunder only shapes the
+first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
+
+## User decisions
+- 2026-12-10: Piano I fully synthesized — no sample playback; reference = Salamander Grand Piano V3 recordings.
+- 2026-12-10: Thunder = the first hit (thunder-like strike) + a rumble "aftertouch" on the hammer; not overbearing by default.
+- 2026-12-10: Lightning "can be random though it should be off in the distance and striking the ground up front".
+- 2026-12-10: Brief approved (done = blind A/B page + 1/3-oct <= 2 dB, partial envelopes <= 1.5 dB, tests 0 failures,
+  thunder rumble >= 20 dB under the note at defaults, C4+ hear only the strike); process files committed with the work.
+
+## Classes (logged before round 1)
+- R1 research (methods, sources): non-code, normal, check judgment. Generator Sonnet 5.5 medium, judge Opus 5.5 medium.
+- U1 lightning visuals: code, normal, check visual. Builder Sonnet 5.5 medium, judge Opus 5.5 medium.
+- P1 plan (Piano I resynthesis + thunder): planner P4 Fable 5.2 high (open problem: "indistinguishable" synthesis).
+- B* build items: from the plan.
+
+## Environment notes
+- No ~/.claude/agents files and no Codex: generic subagents with models set per call (effort not settable); final
+  second opinion = Opus 5.5 high instead of Codex.
+
+## Done
+- Audit measurements (see research/audit-2026-12-10.md).
+
+## Next action
+- R1 and U1 running; then P4 plan.

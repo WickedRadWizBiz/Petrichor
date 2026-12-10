@@ -1,8 +1,8 @@
 // Canvas storm: Marshall-Palmer rain streaks advected by gusty wind, fBm gust sheets,
-// lightning whose brightness follows strike distance and time-compressed thunder wavefronts.
+// and occasional distant lightning that strikes the far ground.
 
 import { fbm1, fbm3 } from "./noise";
-import { C_SOUND, D_MAX, D_MIN, marshallPalmerLambda, sampleDiameter, terminalVelocity } from "./atmos";
+import { D_MAX, D_MIN, marshallPalmerLambda, sampleDiameter, terminalVelocity } from "./atmos";
 import { clamp, LOWEST_KEY, HIGHEST_KEY } from "../params";
 
 const smoothstep = (a, b, x) => {
@@ -10,9 +10,6 @@ const smoothstep = (a, b, x) => {
   return t * t * (3 - 2 * t);
 };
 const lerp = (a, b, t) => a + (b - a) * t;
-
-/** Thunder travels at 343 m/s; the picture runs it this many times faster so you can follow it. */
-export const SOUND_TIME_COMPRESSION = 5;
 
 const EXPOSURE = 0.045; // s of motion blur per streak
 const STREAK_BUCKETS = 6;
@@ -45,7 +42,9 @@ export class StormScene {
     this.seeded = false;
 
     this.splashes = [];
-    this.strikes = [];
+    this.bolts = [];
+    this.rng = mulberry32((Date.now() ^ (Math.random() * 4294967296)) >>> 0);
+    this.boltWait = 3 + this.rng() * 8;
 
     // Smoothed telemetry.
     this.U = 0;
@@ -65,8 +64,6 @@ export class StormScene {
 
     this.bgCanvas = bgCanvas;
     this.puddleCanvas = document.createElement("canvas");
-    this.flashLevel = 0;
-    this.rumbleGlow = 0;
   }
 
   get horizonY() {
@@ -182,59 +179,30 @@ export class StormScene {
 
   //==========================================================================
 
-  /** Called when telemetry reports a new strike. */
-  strike({ key, velocity, distance, maxDistance }) {
+  /** Spawns one distant bolt: small, dim, from the cloud base to the ground line near the horizon. */
+  spawnBolt() {
     const { W, H } = this;
     if (W <= 0 || H <= 0) return;
-    const closeness = clamp(1 - distance / Math.max(maxDistance, 1), 0, 1);
-    const keyPos = clamp((key - LOWEST_KEY) / (HIGHEST_KEY - LOWEST_KEY), 0, 1);
-    const x = W * (0.07 + 0.86 * keyPos) + (Math.random() - 0.5) * W * 0.03;
+    const r = this.rng;
     const hy = this.horizonY;
-    const groundY = lerp(hy + 2, H - 6, Math.pow(closeness, 1.3));
-    const topY = lerp(hy - H * 0.28, -H * 0.05, closeness);
-
-    // Return strokes: a main flash and up to three re-strikes down the same channel.
+    const x = W * (0.08 + 0.84 * r());
+    const groundY = hy + 1 + r() * H * 0.025;
+    const topY = hy - H * (0.2 + 0.1 * r());
+    const dim = 0.4 + 0.3 * r(); // distance dimming
     const strokes = [{ t: 0, a: 1 }];
     let tt = 0;
-    const extra = (Math.random() < 0.7 ? 1 : 0) + (Math.random() < 0.35 + 0.3 * closeness ? 1 : 0);
+    const extra = (r() < 0.7 ? 1 : 0) + (r() < 0.35 ? 1 : 0);
     for (let i = 0; i < extra; i++) {
-      tt += 0.05 + Math.random() * 0.09;
-      strokes.push({ t: tt, a: 0.45 + Math.random() * 0.5 });
+      tt += 0.05 + r() * 0.09;
+      strokes.push({ t: tt, a: 0.45 + r() * 0.5 });
     }
-
-    const visible = smoothstep(0.18, 0.55, closeness);
-    const bolt = visible > 0.01 ? makeBolt(x, topY, x + (Math.random() - 0.5) * W * 0.06, groundY, closeness) : null;
-
-    const delay = distance / C_SOUND / SOUND_TIME_COMPRESSION;
-    const listenerX = W / 2;
-    const listenerY = H + 12;
-    const reach = Math.hypot(listenerX - x, (listenerY - groundY) / 0.32);
-
-    this.strikes.push({
-      t0: this.t,
-      x,
-      groundY,
-      topY,
-      closeness,
-      velocity,
-      distance,
-      strokes,
-      bolt,
-      visible,
-      delay,
-      reach,
-      rings: 2 + Math.round(3 * (1 - closeness)),
-      life: Math.max(2.5, delay + 2.2 + 1.8 * (1 - closeness)),
-    });
-    if (this.strikes.length > 8) this.strikes.shift();
+    const bolt = makeBolt(x, topY, x + (r() - 0.5) * W * 0.03, groundY, r);
+    this.bolts.push({ t0: this.t, x, groundY, topY, dim, strokes, bolt, life: 1.6 });
+    if (this.bolts.length > 3) this.bolts.shift();
   }
 
-  /** Flash envelope of a strike at age `age` (s). */
+  /** Flash envelope of a bolt at age `age` (s). */
   envelope(s, age, decay) {
-    if (this.reducedMotion) {
-      // No flicker: a slow, gentle swell.
-      return age < 0 ? 0 : smoothstep(0, 0.5, age) * Math.exp(-age / 1.5) * 0.35;
-    }
     let e = 0;
     for (const st of s.strokes) {
       const a = age - st.t;
@@ -272,18 +240,16 @@ export class StormScene {
     this.updateRain(dt, params);
     this.updateSplashes(dt);
 
-    // Expire strikes.
-    this.strikes = this.strikes.filter((s) => this.t - s.t0 < s.life);
-    let flash = 0;
-    let rumble = 0;
-    for (const s of this.strikes) {
-      const age = this.t - s.t0;
-      flash = Math.max(flash, this.envelope(s, age, 0.05) * (0.25 + 0.75 * s.closeness));
-      const after = age - s.delay;
-      if (after > 0) rumble = Math.max(rumble, (0.35 + 0.65 * s.closeness) * Math.exp(-after / (0.3 + 0.12 * params.rumbleDecay)));
+    // Ambient lightning: random, seeded, more frequent in strong wind. None under reduced motion.
+    this.bolts = this.bolts.filter((b) => this.t - b.t0 < b.life);
+    if (!this.reducedMotion) {
+      const windy = smoothstep(3, 14, this.U);
+      this.boltWait -= dt * (1 + 1.5 * windy);
+      if (this.boltWait <= 0) {
+        this.spawnBolt();
+        this.boltWait = 6 + this.rng() * 14;
+      }
     }
-    this.flashLevel = flash;
-    this.rumbleGlow = rumble * (0.4 + 0.6 * params.rumbleMix);
   }
 
   updateField(dt, params) {
@@ -450,8 +416,6 @@ export class StormScene {
     this.drawRain(ctx);
     this.drawBolts(ctx);
     this.drawGround(ctx);
-    this.drawRings(ctx);
-    this.drawSkyFlash(ctx);
   }
 
   /** Writes the gust field into the low-resolution mist canvas (stretched by CSS). */
@@ -459,7 +423,6 @@ export class StormScene {
     const { gw, gh, field, mistImage, H } = this;
     if (!mistImage) return;
     const data = mistImage.data;
-    const flash = this.flashLevel;
     const turbulence = clamp(this.gustAmount ?? 0.4, 0, 1);
     // Gust sheets need wind to exist and rain to be seen.
     const windy = smoothstep(0.5, 7, this.U);
@@ -476,13 +439,12 @@ export class StormScene {
         const sheet = smoothstep(0.06, 0.42, w) * sheetAmt * aboveGround;
         const cloud = cloudBase * (0.45 + 0.55 * smoothstep(-0.35, 0.35, w));
 
-        // Mist is pale and cool; clouds are ink-blue; lightning lights both from within.
-        const lit = flash * (0.55 + 0.45 * cloudBase);
+        // Mist is pale and cool; clouds are ink-blue.
         const mix = sheet / (sheet + cloud + 1e-3);
-        const r = lerp(lerp(28, 120, mix), 215, lit);
-        const g = lerp(lerp(42, 158, mix), 222, lit);
-        const b = lerp(lerp(64, 182, mix), 245, lit);
-        const a = clamp(sheet * 0.34 + cloud * (0.55 + 0.6 * lit), 0, 0.95);
+        const r = lerp(28, 120, mix);
+        const g = lerp(42, 158, mix);
+        const b = lerp(64, 182, mix);
+        const a = clamp(sheet * 0.34 + cloud * 0.55, 0, 0.95);
         const p = o * 4;
         data[p] = r;
         data[p + 1] = g;
@@ -497,7 +459,6 @@ export class StormScene {
     const n = this.count;
     if (!n) return;
     const { px, py, vx, vy, pd, pz } = this;
-    const flash = this.flashLevel;
     ctx.lineCap = "round";
     ctx.globalCompositeOperation = "lighter";
 
@@ -520,8 +481,8 @@ export class StormScene {
       }
       if (!any) continue;
       ctx.lineWidth = 0.55 + dRep * 0.42;
-      const alpha = clamp(0.15 + dRep * 0.08, 0.12, 0.46) * (1 + 1.4 * flash);
-      ctx.strokeStyle = `rgba(${Math.round(lerp(150, 235, flash))},${Math.round(lerp(205, 240, flash))},${Math.round(lerp(232, 255, flash))},${alpha.toFixed(3)})`;
+      const alpha = clamp(0.15 + dRep * 0.08, 0.12, 0.46) * 1;
+      ctx.strokeStyle = `rgba(150,205,232,${alpha.toFixed(3)})`;
       ctx.stroke();
     }
     ctx.globalCompositeOperation = "source-over";
@@ -530,18 +491,6 @@ export class StormScene {
   drawGround(ctx) {
     const { W, H } = this;
     const hy = this.horizonY;
-    const flash = this.flashLevel;
-
-    // Puddles glint under lightning.
-    if (flash > 0.02) {
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalAlpha = Math.min(1, 0.9 * flash);
-      ctx.globalCompositeOperation = "lighter";
-      ctx.drawImage(this.puddleCanvas, 0, 0);
-      ctx.restore();
-      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    }
 
     // Splash crowns / puddle rings.
     if (this.splashes.length) {
@@ -559,54 +508,33 @@ export class StormScene {
           ctx.ellipse(s.x, s.y, rx, rx * 0.3, 0, 0, Math.PI * 2);
         }
         if (!any) continue;
-        const a = [0.38, 0.22, 0.09][bucket] * (1 + flash);
+        const a = [0.38, 0.22, 0.09][bucket];
         ctx.strokeStyle = `rgba(170,215,235,${a.toFixed(3)})`;
         ctx.stroke();
       }
       ctx.globalCompositeOperation = "source-over";
     }
 
-    // Wet-ground reflection of the sky flash.
-    if (flash > 0.01) {
-      const grd = ctx.createLinearGradient(0, hy, 0, H);
-      grd.addColorStop(0, `rgba(200,215,245,${(0.18 * flash).toFixed(3)})`);
-      grd.addColorStop(1, "rgba(200,215,245,0)");
-      ctx.globalCompositeOperation = "lighter";
-      ctx.fillStyle = grd;
-      ctx.fillRect(0, hy, W, H - hy);
-      ctx.globalCompositeOperation = "source-over";
-    }
-
-    // Thunder arriving: the ground hums warm along the bottom edge.
-    if (this.rumbleGlow > 0.01) {
-      const grd = ctx.createLinearGradient(0, H, 0, H - H * 0.22);
-      grd.addColorStop(0, `rgba(212,163,115,${(0.22 * this.rumbleGlow).toFixed(3)})`);
-      grd.addColorStop(1, "rgba(212,163,115,0)");
-      ctx.fillStyle = grd;
-      ctx.fillRect(0, H - H * 0.22, W, H * 0.22);
-    }
   }
 
+  /** Faint glow behind the ridge where a distant bolt lights the cloud base. */
   drawHorizonGlows(ctx) {
     const { W, H } = this;
-    const hy = this.horizonY;
     ctx.globalCompositeOperation = "lighter";
-    for (const s of this.strikes) {
-      const age = this.t - s.t0;
-      const e = this.envelope(s, age, lerp(0.2, 0.07, s.closeness));
-      if (e < 0.005) continue;
-      // Distant strikes light the horizon from behind the ridge; near ones glow higher up.
-      const cy = lerp(hy - H * 0.03, hy - H * 0.35, s.closeness);
-      const r = W * lerp(0.16, 0.42, s.closeness);
-      const a = e * lerp(0.42, 0.4, s.closeness);
+    for (const s of this.bolts) {
+      const e = this.envelope(s, this.t - s.t0, 0.12) * s.dim;
+      if (e < 0.01) continue;
+      const cy = s.groundY - H * 0.07;
+      const r = W * 0.07;
+      const a = e * 0.22;
       const grd = ctx.createRadialGradient(s.x, cy, 0, s.x, cy, r);
       grd.addColorStop(0, `rgba(251,241,181,${a.toFixed(3)})`);
-      grd.addColorStop(0.4, `rgba(190,200,240,${(a * 0.35).toFixed(3)})`);
+      grd.addColorStop(0.5, `rgba(190,200,240,${(a * 0.3).toFixed(3)})`);
       grd.addColorStop(1, "rgba(150,170,230,0)");
       ctx.fillStyle = grd;
       ctx.save();
       ctx.translate(s.x, cy);
-      ctx.scale(1, 0.55);
+      ctx.scale(1, 0.8);
       ctx.translate(-s.x, -cy);
       ctx.fillRect(s.x - r, cy - r, 2 * r, 2 * r);
       ctx.restore();
@@ -614,102 +542,59 @@ export class StormScene {
     ctx.globalCompositeOperation = "source-over";
   }
 
+  /** Thin, dim bolts that reach the ground line, with a small glow where they land. */
   drawBolts(ctx) {
-    if (this.reducedMotion) return;
+    if (this.reducedMotion || !this.bolts.length) return;
     ctx.globalCompositeOperation = "lighter";
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
-    for (const s of this.strikes) {
-      if (!s.bolt) continue;
-      const age = this.t - s.t0;
-      const e = this.envelope(s, age, 0.085);
-      const a = e * s.visible;
+    for (const s of this.bolts) {
+      const a = this.envelope(s, this.t - s.t0, 0.085) * s.dim;
       if (a < 0.01) continue;
-      const width = lerp(0.8, 2.4, s.closeness);
       for (const branch of s.bolt) {
         const ba = a * branch.alpha;
         const pts = branch.points;
         ctx.beginPath();
         ctx.moveTo(pts[0], pts[1]);
         for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
-        ctx.strokeStyle = `rgba(243,225,136,${(0.10 * ba).toFixed(3)})`;
-        ctx.lineWidth = width * branch.width * 7;
+        ctx.strokeStyle = `rgba(243,225,136,${(0.12 * ba).toFixed(3)})`;
+        ctx.lineWidth = branch.width * 4;
         ctx.stroke();
-        ctx.strokeStyle = `rgba(251,241,181,${(0.32 * ba).toFixed(3)})`;
-        ctx.lineWidth = width * branch.width * 2.6;
-        ctx.stroke();
-        ctx.strokeStyle = `rgba(255,253,240,${(0.95 * ba).toFixed(3)})`;
-        ctx.lineWidth = width * branch.width;
+        ctx.strokeStyle = `rgba(255,253,240,${(0.9 * ba).toFixed(3)})`;
+        ctx.lineWidth = branch.width * 1.1;
         ctx.stroke();
       }
+      // Local ground glow at the strike point.
+      const gr = 14 + 8 * a;
+      const grd = ctx.createRadialGradient(s.x, s.groundY, 0, s.x, s.groundY, gr);
+      grd.addColorStop(0, `rgba(251,241,181,${(0.55 * a).toFixed(3)})`);
+      grd.addColorStop(1, "rgba(251,241,181,0)");
+      ctx.fillStyle = grd;
+      ctx.save();
+      ctx.translate(s.x, s.groundY);
+      ctx.scale(1, 0.3);
+      ctx.translate(-s.x, -s.groundY);
+      ctx.fillRect(s.x - gr, s.groundY - gr, 2 * gr, 2 * gr);
+      ctx.restore();
     }
     ctx.globalCompositeOperation = "source-over";
   }
+}
 
-  drawRings(ctx) {
-    const { H } = this;
-    ctx.lineWidth = 1;
-    for (const s of this.strikes) {
-      const age = this.t - s.t0;
-      if (age < 0) continue;
-      const speed = s.reach / Math.max(s.delay, 0.05); // px/s on the ground plane
-      const fadeIn = this.reducedMotion ? 1 : smoothstep(0, 0.06, age);
-
-      // The wavefront in transit (thin) and, behind it, multipath echoes (the rolling rumble).
-      for (let k = 0; k < s.rings; k++) {
-        const lag = k * lerp(0.14, 0.32, 1 - s.closeness);
-        const a0 = age - lag;
-        if (a0 <= 0) continue;
-        const rx = speed * a0;
-        const fade = Math.exp(-a0 / (0.7 + 1.6 * (1 - s.closeness) + s.delay * 0.6));
-        const alpha = fadeIn * fade * (k === 0 ? 0.42 : 0.22 / k) * (0.55 + 0.45 * s.closeness);
-        if (alpha < 0.01 || rx > s.reach * 2.4) continue;
-        const arrived = a0 >= s.delay;
-        ctx.strokeStyle = arrived
-          ? `rgba(212,163,115,${clamp(alpha, 0, 1).toFixed(3)})`
-          : `rgba(243,225,136,${clamp(alpha * 0.8, 0, 1).toFixed(3)})`;
-        ctx.lineWidth = arrived ? 1.4 : 1;
-        ctx.beginPath();
-        ctx.ellipse(s.x, s.groundY, rx, rx * 0.32, 0, Math.PI, Math.PI * 2);
-        ctx.stroke();
-        // Lower half drawn fainter (ground in front of the strike).
-        ctx.globalAlpha = 0.45;
-        ctx.beginPath();
-        ctx.ellipse(s.x, s.groundY, rx, Math.min(rx * 0.32, H), 0, 0, Math.PI);
-        ctx.stroke();
-        ctx.globalAlpha = 1;
-      }
-
-      // Ground point marker.
-      const mark = Math.exp(-age / 1.2) * (0.3 + 0.7 * s.closeness);
-      if (mark > 0.02) {
-        ctx.fillStyle = `rgba(251,241,181,${(0.8 * mark).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.ellipse(s.x, s.groundY, 2.2 + 3 * s.closeness, 0.9 + 1.2 * s.closeness, 0, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-  }
-
-  drawSkyFlash(ctx) {
-    if (this.reducedMotion) return;
-    let a = 0;
-    for (const s of this.strikes) {
-      const e = this.envelope(s, this.t - s.t0, 0.04);
-      a = Math.max(a, e * 0.42 * Math.pow(s.closeness, 1.6));
-    }
-    if (a < 0.004) return;
-    ctx.globalCompositeOperation = "lighter";
-    ctx.fillStyle = `rgba(205,215,250,${a.toFixed(3)})`;
-    ctx.fillRect(0, 0, this.W, this.H);
-    ctx.globalCompositeOperation = "source-over";
-  }
+function mulberry32(a) {
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 //==============================================================================
 // Lightning channel: midpoint displacement with a few side branches.
 
-function displace(x0, y0, x1, y1, roughness, iterations) {
+function displace(x0, y0, x1, y1, roughness, iterations, rnd) {
   let pts = [x0, y0, x1, y1];
   let amp = Math.hypot(x1 - x0, y1 - y0) * roughness;
   for (let it = 0; it < iterations; it++) {
@@ -722,7 +607,7 @@ function displace(x0, y0, x1, y1, roughness, iterations) {
       const len = Math.hypot(bx - ax, by - ay) || 1;
       const nx = -(by - ay) / len;
       const ny = (bx - ax) / len;
-      const off = (Math.random() - 0.5) * 2 * amp;
+      const off = (rnd() - 0.5) * 2 * amp;
       next.push((ax + bx) / 2 + nx * off, (ay + by) / 2 + ny * off, bx, by);
     }
     pts = next;
@@ -731,22 +616,22 @@ function displace(x0, y0, x1, y1, roughness, iterations) {
   return pts;
 }
 
-function makeBolt(x0, y0, x1, y1, closeness) {
-  const main = displace(x0, y0, x1, y1, 0.16, 7);
+function makeBolt(x0, y0, x1, y1, rnd) {
+  const main = displace(x0, y0, x1, y1, 0.16, 6, rnd);
   const branches = [{ points: main, alpha: 1, width: 1 }];
   const length = Math.hypot(x1 - x0, y1 - y0);
-  const count = 2 + Math.floor(Math.random() * (2 + 3 * closeness));
+  const count = 2 + Math.floor(rnd() * 3);
   const segs = main.length / 2;
   for (let b = 0; b < count; b++) {
-    const idx = Math.floor(segs * (0.1 + 0.6 * Math.random()));
+    const idx = Math.floor(segs * (0.1 + 0.6 * rnd()));
     const sx = main[idx * 2];
     const sy = main[idx * 2 + 1];
-    const side = Math.random() < 0.5 ? -1 : 1;
-    const ang = Math.PI / 2 + side * (0.35 + Math.random() * 0.6);
-    const len = length * (0.12 + Math.random() * 0.22);
+    const side = rnd() < 0.5 ? -1 : 1;
+    const ang = Math.PI / 2 + side * (0.35 + rnd() * 0.6);
+    const len = length * (0.12 + rnd() * 0.22);
     const ex = sx + Math.cos(ang) * len;
     const ey = sy + Math.sin(ang) * len;
-    branches.push({ points: displace(sx, sy, ex, ey, 0.22, 5), alpha: 0.35 + Math.random() * 0.3, width: 0.55 });
+    branches.push({ points: displace(sx, sy, ex, ey, 0.22, 4, rnd), alpha: 0.35 + rnd() * 0.3, width: 0.55 });
   }
   return branches;
 }

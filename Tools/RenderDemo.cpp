@@ -1,6 +1,7 @@
 // Offline renderer: plays scripted performances through the engine and writes WAV files.
 //   PetrichorRender <output-dir>            render the demo pieces
 //   PetrichorRender --calibrate [I/II] [step] print per-key loudness at a fixed velocity (0 = I, 1 = II), every step keys
+//   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character]   one bare note, for measurement
 
 #include <algorithm>
 #include <cstdio>
@@ -396,9 +397,31 @@ void calibrate (float character, int step)
 
 } // namespace
 
+// One bare note for measurement against the recordings (Tools/hybrid/compare_to_recordings.py):
+// no weather, no crack, no air absorption, no thunder roll, no sympathetic strings, no key pan.
+int renderBareNote (int key, int velocity, double seconds, float character, const std::string& path)
+{
+    PetrichorEngine e;
+    e.prepare (kSampleRate, 256);
+    EngineParams p;
+    p.windSpeedMs = 0.0f; p.windAir = 0.0f; p.rainLevel = 0.0f; p.rumbleMix = 0.0f;
+    p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = 0.0f; p.stereoWidth = 0.0f;
+    p.masterDb = 0.0f; p.character = character;
+    e.setParams (p);
+    e.noteOn (key, velocity);
+    const size_t n = (size_t) (seconds * kSampleRate);
+    std::vector<float> left (n), right (n);
+    for (size_t pos = 0; pos < n; pos += 64)
+        e.process (left.data() + pos, right.data() + pos, (int) std::min<size_t> (64, n - pos));
+    return tools::writeWav24 (path, left, right, kSampleRate) ? 0 : 1;
+}
+
 int main (int argc, char** argv)
 {
     const std::string arg = argc > 1 ? argv[1] : ".";
+    if (arg == "--note" && argc >= 6)
+        return renderBareNote (std::atoi (argv[2]), std::atoi (argv[3]), std::atof (argv[4]),
+                               argc > 6 ? (float) std::atof (argv[6]) : 0.0f, argv[5]);
     if (arg == "--calibrate")
     {
         calibrate (argc > 2 ? (float) std::atof (argv[2]) : 0.0f, argc > 3 ? std::atoi (argv[3]) : 3);
