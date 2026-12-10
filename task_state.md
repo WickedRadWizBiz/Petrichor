@@ -128,7 +128,16 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - B5 started (Opus 5.5 high; code, large, script): body bank analysis, Python only (blob written to scratch, not to
   Source/, while B10 builds).
 
+- B10 round 1 (Opus 5.5 high): checks pass per the builder; director verified 1233 checks 0 failures, null_test PASS
+  vs the matching 19-key snapshot (-63.3 dB), perf 2.2x. Accepted departures: per-partial tones (random phase,
+  HP1/LP2-shaped) instead of white noise (noise scattered the open-loop level by ~16 dB strike to strike); only modes
+  within 40 dB of the strongest. Rejected: key gain 0.75 + 0.25w (nearly flat A0-B3) - the user asked for influence
+  that grows toward the lowest keys; the plan's check 1 wrongly demanded presence at A3. Round 2: pure w, check 1
+  revised (<= -20 dB below C4; present at A0/E1; monotone fall from A0 to A3).
+- Integration fix (B4 x B8) handed to the same Opus agent after its round 2 (it knows the voice code); frozen inputs:
+  scratchpad/piano_model_30.bin and scratchpad/model30-snapshot (verified to reproduce the blob byte for byte).
+
 ## Next action
-- Wait for B10 and B5; then fix round "B4xB8 integration" (Opus 5.5 high) with the evidence above; then regenerate/commit the
+- Wait for B10 round 2 + integration, and B5; then B6 (strike modes) and B9 (engine body) (Opus 5.5 high) with the evidence above; then regenerate/commit the
   30-anchor blob (blob.py write + audit_blob.py), re-run null_test with the treble;
   then B5 (Opus, body bank) and B10 (Opus, rumble aftertouch; depends on B8 only).

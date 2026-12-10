@@ -45,9 +45,9 @@ export const PARAMS = [
   { id: "air_absorption", name: "Air Absorption", short: "Air Abs.", unit: "", min: 0, max: 1, def: 0.35, centre: 0, group: "thunder",
     desc: "How strongly distance darkens the strike: every partial's excitation is weighted by e^(−α(f)·x), α ∝ f²." },
   { id: "rumble_mix", name: "Rumble", short: "Rumble", unit: "", min: 0, max: 1, def: 0.5, centre: 0, group: "thunder",
-    desc: "The thunder rolling through the low strings: below middle C, growing toward A0, a few swells darken the note toward thunder's register and lower it by a few cents, with a soft body rumble. Colour, not volume." },
+    desc: "Thunder's rumble pressing on the low strings after the strike, like an aftertouch on the hammer: below middle C, a few low swells heard only through the string's own partials, 26–30 dB under the note at 0.5 (14–18 dB at 1, off at 0)." },
   { id: "rumble_decay", name: "Rumble Decay", short: "Decay", unit: "s", min: 0.5, max: 12, def: 3.5, centre: 4, group: "thunder",
-    desc: "How long the thunder rolls through the low strings; distant (soft) strikes roll longer." },
+    desc: "How long the rumble keeps pressing on the low strings; distant (soft) strikes roll longer. Releasing the key (without the pedal) stops it." },
 
   // Wind
   { id: "wind_speed", name: "Wind Speed", short: "Speed", unit: "m/s", min: 0, max: 30, def: 8, centre: 8, group: "wind",
@@ -90,7 +90,7 @@ export const PARAM_BY_ID = Object.fromEntries(PARAMS.map((p) => [p.id, p]));
 export const GROUPS = [
   { id: "thunder", title: "Thunder", accent: "bolt", cols: 3,
     caption: "Always fused: the hammer strike is the lightning",
-    long: "Velocity is distance, x ∝ (127 − V): hard hits are a bright overhead crack, soft hits arrive darker. Below middle C the thunder then rolls through the low strings, a few swells that darken and slightly lower the note, deepest toward A0, with a soft body rumble: colour, not volume." },
+    long: "Velocity is distance, x ∝ (127 − V): hard hits are a bright overhead crack, soft hits arrive darker. Below middle C the thunder's rumble then presses on the string for a few seconds, a low aftertouch heard only through the string's own partials, well under the note." },
   { id: "wind", title: "Wind", accent: "mist", cols: 3,
     caption: "Fused notes bend like wind pitch, f ∝ U",
     long: "Overlay: hear the wind itself. Fuse: Kolmogorov turbulence bends each note's pitch and timbre the way wind bends a whistle; each key moves at its Strouhal rate f = St U / L, low keys slowly, high keys fast." },
