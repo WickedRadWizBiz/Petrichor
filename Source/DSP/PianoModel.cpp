@@ -638,8 +638,9 @@ std::complex<float> PianoModel::strikeAmplitudeAt (int a, int i, const StrikeBle
 bool PianoModel::parseRels (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept
 {
     // blob.py RELS: u32 K; if K > 0: u8 first, u8 first undamped, u8 E, u8 0, f32 split, volume, release veltrack,
-    // note veltrack, age dB/s, start step (s), staircase step (s), f32 extras [E]; K x 16-byte key records; the atoms
-    // (12 bytes) and local modes (18 bytes) of every key in key order.
+    // note veltrack, age dB/s, start step (s), f32 extras [E]; K x 16-byte key records (the last u16 is the source
+    // recording's length in ms, for audit_blob); the atoms (12 bytes) and local modes (18 bytes) of every key in key
+    // order.
     Reader r { p, n };
     const std::uint32_t K = r.u32();
     if (! r.ok)
@@ -658,14 +659,13 @@ bool PianoModel::parseRels (const std::uint8_t* p, std::size_t n, std::size_t at
     x.rule.noteVeltrack = r.f32();
     x.rule.ageDbPerSecond = r.f32();
     x.step = (double) r.f32();
-    x.stair = (double) r.f32();
     if (! r.ok || K > (std::uint32_t) kMaxRelKeys || x.firstKey + x.keys > kMaxRelKeys || x.extras > kMaxExtras
         || x.firstUndamped < x.firstKey || ! (x.split > 0.0f && x.split < 1.0e5f)
         || ! (std::isfinite (x.rule.volumeDb) && std::abs (x.rule.volumeDb) < 200.0f)
         || ! (x.rule.releaseVeltrack >= 0.0f && x.rule.releaseVeltrack < 1.0f)
         || ! (x.rule.noteVeltrack >= 0.0f && x.rule.noteVeltrack < 1.0f)
         || ! (x.rule.ageDbPerSecond >= 0.0f && x.rule.ageDbPerSecond < 1000.0f)
-        || ! (x.step > 0.0 && x.step < 1.0) || ! (x.stair > 0.0 && x.stair < 1.0))
+        || ! (x.step > 0.0 && x.step < 1.0))
         return false;
     for (int e = 0; e < x.extras; ++e)
     {
@@ -694,11 +694,14 @@ bool PianoModel::parseRels (const std::uint8_t* p, std::size_t n, std::size_t at
     for (int k = 0; k < x.keys; ++k)
     {
         x.atomAt[k] = pos;
+        int lastStart = 0;
         for (int i = 0; i < x.atoms[k]; ++i, pos += kRelAtomRecord)
         {
-            const int pole = (int) bytes[pos] | ((int) bytes[pos + 1] << 8);
-            if (pole >= glob.poles || (int) bytes[pos + 3] > x.extras)
+            // PianoBody walks a key's atoms in start order.
+            const int pole = (int) bytes[pos] | ((int) bytes[pos + 1] << 8), start = (int) bytes[pos + 2];
+            if (pole >= glob.poles || (int) bytes[pos + 3] > x.extras || start < lastStart)
                 return false;
+            lastStart = start;
         }
     }
     for (int k = 0; k < x.keys; ++k)
@@ -717,8 +720,8 @@ bool PianoModel::parseRels (const std::uint8_t* p, std::size_t n, std::size_t at
 
 bool PianoModel::parsePedl (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept
 {
-    // blob.py PEDL: u32 T; if T > 0: f32 start step (s), T x (u8 kind, u8 variant, u16 modes, f32 volume dB), then
-    // every table's modes (18 bytes, RELS's local-mode record) in table order.
+    // blob.py PEDL: u32 T; if T > 0: f32 start step (s), T x (u8 kind, u8 variant, u16 modes, f32 volume dB, f32 source
+    // seconds, for audit_blob), then every table's modes (18 bytes, RELS's local-mode record) in table order.
     Reader r { p, n };
     const std::uint32_t T = r.u32();
     if (! r.ok)
@@ -737,8 +740,9 @@ bool PianoModel::parsePedl (const std::uint8_t* p, std::size_t n, std::size_t at
         x.variant[t] = (int) r.u8();
         x.modes[t] = (int) r.u16();
         x.volumeDb[t] = r.f32();
+        const float seconds = r.f32();
         if (! r.ok || (x.kind[t] != kPedalDown && x.kind[t] != kPedalUp) || (std::size_t) x.modes[t] > kMaxModesPerAnchor
-            || ! (std::isfinite (x.volumeDb[t]) && std::abs (x.volumeDb[t]) < 200.0f))
+            || ! (std::isfinite (x.volumeDb[t]) && std::abs (x.volumeDb[t]) < 200.0f) || ! (seconds >= 0.0f && seconds < 1.0e4f))
             return false;
         total += (std::size_t) x.modes[t];
     }

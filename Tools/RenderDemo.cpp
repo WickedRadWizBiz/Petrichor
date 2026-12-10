@@ -14,10 +14,11 @@
 //                                           note-on at time_s, note-off duration_s later, both sample-accurate
 //                                           (used by Tools/abtest for the blind A/B page); a line `pedal time_s 1|0`
 //                                           presses or lifts the sustain pedal at time_s
-//   PetrichorRender --body-release <key> <seconds> <out.wav>   Piano I's release noise for <key> alone (PianoBody,
+//   PetrichorRender --body-release <key> <seconds> <out.wav> [gain]   Piano I's release noise for <key> alone (PianoBody,
 //                                           gain 1: recording units, as recorded in rel<n>), starting at sample 0
-//   PetrichorRender --body-pedal <table> <seconds> <out.wav>   PEDL table <table> alone (recording units), from sample 0
-//                                           (both for Tools/hybrid/compare_release.py)
+//   PetrichorRender --body-pedal <table> <seconds> <out.wav> [gain]   PEDL table <table> alone (recording units), from
+//                                           sample 0 (both for Tools/hybrid/compare_release.py; a gain under 1 keeps a
+//                                           synthesis that peaks over full scale out of the WAV's clip)
 // --note and --events read switches from the environment, the same as Tools/hybrid/render_model.py's:
 //   PETRICHOR_BODY=off    without Piano I's body bank (class G)      PETRICHOR_STRIKE=off   without its strike modes (K)
 //   PETRICHOR_RELEASE=off without Piano I's release noise            PETRICHOR_PEDAL=off    without its pedal sound
@@ -427,19 +428,19 @@ void applyClassSwitches (PetrichorEngine& e)
 }
 
 /** Piano I's release noise of one key (table >= 0: a PEDL table instead) through PianoBody alone, at gain 1. */
-int renderBodyNoise (int key, int table, double seconds, const std::string& path)
+int renderBodyNoise (int key, int table, double seconds, const std::string& path, float gain)
 {
     PianoBody body;
     body.prepare (kSampleRate);
     body.setStereoWidth (EngineParams{}.stereoWidth);
     if (table >= 0)
-        body.pedal (table, 1.0f);
+        body.pedal (table, gain);
     else
     {
         BodyRelease r;
         r.valid = true;
         r.key = key;
-        r.gain = 1.0f;
+        r.gain = gain;
         body.release (r);
     }
     const size_t n = (size_t) (seconds * kSampleRate);
@@ -551,9 +552,9 @@ int main (int argc, char** argv)
         return 0;
     }
     if (arg == "--body-release" && argc >= 5)
-        return renderBodyNoise (std::atoi (argv[2]), -1, std::atof (argv[3]), argv[4]);
+        return renderBodyNoise (std::atoi (argv[2]), -1, std::atof (argv[3]), argv[4], argc > 5 ? (float) std::atof (argv[5]) : 1.0f);
     if (arg == "--body-pedal" && argc >= 5)
-        return renderBodyNoise (0, std::atoi (argv[2]), std::atof (argv[3]), argv[4]);
+        return renderBodyNoise (0, std::atoi (argv[2]), std::atof (argv[3]), argv[4], argc > 5 ? (float) std::atof (argv[5]) : 1.0f);
     if (arg == "--events" && argc >= 5)
         return renderBareEvents (argv[2], std::atof (argv[3]), argc > 5 ? (float) std::atof (argv[5]) : 0.0f, argv[4]);
     if (arg == "--calibrate")

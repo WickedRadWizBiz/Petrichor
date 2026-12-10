@@ -81,24 +81,18 @@ void PianoBody::prepare (double sampleRate)
         v->assign ((size_t) kPoolSlots, 0.0f);
     kStart.assign ((size_t) kPoolSlots, -1);
     kTag.assign ((size_t) kPoolSlots, 0);
-    staged.assign ((size_t) std::max ({ 1, pm.maxStrikeModes() * BodyStrike::kMaxTaps, pm.maxReleaseLocals(), pm.maxPedalModes() }),
+    staged.assign ((size_t) std::max ({ 1, pm.maxStrikeModes() * BodyStrike::kMaxTaps,
+                                        pm.maxReleaseLocals() + pm.maxReleaseAtoms(), pm.maxPedalModes() }),
                    Staged{});
     rankEnergy.assign ((size_t) kPoolSlots + staged.size(), 0.0f);
     rankIndex.assign (rankEnergy.size(), 0);
     dropped.assign (rankEnergy.size(), 0);
 
-    // Class R: the release noise's grid (its stair step; atom starts are whole multiples of it) and, per
-    // release slot, room for every atom of the largest key table.
+    // Class R: the bank slot of each GLOB pole and the release noise's start grid.
     slotOfPole.assign ((size_t) std::max (0, pm.bodyPoles()), -1);
     for (int i = 0; i < numPoles; ++i)
         slotOfPole[(size_t) poleIndex[(size_t) i]] = i;
-    stairSamples = std::max (1, (int) std::lround (pm.releaseStair() * fs));
-    stepStairs = std::max (1, (int) std::lround (pm.releaseStep() / std::max (pm.releaseStair(), 1.0e-9)));
-    atomCapacity = pm.hasRelease() ? pm.maxReleaseAtoms() : 0;
-    const size_t stairs = (size_t) kMaxReleases * (size_t) atomCapacity;
-    stairSlot.assign (stairs, 0);
-    for (auto* v : { &stairLr, &stairLi, &stairRr, &stairRi, &stairMr, &stairMi, &stairRm1 })
-        v->assign (stairs, 0.0f);
+    releaseStepSamples = std::max (1, (int) std::lround (pm.releaseStep() * fs));
 
     clear();
 }
@@ -316,10 +310,11 @@ void PianoBody::release (const BodyRelease& r) noexcept
     if (! r.valid || ! playRelease || ! (r.gain > 0.0f) || ! pm.hasRelease())
         return;
     const double dist = (double) std::max (r.absorbingDistance, 0.0f);
-    const int stepSamples = stairSamples * stepStairs;
+    const int stepSamples = releaseStepSamples;
 
-    // Local modes: into the pool at once, each with its own start.
-    int count = 0;
+    // Local modes and the atoms with an extra decay: into the pool at once, each with its own start (an atom with
+    // an extra decay rings on its pole's frequency at the pole's decay + its extra, as its own mode).
+    int count = 0, plain = 0;
     for (int i = 0, n = pm.releaseLocalCount (r.key); i < n; ++i)
     {
         const auto m = pm.releaseLocal (r.key, i);
@@ -328,11 +323,27 @@ void PianoBody::release (const BodyRelease& r) noexcept
         const float att = (float) ((double) r.gain * std::exp (-(double) atmos::absorptionCoefficient (m.freq) * dist));
         stage (count, (double) m.decay, kTwoPiD * (double) m.freq, m.amp[0] * att, m.amp[1] * att, m.startSteps * stepSamples);
     }
+    const int atoms = pm.releaseAtomCount (r.key);
+    for (int i = 0; i < atoms; ++i)
+    {
+        const auto a = pm.releaseAtom (r.key, i);
+        const int g = a.pole >= 0 && a.pole < (int) slotOfPole.size() ? slotOfPole[(size_t) a.pole] : -1;
+        if (g < 0)
+            continue;
+        if (! (a.extra > 0.0f))
+        {
+            ++plain;
+            continue;
+        }
+        const float att = (float) ((double) r.gain * std::exp (-(double) gAlpha[(size_t) g] * dist));
+        stage (count, gSigma[(size_t) g] + (double) a.extra, gOmega[(size_t) g], a.amp[0] * att, a.amp[1] * att,
+               a.startSteps * stepSamples);
+    }
     admitStaged (count);
 
-    // Atoms on the bank's poles: a release slot (the oldest gives way when every slot is busy).
-    const int atoms = std::min (pm.releaseAtomCount (r.key), atomCapacity);
-    if (atoms <= 0 || numPoles == 0)
+    // The other atoms join their poles' states at their starts: a release slot (the oldest gives way when every
+    // slot is busy).
+    if (plain <= 0 || numPoles == 0)
         return;
     int slot = -1;
     for (int i = 0; i < kMaxReleases && slot < 0; ++i)
@@ -355,6 +366,24 @@ void PianoBody::release (const BodyRelease& r) noexcept
     e.gain = r.gain;
     e.distance = (float) dist;
     ++releaseCount;
+    seekRelease (e);
+}
+
+void PianoBody::seekRelease (Release& e) noexcept
+{
+    const auto& pm = PianoModel::instance();
+    for (; e.atom < e.atoms; ++e.atom)
+    {
+        const auto a = pm.releaseAtom (e.key, e.atom);
+        const int g = a.pole >= 0 && a.pole < (int) slotOfPole.size() ? slotOfPole[(size_t) a.pole] : -1;
+        if (g >= 0 && ! (a.extra > 0.0f))
+        {
+            e.next = e.start + (int64_t) a.startSteps * releaseStepSamples;
+            return;
+        }
+    }
+    e.on = false;
+    --releaseCount;
 }
 
 void PianoBody::pedal (int table, float gain) noexcept
@@ -422,77 +451,22 @@ void PianoBody::runReleases (int64_t at) noexcept
 
 void PianoBody::stepRelease (int slot) noexcept
 {
+    // The release's atoms that start now (those without an extra decay) join their poles' states.
+    // seekRelease() leaves the cursor on an atom for the bank that starts at e.next.
     const auto& pm = PianoModel::instance();
     Release& e = releases[slot];
-    const size_t base = (size_t) slot * (size_t) atomCapacity;
-    const int bankEnd = activeGroups * kLanes;
-
-    // The live staircase atoms step: each takes (1 - r) of its own contribution off its pole's state.
-    for (int j = 0; j < e.live;)
-    {
-        const size_t i = base + (size_t) j;
-        const int g = stairSlot[i];
-        const float lr = stairLr[i], li = stairLi[i], rr = stairRr[i], ri = stairRi[i];
-        const float k = stairRm1[i], mr = stairMr[i], mi = stairMi[i];
-        const float nlr = lr * mr - li * mi, nli = lr * mi + li * mr;
-        const float nrr = rr * mr - ri * mi, nri = rr * mi + ri * mr;
-        if (g >= bankEnd || nlr * nlr + nli * nli + nrr * nrr + nri * nri < kSilence)
-        {
-            // Its pole has fallen silent or so has the atom (below -140 dB): it leaves the list.
-            const size_t last = base + (size_t) (e.live - 1);
-            if (g < bankEnd)
-            {
-                gLr[(size_t) g] += lr * k; gLi[(size_t) g] += li * k;
-                gRr[(size_t) g] += rr * k; gRi[(size_t) g] += ri * k;
-            }
-            stairSlot[i] = stairSlot[last];
-            stairLr[i] = stairLr[last]; stairLi[i] = stairLi[last]; stairRr[i] = stairRr[last]; stairRi[i] = stairRi[last];
-            stairMr[i] = stairMr[last]; stairMi[i] = stairMi[last]; stairRm1[i] = stairRm1[last];
-            --e.live;
-            continue;
-        }
-        gLr[(size_t) g] += lr * k; gLi[(size_t) g] += li * k;
-        gRr[(size_t) g] += rr * k; gRi[(size_t) g] += ri * k;
-        stairLr[i] = nlr; stairLi[i] = nli; stairRr[i] = nrr; stairRi[i] = nri;
-        ++j;
-    }
-
-    // The atoms that start on this grid step (their start steps are on the release's step grid).
-    const int64_t grid = (e.next - e.start) / stairSamples;
-    while (e.atom < e.atoms)
+    const int64_t at = e.next;
+    while (e.on && e.next == at)
     {
         const auto a = pm.releaseAtom (e.key, e.atom);
-        if ((int64_t) a.startSteps * stepStairs > grid)
-            break;
-        ++e.atom;
-        const int g = a.pole >= 0 && a.pole < (int) slotOfPole.size() ? slotOfPole[(size_t) a.pole] : -1;
-        if (g < 0)
-            continue;
+        const int g = slotOfPole[(size_t) a.pole];
         const float att = (float) ((double) e.gain * std::exp (-(double) gAlpha[(size_t) g] * (double) e.distance));
         const std::complex<float> l = a.amp[0] * att, r = a.amp[1] * att;
         gLr[(size_t) g] += l.real(); gLi[(size_t) g] += l.imag();
         gRr[(size_t) g] += r.real(); gRi[(size_t) g] += r.imag();
         activeGroups = std::max (activeGroups, g / kLanes + 1);
-        if (a.extra > 0.0f && e.live < atomCapacity)
-        {
-            // Its contribution one stair later (just before its first step), and the factor per stair.
-            const double sp = (double) stairSamples / fs;
-            const std::complex<double> zp = std::polar (std::exp (-gSigma[(size_t) g] * sp), std::fmod (gOmega[(size_t) g] * sp, kTwoPiD));
-            const double rr = std::exp (-(double) a.extra * sp);
-            const std::complex<float> zpf = (std::complex<float>) zp, m = (std::complex<float>) (zp * rr);
-            const std::complex<float> vl = l * zpf, vr = r * zpf;
-            const size_t i = base + (size_t) e.live++;
-            stairSlot[i] = g;
-            stairLr[i] = vl.real(); stairLi[i] = vl.imag(); stairRr[i] = vr.real(); stairRi[i] = vr.imag();
-            stairMr[i] = m.real(); stairMi[i] = m.imag();
-            stairRm1[i] = (float) (rr - 1.0);
-        }
-    }
-    e.next += stairSamples;
-    if (e.atom >= e.atoms && e.live == 0)
-    {
-        e.on = false;
-        --releaseCount;
+        ++e.atom;
+        seekRelease (e);
     }
 }
 

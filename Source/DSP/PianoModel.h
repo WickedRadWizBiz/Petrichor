@@ -159,8 +159,8 @@ public:
 
     //==========================================================================
     // Class R, the release (RELS, B11): per key the damper's two added decay rates (string modes below and above a
-    // split frequency) and the release noise, as atoms on the GLOB poles (a start time and an optional staircase
-    // extra decay each) plus local modes, in recording units at full scale; the SFZ's level rule in the header.
+    // split frequency) and the release noise, as atoms on the GLOB poles (a start time and an optional extra decay
+    // each) plus local modes, in recording units at full scale; the SFZ's level rule in the header.
     // PEDL: the sustain pedal's own sound (down and up, the recordings' variants), as modes. Decoded on lookup.
     struct ReleaseRule
     {
@@ -173,7 +173,7 @@ public:
     {
         int   pole = 0;                   // GLOB pole index
         int   startSteps = 0;             // start after the release, in releaseStep() units
-        float extra = 0.0f;               // staircase extra decay (1/s), 0 = none
+        float extra = 0.0f;               // extra decay on top of the pole's (1/s), 0 = none: the atom is then its own mode
         std::complex<float> amp[kChannels] {};
     };
     struct ReleaseMode
@@ -190,7 +190,6 @@ public:
     float damperRate (int key, float hz) const noexcept;
     ReleaseRule releaseRule() const noexcept;
     double releaseStep() const noexcept               { return rels.step; }
-    double releaseStair() const noexcept              { return rels.stair; }
     int   releaseAtomCount (int key) const noexcept   { return relKeyOk (key) ? rels.atoms[key - rels.firstKey] : 0; }
     ReleaseAtom releaseAtom (int key, int i) const noexcept;
     int   releaseLocalCount (int key) const noexcept  { return relKeyOk (key) ? rels.locals[key - rels.firstKey] : 0; }
@@ -242,7 +241,7 @@ private:
         int keys = 0, firstKey = 0, firstUndamped = 128, extras = 0;
         float split = 1000.0f;
         ReleaseRule rule;
-        double step = 256.0 / 48000.0, stair = 128.0 / 48000.0;
+        double step = 256.0 / 48000.0;
         float extra[kMaxExtras] {};
         float damp[kMaxRelKeys][2] {};
         int atoms[kMaxRelKeys] {}, locals[kMaxRelKeys] {};

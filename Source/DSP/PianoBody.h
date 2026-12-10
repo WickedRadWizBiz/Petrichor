@@ -61,11 +61,12 @@ struct BodyRelease
     delayed copy. When the pool is full the quietest slots are recycled.
 
     CLASS R, the release (plan 2.6): a key's release noise (PianoModel's RELS) is atoms on the class G poles
-    plus a few local modes. An atom adds its amplitude to its pole's state at its own start; one with a
-    staircase extra decay e then takes away (1 - r) of its own contribution every stair step (r = e^(-e stair)),
-    so it fades faster than its pole while sharing it (its value is tracked per atom, open loop: no read-back of
-    the shared state). Local modes go into the class K pool. The sustain pedal's own sound (PEDL) is pool modes
-    too. Up to kMaxReleases releases run at once (the oldest is cut when a new one needs its slot).
+    plus a few local modes. An atom adds its amplitude to its pole's state at its own start (the shared bank:
+    nothing more to render). An atom with an extra decay e fades faster than its pole: it is played as its own
+    mode in the class K pool, on the pole's frequency at the pole's decay + e (an exact exponential; sharing the
+    pole would mean modulating the shared state). Local modes go into the pool too, and so does the sustain
+    pedal's own sound (PEDL). Up to kMaxReleases releases inject at once (the oldest is cut when a new one needs
+    its slot).
 
     Output: the bank's side is scaled by stereo_width / 0.7 (0.7, the default, is as recorded; 0 is mono).
     Real-time safe after prepare(): no allocation, no locks; everything here is noexcept.
@@ -122,16 +123,15 @@ private:
         BodyStrike s;
     };
 
-    // Class R: one release in flight. Its events fall on a grid of `stair` samples from its start: atoms start
-    // on it (their start steps are a multiple of it) and every live staircase atom steps on it.
+    // Class R: one release in flight, injecting its atoms (those without an extra decay) into the bank at their
+    // starts (the key's atoms are in start order).
     struct Release
     {
         bool    on = false;
         int     key = 0;
         int64_t start = 0;                     // absolute sample of the release's time 0
-        int64_t next = 0;                      // absolute sample of its next grid event
-        int     atom = 0, atoms = 0;           // next atom to start, the key's atom count
-        int     live = 0;                      // staircase atoms in flight (the slot's part of the stair arrays)
+        int64_t next = 0;                      // absolute sample of its next atom's start
+        int     atom = 0, atoms = 0;           // next atom, the key's atom count
         float   gain = 0.0f, distance = 0.0f;
     };
 
@@ -139,6 +139,8 @@ private:
     int64_t nextEvent() const noexcept;
     void runReleases (int64_t at) noexcept;
     void stepRelease (int slot) noexcept;
+    /** Moves a release's cursor past the atoms that do not go to the bank, and sets its next event (or ends it). */
+    void seekRelease (Release& e) noexcept;
     /** Stages one mode for the pool (sigma 1/s, omega rad/s; its value at its first sample; start in samples). */
     void stage (int& count, double sigma, double omega, std::complex<float> l, std::complex<float> r, int start,
                 unsigned char tag = 0) noexcept;
@@ -185,14 +187,11 @@ private:
     std::vector<int> rankIndex;
     std::vector<unsigned char> dropped;
 
-    // Class R (allocated in prepare): the bank slot of each GLOB pole (-1: not played), the release slots and,
-    // per slot (atomCapacity entries each), its live staircase atoms: bank slot, value just before its next
-    // step (L, R), the per-step multiplier z^stair r, and r - 1.
+    // Class R (allocated in prepare): the bank slot of each GLOB pole (-1: not played), the release slots and the
+    // start grid (samples per RELS start step).
     std::vector<int> slotOfPole;
     Release releases[kMaxReleases];
-    int releaseCount = 0, atomCapacity = 0, stairSamples = 128, stepStairs = 2;
-    std::vector<int> stairSlot;
-    std::vector<float> stairLr, stairLi, stairRr, stairRi, stairMr, stairMi, stairRm1;
+    int releaseCount = 0, releaseStepSamples = 256;
 
     alignas (32) float accL[kChunk][kLanes] {};
     alignas (32) float accR[kChunk][kLanes] {};

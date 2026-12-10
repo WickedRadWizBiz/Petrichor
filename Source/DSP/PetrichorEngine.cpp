@@ -23,6 +23,8 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
         slot.voice.prepare (sampleRate, seed += 0x9E3779B9u);
         slot.keyHeld = slot.hasPending = false;
     }
+    keyRelease.fill (KeyRelease{});
+    clock = 0;
 
     wind.reset (0xC0FFEEu);
     rain.prepare (sampleRate, 0xDA1Bu);
@@ -78,6 +80,13 @@ void PetrichorEngine::strikeVoice (PianoVoice& v, int key, float velocity01, con
     // its strings (the body ignores Piano II's strikes).
     v.strike (key, velocity01, s);
     body.strike (v.getBodyStrike());
+    if (key >= 0 && key < (int) keyRelease.size())
+    {
+        auto& k = keyRelease[(size_t) key];
+        k.release = v.getBodyRelease();       // the level at the strike (age 0)
+        k.strikeClock = clock;
+        k.armed = k.release.valid;
+    }
 }
 
 int PetrichorEngine::findVoiceForKey (int key) const noexcept
@@ -136,6 +145,11 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
     }
 
     const float velocity01 = clampf ((float) midiVelocity / 127.0f, 0.0f, 1.0f);
+    if (midiKey >= 0 && midiKey < (int) keyRelease.size())
+    {
+        keyRelease[(size_t) midiKey].held = true;
+        keyRelease[(size_t) midiKey].armed = false;   // re-armed when this strike lands
+    }
     int index = findVoiceForKey (midiKey);
 
     if (index >= 0 && ! voices[(size_t) index].hasPending)
@@ -185,6 +199,11 @@ void PetrichorEngine::noteOff (int midiKey) noexcept
         if (! sustainPedal && ! slot.hasPending)
             releaseVoice (slot);
     }
+    if (midiKey < 0 || midiKey >= (int) keyRelease.size())
+        return;
+    keyRelease[(size_t) midiKey].held = false;
+    if (! sustainPedal)
+        playKeyRelease (midiKey);   // when no voice played it (still armed)
 }
 
 void PetrichorEngine::releaseVoice (VoiceSlot& slot) noexcept
@@ -193,7 +212,21 @@ void PetrichorEngine::releaseVoice (VoiceSlot& slot) noexcept
     if (! v.isActive() || v.isReleased())
         return;
     body.release (v.getBodyRelease());
+    if (v.getKey() >= 0 && v.getKey() < (int) keyRelease.size())
+        keyRelease[(size_t) v.getKey()].armed = false;
     v.startDamper();
+}
+
+void PetrichorEngine::playKeyRelease (int key) noexcept
+{
+    auto& k = keyRelease[(size_t) key];
+    if (! k.armed)
+        return;
+    k.armed = false;
+    BodyRelease r = k.release;
+    const double age = (double) (clock - k.strikeClock) / sampleRate;
+    r.gain *= dbToGain ((float) (-(double) PianoModel::instance().releaseRule().ageDbPerSecond * age));
+    body.release (r);
 }
 
 void PetrichorEngine::setSustainPedal (bool down) noexcept
@@ -229,6 +262,9 @@ void PetrichorEngine::setSustainPedal (bool down) noexcept
     for (auto& slot : voices)
         if (! slot.keyHeld && ! slot.hasPending && slot.voice.isActive())
             releaseVoice (slot);
+    for (int key = 0; key < (int) keyRelease.size(); ++key)
+        if (! keyRelease[(size_t) key].held)
+            playKeyRelease (key);
 }
 
 void PetrichorEngine::allNotesOff() noexcept
@@ -242,6 +278,11 @@ void PetrichorEngine::allNotesOff() noexcept
         slot.hasPending = false;
         releaseVoice (slot);
     }
+    for (int key = 0; key < (int) keyRelease.size(); ++key)
+    {
+        keyRelease[(size_t) key].held = false;
+        playKeyRelease (key);
+    }
 }
 
 void PetrichorEngine::allSoundOff() noexcept
@@ -251,6 +292,7 @@ void PetrichorEngine::allSoundOff() noexcept
         slot.voice.kill();
         slot.keyHeld = slot.hasPending = false;
     }
+    keyRelease.fill (KeyRelease{});
     body.clear();
     sympathetic.clear();
     sustainPedal = softPedal = false;
@@ -469,6 +511,7 @@ void PetrichorEngine::process (float* left, float* right, int numSamples) noexce
         const int chunk = std::min (numSamples - done, samplesUntilControl);
         renderBlock (left + done, right + done, chunk);
         done += chunk;
+        clock += (uint64_t) chunk;
         samplesUntilControl -= chunk;
     }
 
