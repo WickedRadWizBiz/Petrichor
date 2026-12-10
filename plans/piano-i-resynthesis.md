@@ -497,6 +497,26 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
      defaults unchanged (script).
   K7 web build builds.
 
+**B19 Every velocity holds (critic findings).** Opus. Depends: B6. [director, 2026-12-10]
+- Critic (Sonnet 5.5 high) findings, director-confirmed in the engine (b6r2 model, bare note, 0.5 s RMS / peak):
+  A1 v1-v26 -6..-16 dB with peaks at 1.0 against v30 -34 dB (soft notes ~20 dB louder than ff); A7 v14-v26 -14..-21
+  and v102-v112 -19..-22 against v124 -28 and v60 -45; F#6 v14 +10 dB; C4 monotone. Also in the round-1 model; not in
+  the old engine. Causes (critic): (1) unbounded LS in S's short-track fallback and near-collinear K companions give
+  cancelling amplitudes in the hundreds to thousands at layers the gate never scores (1-3, 5-7, ...); (2) S/G
+  interpolate in log-magnitude, K complex-linearly, so the fitted S+K cancellation holds only at layer centres; G
+  gains of exactly zero (-200 dB grid point) make poles vanish between layers; (3) gate-circular validation (free4
+  layers = gate layers); (4) room hum fitted into S (F#1 50.02 Hz, T60 345 s; lines at 100-300 Hz in 10 anchors),
+  no T60 cap on S; (5) no freshness check in blob.build, empty GLOB/STRK accepted, hash gaps; (6) parallel reduction
+  order nondeterministic; (7) null_test only at layer centres and anchors.
+- Checks: V1 all 30 anchors x velocity 1..127, engine and Python: 0.5 s level within 1.0 dB of the recording at layer
+  centres and within 1.5 dB of the interpolated recorded level between them, level non-decreasing in velocity (0.5 dB
+  tolerance), no peak above the loudest layer's own peak; V2 gate8 official not worse than B6r2 by more than 0.05
+  (attack 1.70 early 1.93 partials 0.59 spread 0.2) and piano cells <= 2.0, plus all 16 layers of the 8 gate keys
+  reported on piano cells; V3 no S mode within 0.5 Hz of a measured room line unless it is a partial (n, f within
+  stretch tolerance) and a physical T60 cap on S, justified by measurement; V4 freshness asserts, audit fails on
+  empty or oversized GLOB/STRK, deterministic reduction (two builds of 3 keys byte-identical); V5 null_test adds
+  layer-midpoint velocities, two non-anchor keys and a peak ceiling, and passes; V6 tests 0 failures, audit, web.
+
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the
   instrument itself never plays a recording.
