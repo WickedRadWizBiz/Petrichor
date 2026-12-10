@@ -191,7 +191,23 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   metric over piano cells (recording >= mean room level + 6 dB, diag_cells v2) <= 2.0, official number reported beside
   it; partials <= 1.5 and spread <= 1.0 unchanged; the blind A/B stays the final judge. Plan section 0 updated.
 
+- B9 round 1 (Opus 5.5 high, own worktree): PianoBody (G bank, 1024 poles x L/R; K pool, 1024 slots; delayed
+  onsets; absorption, hardness, re-contact taps, never the crack; skipped at c = 1), PianoModel reads GLOB/STRK, the
+  B6 blob installed. Director verified from a clean build: 0 warnings; 1659 checks 0 failures; null S+G+K vs Python
+  worst -57.8 dB (A7 V124), strings-only still passes; Piano II -123.6..-127.6 dB; L/R correlation A0 and C5 within
+  0.010 of the recordings; web build OK (3.6 MB). Perf 1.8x real time (builder; GCC needed `#pragma GCC unroll 1`).
+  The perf test failed once while three heavy jobs shared the 4 cores (passes otherwise): B14 measures on an idle box.
+  Director found and fixed a measurement bug: PetrichorRender --note started the sound at sample 0, so the gate's
+  "3 ms before onset" trim was clipped and every engine render sat ~2.6 ms late against the recording (A0 v8 attack
+  1.43 -> 0.64 dB with a lead-in). --note now writes 10 ms of silence first (the engine is not run during it, so its
+  output is unchanged); null_test.py drops it. Engine gate now equals the Python gate: resonance 0 attack 1.88 early
+  1.89 late 5.91 partials 0.56 spread 0.2 (Python 1.86/1.89/6.04/0.56/0.2); resonance 0.5: 1.91/1.94/6.00/0.61/0.2.
+  All earlier engine-gate numbers (B8, B10, audit) carried this ~2.6 ms offset.
+  Verdict: pass. Carried: K not transposed off-anchor (B12 listens); body ignores the damper (B11); per-strike body
+  cost could halve (B14); the voice's own 8-lane loop has the same GCC unroll problem, 2.6x faster with the pragma (B14);
+  --calibrate 0 now -24.8..-43.8 dB (B13).
+
 ## Next action
-- B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then the Sonnet 5.5 high
-  critic on the analysis code. In parallel B9 (Opus 5.5 high, own worktree, frozen inputs piano_model_b6.bin and
-  b6/model_final): engine body G + strike pool K. User decisions pending: key balance (recorded by default); rumble level (pure w by default).
+- B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
+  re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B11 (release, dampers,
+  pedal) and B12 (off-anchor keys, velocity). User decisions pending: key balance (recorded by default); rumble level (pure w by default).

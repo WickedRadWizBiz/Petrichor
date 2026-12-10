@@ -148,7 +148,12 @@ def main():
                     ref = m.render(key, vel, args.seconds, body=True, floor=False)
                 ref = np.asarray(ref, np.float64)
                 on = first_sample(ref)
-                db, lag, att = residual_db(read_wav(e_path) / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)))
+                e = read_wav(e_path)
+                pre = int(round(BARE_PREROLL * 48000))   # the written-silence lead-in (Tools/RenderDemo.cpp)
+                if np.any(e[:pre] != 0.0):
+                    print(f"  {name:>3}: the {pre}-sample lead-in is not silent  FAIL")
+                    ok = False
+                db, lag, att = residual_db(e[pre:] / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)))
                 worst = max(worst, db)
                 good = db <= -40.0
                 ok &= good
