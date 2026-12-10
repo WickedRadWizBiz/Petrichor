@@ -35,6 +35,7 @@ Steps per anchor:
     make the partial rise from zero, B (1 - exp(-sigma t)), instead of starting at its fitted level - the strings
     are fitted from 20 ms and would otherwise be extrapolated back to the onset as a step (measured: the model's
     unclipped peak 9.4 dB over the recording at A7 V124, a broadband click in the first gate frame).
+    (c) B6 r2 (gcomp_n > 0): the same companions for the class G poles with the most energy in the first td_end s.
  4. Weighted LS in the gate's own bands: per third-octave band (31 Hz - 16 kHz, the gate's 27), the residual's band
     track (strings.Band extraction) of every layer and channel against the candidates' band images (closed form,
     band_image: exact for a truncated exponential starting at its delay; 2 real columns per complex amplitude). Weights
@@ -46,6 +47,12 @@ Steps per anchor:
     as sqrt(w_band^2 + (abs_weight w_broad)^2)), and a factor early_boost on the first early_s after the onset.
     (A time-domain LS with an LPC whitener was tried first: its 40 dB weight range misplaced the low bands and the
     unweighted error grew by 20-30 dB.)
+ 4b. B6 r2, the waveform's first 50 ms (td_weight > 0): a time-domain LS term on the S + G residual's waveform over
+    K's clock [0, pre + td_end), added to every track's normal equations (BandSystem.set_time_domain). Measured
+    cause of the first-50-ms level misses: the gate's 1 % onset, where S and G switch on, precedes the hammer's strike
+    by 1-17 ms (C2: 5-8 ms on every layer, A0 up to 17, C6 v1-v6 7-17), and S is fitted from 20 ms, so its modes (and
+    G's) ring at full level before the strike; K has to cancel them there, and the gate's 46 ms band levels cannot see
+    whether it did. Optionally (gcomp_n) the strongest class G poles get build-up companions too (3c).
  5. Per channel one LS for the stored layers' amplitudes through the velocity rule (joint_solve: every fitted layer's
     normal equations, combined by its rule weights). Pooled relative removal cost of each candidate (exact for a
     single removal, from the 2S x 2S blocks of the inverse), pruning in rounds of at most prune_share until the budget
@@ -100,6 +107,13 @@ DEFAULTS = dict(
     early_s=0.025,
     prune_share=0.25,
     ridge=1e-7,
+    td_weight=0.0,          # B6 r2: > 0 adds a time-domain LS term on the first td_end s of the waveform (C4 of B6:
+                            # the level and peak of the first 50 ms), weighted relative to the band terms (see
+                            # BandSystem.set_time_domain)
+    td_end=0.050,           # s after the onset (K's clock: + pre)
+    gcomp_n=0,              # B6 r2: > 0 also offers build-up companions of the class G poles that carry the most
+                            # energy in the first td_end s (this many poles; same added decays as `companions`): G
+                            # starts at the layer onset (the gate's 1 % crossing), up to 17 ms before the strike
 )
 
 
@@ -245,6 +259,32 @@ def companion_candidates(km, opts):
     return np.array(dec), np.array(fr), np.array(pp, int)
 
 
+def body_companion_candidates(km, glob, opts):
+    """(decay, freq) of build-up companions of class G (opts gcomp_n): the G poles with the most energy over the first
+    td_end s, as the renderer plays them at the ESPRIT layers, each with the decays added by `companions`."""
+    n = int(opts.get("gcomp_n", 0))
+    if n <= 0 or glob is None or "amp" not in km.body:
+        return np.zeros(0), np.zeros(0)
+    e = 0.0
+    for l in opts["esprit_layers"]:
+        fb, db, Ab, _ = body_modes(km, glob, rio.layer_centre_velocity(l))
+        if not len(fb):
+            return np.zeros(0), np.zeros(0)
+        T = opts["td_end"]
+        e = e + (np.abs(Ab) ** 2).sum(axis=0) * (1 - np.exp(-2 * db * T)) / (2 * db)
+    idx = np.argsort(-e)[:n]
+    smax = 6.908 / opts["t60_min"]
+    smin = 6.908 / opts["t60_max"]
+    dec, fr = [], []
+    for j in idx:
+        for sg in opts["companions"]:
+            dd = db[j] + sg
+            if smin <= dd <= smax and fb[j] < 0.49 * FS:
+                dec.append(dd)
+                fr.append(fb[j])
+    return np.array(dec), np.array(fr)
+
+
 def dedupe(decay, freq, tol_hz=0.5):
     """Drops near-duplicate poles (|df| < tol and decays within a factor 1.5)."""
     order = np.lexsort((decay, freq))
@@ -348,6 +388,29 @@ class BandSystem:
         E = np.array(E)                                                          # (bands, K)
         self.sig = E >= E.max(axis=0, keepdims=True) * 10 ** (sig_db / 10)
 
+    def set_time_domain(self, recs, res, decay, freq, starts, opts):
+        """The time-domain term (B6 r2): per track t, mu_t || e_t - C b ||^2 over K's clock [0, pre + td_end), e_t the
+        S + G residual's waveform and C the candidates' waveforms (real columns Re z^m and -Im z^m, m = n - start,
+        zero before the start: x = Re(B z^m)). mu_t = td_weight x (the track's band-term energy) / (the recording's
+        energy in the window), so at td_weight 1 a waveform error as large as the recording's first 50 ms costs as
+        much as leaving the whole band-domain residual unfitted. It ties the waveform (level, peak, the cancellation
+        of the S + G modes extrapolated back to the onset), which the gate's 46 ms band levels cannot see."""
+        self.td = None
+        if opts.get("td_weight", 0.0) <= 0:
+            return
+        pre = int(round(opts["pre"] * FS))
+        n = min(self.n, pre + int(round(opts["td_end"] * FS)))
+        mu = (-np.asarray(decay, float) + 2j * np.pi * np.asarray(freq, float)) / FS
+        m = np.arange(n)[:, None] - np.asarray(starts, float)[None, :]
+        Z = np.where(m >= 0, np.exp(mu[None, :] * np.maximum(m, 0)), 0.0)
+        C = np.empty((n, 2 * len(decay)))
+        C[:, 0::2] = Z.real
+        C[:, 1::2] = -Z.imag
+        E = np.concatenate([x[:n] for x in res], axis=1).T                     # (T, n), layer-major, channels
+        Rr = np.concatenate([x[:n] for x in recs], axis=1).T
+        self.td = dict(G=C.T @ C, r=E @ C, e=np.sum(E ** 2, axis=1), rec=np.sum(Rr ** 2, axis=1), n=n,
+                       weight=float(opts["td_weight"]))
+
     def normal(self, keep):
         """Per track, on the candidates `keep`: the weighted normal equations G (T, 2K, 2K), r (T, 2K) (real
         columns: Re and Im of each complex amplitude) and the track's total weighted energy (T,)."""
@@ -371,6 +434,15 @@ class BandSystem:
                 Cw = Cs * W2[t][:, None]
                 G[t][ix] += np.real(Cs.conj().T @ Cw)
                 r[t, dst] += np.real(Cw.conj().T @ Y[t])
+        td = getattr(self, "td", None)
+        if td is not None:
+            cols = (2 * keep[:, None] + np.array([0, 1])[None, :]).ravel()
+            Gk = td["G"][np.ix_(cols, cols)]
+            mu = td["weight"] * tot / np.maximum(td["rec"], 1e-300)              # (T,) the band terms' scale
+            for t in range(self.T):
+                G[t] += mu[t] * Gk
+                r[t] += mu[t] * td["r"][t, cols]
+            tot = tot + mu * td["e"]
         return G, r, tot
 
 
@@ -465,14 +537,17 @@ def analyse(samples, note, km, glob, opts, log=None):
         st.append(np.full(len(d_), g))
     ed, ef = np.concatenate(dec), np.concatenate(fr)
     cd, cf, cp = companion_candidates(km, opts)
-    c_dec = np.concatenate([ed, cd])
-    c_fr = np.concatenate([ef, cf])
-    c_st = np.concatenate(st + [np.full(len(cd), pre)]).astype(int)
-    c_kind = np.concatenate([np.zeros(len(ed), int), np.ones(len(cd), int)])
+    gd, gfr = body_companion_candidates(km, glob, opts)
+    c_dec = np.concatenate([ed, cd, gd])
+    c_fr = np.concatenate([ef, cf, gfr])
+    c_st = np.concatenate(st + [np.full(len(cd) + len(gd), pre)]).astype(int)
+    # kind 1: a build-up companion (of a string partial or, B6 r2, of a class G pole)
+    c_kind = np.concatenate([np.zeros(len(ed), int), np.ones(len(cd) + len(gd), int)])
     budget = budget_for(km, opts)
     n_cand = len(c_dec)
     keep = np.arange(n_cand)
     system.set_candidates(c_dec, c_fr, c_st)
+    system.set_time_domain(recs, res, c_dec, c_fr, c_st, opts)
     tot0 = None
     rounds = 0
     while True:
@@ -500,7 +575,8 @@ def analyse(samples, note, km, glob, opts, log=None):
     rel_err = float(10 * np.log10(np.sum(err / np.maximum(tot0, 1e-300)) / len(err) + 1e-30))
     info = dict(groups_ms=[1e3 * (g - pre) / FS for g in groups], group_rise_db=rise, candidates=int(n_cand),
                 fit_layers=fit_layers,
-                esprit=int(len(ed)), companions=int(len(cd)), budget=budget, modes=int(K),
+                esprit=int(len(ed)), companions=int(len(cd)), body_companions=int(len(gd)), budget=budget,
+                modes=int(K),
                 companions_kept=int(out["kind"].sum()), rounds=rounds, rel_err_db=rel_err,
                 wall_s=time.time() - t_start)
     if log:

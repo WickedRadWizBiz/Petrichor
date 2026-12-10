@@ -148,6 +148,35 @@ def body_hash(model_dir, notes, opts):
     return h.hexdigest()[:16]
 
 
+# class G options that only the final amplitudes and band gains read (not the pole selection)
+BODY_FINAL_OPTS = ("velocity", "reference_layer", "gain_t0", "gain_attack", "gain_iterations", "floor",
+                   "gain_piano_only", "gain_hiss", "hiss_margin_db", "gain_excess", "margin_seconds", "env_seconds")
+# the functions of resynth/body.py the pole selection (steps 1-4) runs through
+BODY_POLE_FUNCS = ("band_geometry", "band_of", "anchor_length", "layer_residual", "AnchorTracks", "hankel_cov",
+                   "hankel_len", "esprit_segment", "covariances", "max_order", "esprit_poles", "band_columns",
+                   "band_fit", "poles_dict", "take", "concat", "fit_anchor_bands", "string_seeds", "merge_poles",
+                   "novel", "counted", "job_cov", "job_rank", "candidate_poles", "room_and_cap", "run")
+
+
+def poles_hash(model_dir, notes, opts):
+    """Key of the cached class G pole set: the code and options the pole selection depends on, and the strings fits.
+    The weights of the pruning fits read env_seconds and margin_seconds, so they count too (kept in the key)."""
+    import inspect
+    h = hashlib.sha256()
+    for name in ("io.py", "esprit.py", "strings.py", "model.py", "room.py"):
+        with open(os.path.join(HERE, "resynth", name), "rb") as f:
+            h.update(f.read())
+    for fn in BODY_POLE_FUNCS:
+        h.update(inspect.getsource(getattr(body, fn)).encode())
+    h.update(repr((body.BAND_EDGES.tolist(), body.EDGE, body.GATE_SECONDS)).encode())
+    sel = {k: v for k, v in opts.items() if k not in BODY_FINAL_OPTS or k in ("margin_seconds", "env_seconds")}
+    h.update(json.dumps(sel, sort_keys=True).encode())
+    for n in notes:
+        km = mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz"))
+        h.update(f"{n}:{km.meta.get('strings_hash')}".encode())
+    return h.hexdigest()[:16]
+
+
 def stage_body(args, notes, opts):
     model_dir = os.path.join(args.out, "model")
     for n in notes:
@@ -161,8 +190,11 @@ def stage_body(args, notes, opts):
             print(f"body stage: global.npz is up to date ({tag})")
             return
     t0 = time.time()
+    poles_cache = os.path.join(args.out, "cache", f"body_poles_{poles_hash(model_dir, notes, opts)}.npz")
+    if args.force and os.path.exists(poles_cache):
+        os.remove(poles_cache)
     poles, results, info = body.run(notes, args.samples, model_dir, opts, jobs=args.jobs,
-                                    log=lambda s: print(s, flush=True))
+                                    log=lambda s: print(s, flush=True), poles_cache=poles_cache)
     models = {n: mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz")) for n in notes}
     glob, per = body.finalize(poles, results, models, opts, opts["velocity"])
     info = {k: v for k, v in info.items()}
