@@ -44,7 +44,8 @@ from resynth import io as rio  # noqa: E402
 from resynth import model as mdl  # noqa: E402
 
 FS = 48000
-PRE = 0.010            # s of silence before the note, in both renderers
+PRE = 0.010            # s skipped before the engine note
+PY_PRE = 0.030         # s before the common frame's t = 0 in the Python render (onsets reach -0.019 s, A7)
 MASTER_DB = -12.0
 
 
@@ -90,8 +91,8 @@ def python_job(a):
         _MODELS[key] = mdl.Model.load_nearest(model_dir, key)
     m = _MODELS[key]
     km, _ = m.anchor_for(key)
-    y = np.asarray(m.render(key, vel, 0.6 + PRE, pre=PRE, body=True, floor=False), float)
-    on = int(round((PRE + km.onset_at(vel)) * FS))
+    y = np.asarray(m.render(key, vel, 0.6 + PY_PRE, pre=PY_PRE, body=True, floor=False), float)
+    on = int(round((PY_PRE + km.onset_at(vel)) * FS))
     return key, vel, level_db(y[on:]), float(np.abs(y).max())
 
 
