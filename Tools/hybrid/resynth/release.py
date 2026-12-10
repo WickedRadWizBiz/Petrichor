@@ -2,7 +2,7 @@
 Class R, the release (plan 2.6, B11): what the Salamander recordings say happens when a key comes up.
 
     python3 Tools/hybrid/resynth/release.py [--model-dir M] [--samples S] [--keys 21 60 ...] [--report out.json] [--jobs N]
-                                            [--damper-only]
+                                            [--protocol-only]
 
 writes <model-dir>/release/release.npz (read by blob.py into the RELS section; a subdirectory, so Model.load, which
 reads every .npz beside the anchors, never sees it):
@@ -22,7 +22,8 @@ reads every .npz beside the anchors, never sees it):
            median in log and interpolation across the keys (5.4-12.5 /s below 1 kHz, 2.5-9.3 above). The rel<n>
            recordings were checked for the same remnant and hold none (the key's partials are 0 +- 2-3 dB against
            the neighbouring keys' rel noise at the same frequencies, every key 21-108): they are the action's noise
-           alone. `--damper-only` rewrites the rates of an existing release.npz and leaves its noise as fitted.
+           alone. `--protocol-only` rewrites the rates (and the lead-in, below) of an existing release.npz and keeps
+           its noise as fitted.
 
   UNDAMPED The first key without a damper, from the data: 90 (F#6). Its f1 line still rings 10-24 dB over the
            neighbouring spectrum 0.3-3.8 s into a note's tail in the median over all 16 layers (keys 90, 91, 93,
@@ -48,6 +49,10 @@ reads every .npz beside the anchors, never sees it):
            of its recording (0.456 s, 16-bit stereo: 87,552 bytes), audit_blob's rule for every table derived from a
            recording: N_LOCAL = 16 and N_GLOBAL = 120 atoms (1,744 bytes) for the 0.456 s recordings, 102 and 105
            for rel76 and rel81 (keys 96 and 101, 0.40 and 0.41 s). RELS stores each recording's length for the audit.
+           Timing (B18): the fit's time origin is the gate's trim point (3 ms before the 1 % onset), but the SFZ
+           plays rel<n> from its sample 0 at the release, 2-50 ms earlier (median 24 ms); every start of a key's
+           table moves on by its lead-in rounded to the grid (rel_lead_steps, stored as lead_steps), so the engine's
+           noise lands where the sampler's does (within 128 samples). R1 scores the table from that point.
 
 Everything here runs from the recordings and the model directory (global.npz for the poles, the anchors for the
 natural string rates); it never edits the S/G/K content. Needs numpy, scipy and soundfile.
@@ -235,12 +240,24 @@ EXTRA_MIN_HZ = 500.0
 EXTRA_DECAYS = (25.0, 60.0)
 
 
+def trim_point(x):
+    """compare_to_recordings.trimmed's first sample: 3 ms before the 1 % onset of the 16 Hz high-passed signal."""
+    a = np.abs(rio.highpass(x)).max(axis=1)
+    onset = int(np.argmax(a > 0.01 * a.max()))
+    return max(0, onset - int(0.003 * FS))
+
+
 def trimmed(x):
     """compare_to_recordings.trimmed: high-pass 16 Hz, from 3 ms before the 1 % onset."""
-    x = rio.highpass(x)
-    a = np.abs(x).max(axis=1)
-    onset = int(np.argmax(a > 0.01 * a.max()))
-    return x[max(0, onset - int(0.003 * FS)):]
+    return rio.highpass(x)[trim_point(x):]
+
+
+def rel_lead_steps(samples, key):
+    """The lead-in of rel<key - 20> on the start grid (bandfit's 256 samples, rounded): the SFZ plays the file from
+    sample 0 at the release, and the noise was fitted from the trim point, so every start moves on by this much."""
+    from resynth import bandfit as bf
+    x, fs = sf.read(os.path.join(samples, f"rel{key - 20}.flac"), dtype="float64", always_2d=True)
+    return int(round(trim_point(x) / bf.STEP))
 
 
 def load_rel(samples, key):
@@ -372,21 +389,23 @@ def synth_noise(fit, nd, n):
 
 
 # ----------------------------------------------------------------------------------------------- output
-def save(path, rates, fits, nd, glob, stats, ms):
-    """release.npz: the damper rates, the SFZ rule and every key's noise atoms (concatenated, with per-key offsets)."""
+def save(path, rates, fits, nd, glob, stats, ms, lead):
+    """release.npz: the damper rates, the SFZ rule and every key's noise atoms (concatenated, with per-key offsets;
+    starts on the 256-sample grid from the release, the key's lead-in `lead` included)."""
     from resynth import bandfit as bf
     keys = list(range(FIRST_KEY, LAST_KEY + 1))
     g_off, l_off = [0], [0]
     gp, gq, ge, ga, lf, ld, lq, la = [], [], [], [], [], [], [], []
     for k in keys:
         fit = fits.get(k, dict(entries=[], local=[]))
+        d = lead.get(k, 0)
         for e in fit["entries"]:
             gp.append(int(nd.gpole[e[0]]))
-            gq.append(e[1])
+            gq.append(e[1] + d)
             ge.append(float(nd.gextra[e[0]]))
             ga.append((e[2], e[3]))
         for e in fit["local"]:
-            lf.append(e[0]); ld.append(e[1]); lq.append(e[2]); la.append((e[3], e[4]))
+            lf.append(e[0]); ld.append(e[1]); lq.append(e[2] + d); la.append((e[3], e[4]))
         g_off.append(len(gp))
         l_off.append(len(lf))
     gp = np.asarray(gp, np.int32)
@@ -402,6 +421,7 @@ def save(path, rates, fits, nd, glob, stats, ms):
         l_offset=np.asarray(l_off, np.int64), l_freq=np.asarray(lf, float), l_decay=np.asarray(ld, float),
         l_q=np.asarray(lq, np.int32), l_amp=np.asarray(la, complex).reshape(-1, 2),
         rel_ms=np.asarray([ms.get(k, 0) for k in keys], np.int32),
+        lead_steps=np.asarray([lead.get(k, 0) for k in keys], np.int32),
         stats=np.array(json.dumps(stats)))
     tmp = path + ".tmp.npz"
     np.savez_compressed(tmp, **arrays)
@@ -441,21 +461,28 @@ def main():
     p.add_argument("--report", default=None, help="write the fit evidence as JSON")
     p.add_argument("--jobs", type=int, default=1, help="keys fitted in parallel (each key's fit is seeded by its key: "
                                                        "the result does not depend on this)")
-    p.add_argument("--damper-only", action="store_true", help="rewrite the damper rates of the existing release.npz "
-                                                              "(the SFZ's protocol) and keep its noise")
+    p.add_argument("--protocol-only", action="store_true", help="rewrite the SFZ protocol's parts of the existing "
+                   "release.npz (the damper rates and the starts' lead-in) and keep its noise as fitted")
     a = p.parse_args()
     out = a.out or os.path.join(a.model_dir, "release", "release.npz")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     rates = protocol_damper()
     print("damper rates (1/s, the SFZ's release fade 9 / T): %.2f (keys 21-88), %.2f (89), none from %d" % (
         rates[0, 0], rates[88 - FIRST_KEY + 1, 0], FIRST_UNDAMPED_KEY))
-    if a.damper_only:
+    if a.protocol_only:
         z = dict(np.load(out, allow_pickle=False))
         z["damper_rates"] = rates
+        keys = list(range(FIRST_KEY, LAST_KEY + 1))
+        new = np.asarray([rel_lead_steps(a.samples, k) for k in keys], np.int32)
+        old = np.asarray(z.get("lead_steps", np.zeros(len(keys), np.int32)), np.int32)
+        for off, q in (("g_offset", "g_q"), ("l_offset", "l_q")):
+            o = np.asarray(z[off])
+            z[q] = np.asarray(z[q], np.int32) + np.repeat(new - old, np.diff(o)).astype(np.int32)
+        z["lead_steps"] = new
         tmp = out + ".tmp.npz"
         np.savez_compressed(tmp, **z)
         os.replace(tmp, out)
-        print(f"wrote {out} (damper rates only)")
+        print(f"wrote {out} (the protocol's parts only: damper rates; lead-in {new.min()}-{new.max()} steps)")
         return
     m = rmodel.Model.load(a.model_dir)
     if m.global_modes is None:
@@ -485,7 +512,8 @@ def main():
     if pool is not None:
         pool.close()
         pool.join()
-    save(out, rates, fits, nd, m.global_modes, dict(noise=stats), {k: rel_ms(a.samples, k) for k in keys})
+    save(out, rates, fits, nd, m.global_modes, dict(noise=stats), {k: rel_ms(a.samples, k) for k in keys},
+         {k: rel_lead_steps(a.samples, k) for k in keys})
     print(f"wrote {out}")
     if a.report:
         with open(a.report, "w") as f:

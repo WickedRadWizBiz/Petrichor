@@ -6,7 +6,9 @@ metric (trimmed, band_levels, third_octave and level_gain imported from compare_
   R1  release noise: `PetrichorRender --body-release <key>` (PianoBody alone, in recording units: rendered at
       RENDER_GAIN and scaled back, so a synthesis that peaks over full scale is not clipped by the WAV, from the release
       on) against rel<key - 20>, trimmed as the gate trims a recording; the synthesis is aligned at the release and cut
-      to the recording's length, and scored at its own level (gain 0) over KEYS_R1 (12 keys across the keyboard).
+      to the recording's length, and scored at its own level (gain 0) over KEYS_R1 (12 keys across the keyboard). Since
+      B18 a table's starts include its recording's lead-in (the SFZ plays rel<n> from sample 0; release.py
+      rel_lead_steps), so the synthesis is cut from there: the instant its fit is aligned to the trim point.
   R2  the pedal's sound: `--body-pedal <table>` against pedalD1/2 and pedalU1/2, the same way.
   R3  the release as the SFZ plays it (item B18): a note held HOLD_R3 at V in VELOCITIES_R3 and released, the engine
       (`--events`: the damped strings and the body ringing on, the release noise and the release string resonance
@@ -40,6 +42,7 @@ sys.path.insert(0, HERE)
 import compare_to_recordings as C          # noqa: E402  (the gate's metric, used as is)
 import sfz_release as SR                   # noqa: E402  (the SFZ's release protocol, from the recordings)
 from resynth import io as rio              # noqa: E402
+from resynth import release as rrel        # noqa: E402  (the rel<n> lead-in the RELS starts include)
 
 FS = 48000
 LIMIT_DB = 3.0
@@ -51,6 +54,7 @@ HOLDS_R3 = (0.5, 2.0)
 SECONDS_R3 = 1.5
 WORST_R3_DB = 4.5
 PRE_R3 = 0.010                        # --events' note-on time (s)
+STEP = 256                            # RELS's start grid (samples)
 RENDER_GAIN = 0.25                    # --body-release / --body-pedal render level (scaled back by 1 / RENDER_GAIN)
 INFO_ONLY = ()
 
@@ -94,9 +98,10 @@ def check_r1(renderer, samples, tmp):
     rows = []
     for key in KEYS_R1:
         rec = C.trimmed(load(samples, f"rel{key - 20}"))
+        lead = rrel.rel_lead_steps(samples, key) * STEP     # the table plays from the file's sample 0 (B18)
         out = os.path.join(tmp, f"rel{key}.wav")
-        render([renderer, "--body-release", str(key), str(len(rec) / FS + 0.05), out, str(RENDER_GAIN)])
-        syn = sf.read(out, dtype="float64", always_2d=True)[0] / RENDER_GAIN
+        render([renderer, "--body-release", str(key), str((lead + len(rec)) / FS + 0.05), out, str(RENDER_GAIN)])
+        syn = sf.read(out, dtype="float64", always_2d=True)[0][lead:] / RENDER_GAIN
         rows.append(dict(item=f"rel{key - 20} (key {key})", **score(rec, syn, aligned=False)))
     return rows
 
