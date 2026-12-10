@@ -32,6 +32,18 @@ when the poles change.
            budgets. Atoms on poles in bands the gate never scores in this file (and not next to one) are left out
            of the dictionary: they could only fit the hiss floor.
 
+  JOINT    A release plays two tables at once: the zone's L or S table and its V3 table. Both recordings hold the
+           same strings, so the two add by their relative phase (the recordings summed with one of them
+           sign-flipped are 3.4-4.4 dB apart in the gate's terms), and tables fitted one by one do not sum like the
+           recordings. After the fit, each L and S table is polished in sum with the zone's V3 table
+           (joint_polish), per channel: set + r V3 is scored on the gate's band levels (mean |dB error| on the
+           gate's mask) against the recordings' set + r V3, for V3's gain r over the set's by the SFZ's level rule
+           at each of JOINT_AGES of note age and the set's middle velocity, all at once. Each of the set's modes in
+           turn (loudest first; up to JOINT_PASSES passes, each mode's spectrum +-JOINT_HALFBINS bins) takes the
+           best of its sign flipped, its gain x 0.71 or x 1.41 (within bandfit's [1/16, 4] of the fit's), or no
+           change. Only the L and S tables change; V3 stays its own fit. "--joint-only" reruns this step on an
+           existing harm.npz (refused once it has been applied: flag joint=1).
+
   BUDGET   Every table obeys audit_blob's 2 % rule: its bytes (HARM: 24 per table record, 12 per atom, 18 per
            local mode) under 2 % of its recording as 16-bit stereo (2.8 s: 10,752 bytes, 870 atoms beside 16
            local modes). HARM stores each recording's length (whole ms, floored) for the audit.
