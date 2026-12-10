@@ -19,6 +19,8 @@ Saved by the director from the planner's reply (the planner's tools were read-on
 (b) A blind A/B page (recording vs synthesis, randomized, loudness-matched) that the user judges.
 (c) `./build-engine/PetrichorTests` prints `0 failures`.
 (d) Thunder: at defaults the rumble aftertouch is >= 20 dB under the note; keys from C4 up hear only the strike.
+    Superseded 2026-12-10 by the user's decision "Modulate, add nothing" (section 2.10): the rumble adds no sound and
+    moves the note's level <= 1 dB; keys from C4 up are bit-identical to no thunder.
 
 ## 1. Facts the design rests on (measured or read in the repo)
 
@@ -245,6 +247,32 @@ d_i, so it reaches the microphones only through the string's own modes.
 - No pitch change, no filter on the note, nothing heard directly.
 - `StrikeSettings::rollDepth/rollSeconds` become `rumbleLevel/rumbleSeconds`.
 
+### 2.10 Storm fuse: character, not level (B17) [director, 2026-12-10]
+
+User report: "the note swells a lot in volume; I just want other characteristics of its synthesis to be affected so
+that the overall character is shifting in a slight way that could never be achieved with a piano and editing".
+User decision for the rumble: "Modulate, add nothing".
+
+Director measurement (scratchpad swell harness; 50 ms RMS frames vs the bare note, 8 s, after 2 s of weather):
+- The rumble force changes the note's level by < 0.2 dB at every key: it is not the swell.
+- Fused rain is: drops and hiss keep re-exciting the string's modes, so the note climbs back to 15-25 dB above its
+  natural decay within 1-2 s (A1 v80 +24 dB at 2.5 s; C4 v80 +25 dB at 4 s; rain blend 1, defaults otherwise). The
+  patter AM (0.3-1.7) adds level flutter on top.
+- Fused wind timbre adds +-2 to +-6 dB of level wobble in the bass (A0, A1); wind pitch alone does not.
+
+Principle for every fused storm effect from here on: it adds no energy to the note and moves its level by at most
+about 1 dB (the user's "10 % weight" in volume); it changes pitch, timbre, beating or decay character slightly.
+- Thunder rumble: the swell train m(t), key weight w (0 from C4), distance fraction d, rumble_mix, rumble_decay, own
+  Rng and the damper stop stay. The rumble force, its tones and its prediction grid go. During each swell the string's
+  tone darkens toward thunder's rumble spectrum (upper partials a few dB down), its pitch sags a few cents, and its
+  level moves <= 1 dB. mix 0 and keys from C4 up are bit-identical to no thunder.
+- Rain fuse: no drops into the modes, no hiss excitation, no patter AM. The landing drops and the patter instead
+  modulate the partials slightly (e.g. a small decaying detune kick per drop on the partials in its impact band, so
+  the upper partials shimmer), level-neutral.
+- Wind fuse: pitch (f ~ U^delta) stays; the timbre sweep and tilt are normalised to the open-loop predicted mode
+  energies, so they recolour without changing the level.
+- Overlay layers (audible rain and wind) are not part of this item.
+
 ## 3. Build items
 
 Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Every item ends with PetrichorTests at
@@ -366,6 +394,25 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
 - Check: testPerformance (64 sustained voices, all weather) <= 7.5 s CPU for 10 s (>= 1.3x); bench.mjs: 16 voices with
   weather >= 2x real time in node's Wasm; Wasm render of 4 notes against native: null <= -60 dB; blob <= 4 MB and the
   HTML size reported; the page builds and plays (existing shell).
+
+**B17 Storm fuse: character, not level.** Opus. Depends: B10. Section 2.10. Own worktree (B11 edits the same files).
+- Files: Source/DSP/PianoVoice.h/.cpp (rumble, rain drop and hiss paths, updateWeights, controlTick),
+  PetrichorEngine.cpp (landDrops, the patter AM), RainTexture.h/.cpp (only what the new fuse needs), Atmosphere.h if a
+  new law is added, Tests/EngineTests.cpp, README.md, AGENTS.md, frontend/src/params.js (texts only).
+- Checks (director re-runs):
+  K1 level: fuse only (wind and rain blend 1, wind air 0) vs bare, 14 keys A0-C7 x velocities 30/80/120, 8 s,
+     300 ms RMS frames where the bare note is within 40 dB of its peak: |diff| <= 1.0 dB at default amounts,
+     <= 2.0 dB at every storm control at its maximum; no NaN, peak <= 1.
+  K2 character moves: rumble alone at defaults, A1 v80: partial 1 sags 3-6 cents at the first swell peak and the
+     partials above 8 f1 drop 2-4 dB relative to partial 1 (vs bare); about double at mix 1; keys >= C4 bit-identical
+     to mix 0. Rain alone at defaults: partials 4-16 deviate 0.5-3 cents RMS from bare. Wind pitch unchanged.
+  K3 bare renders (Piano I and II) bit-identical to before: null_test.py passes with the same worst values.
+  K4 PetrichorTests 0 failures; tests of the removed additive paths are replaced by tests of the new behaviour;
+     stability tests kept and run at the extremes; renders deterministic.
+  K5 perf test passes; demo render time not worse than before.
+  K6 README and AGENTS rows (rain fuse, wind timbre, rumble), section 2.9/2.10, params.js texts; ids, ranges and
+     defaults unchanged (script).
+  K7 web build builds.
 
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the

@@ -207,8 +207,14 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   cost could halve (B14); the voice's own 8-lane loop has the same GCC unroll problem, 2.6x faster with the pragma (B14);
   --calibrate 0 now -24.8..-43.8 dB (B13).
 
+- USER REPORT + DECISION (2026-12-10): "the note swells a lot in volume"; wants the storm to shift other
+  characteristics slightly instead; rumble: "Modulate, add nothing". Director measured the cause: fused rain (drops +
+  hiss re-excite the modes: +15-25 dB over the natural decay within 1-2 s) and wind fuse timbre (+-2-6 dB in the bass);
+  the rumble force is < 0.2 dB. New item B17 (plan 2.10): every fused storm effect becomes level-neutral modulation.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
   velocity). B11 (release, dampers, pedal; Opus 5.5 high) started in its own worktree from b241ddc: new modules
-  release.py/pedal.py, RELS/PEDL sections appended in blob.py, no edits to strike.py/body.py/build_model.py. User decisions pending: key balance (recorded by default); rumble level (pure w by default).
+  release.py/pedal.py, RELS/PEDL sections appended in blob.py, no edits to strike.py/body.py/build_model.py. B17 (storm fuse: character, not level; Opus 5.5 high) started in its own worktree from 8729b43. User decisions
+  pending: key balance (recorded by default).
