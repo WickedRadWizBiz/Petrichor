@@ -18,3 +18,4 @@
 | B6 round 2 strike onset + G junk | code, large, script | Opus 5.5 high | Opus 5.5 high | 2 | director ran blob, null, engine gate; A7 carried |
 | Critic: analysis code review | review, large, read-only | Sonnet 5.5 high | Sonnet 5.5 high | 1 | found soft-layer blow-ups the gate cannot see; director confirmed in the engine |
 | B12 off-anchor keys + velocity | code, medium, script | Sonnet 5.5 medium | Sonnet 5.5 medium | 1 | off-anchor pass; velocity check moved to B19 |
+| B11 release, dampers, pedal | code, large, script | Opus 5.5 high | Opus 5.5 high | 2 | R3 rescoped to B18 in round 1; director re-ran build, tests, audit, R1-R3, k1v, Piano II passages; merged |

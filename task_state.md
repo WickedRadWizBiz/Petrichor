@@ -279,6 +279,19 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   allowed only where the centres decrease (<= centre fall + 0.1 dB). Level steps <= 1 dB, exact centres and the
   below-layer-1 SFZ rule are unchanged. Self-check: the test must fail on the B6r2 blob and pass on the fixed one.
 
+- B11 round 2 (Opus 5.5 high, own worktree). Merged main at febae81, refit the release against model_final, and
+  held every table to 2 % of its recording (the audit now fails over it). Release decays are exact (each atom with
+  extra decay is its own mode; sidebands -71 to -77 dB). Per-key release noise (KeyRelease) plays at the key's
+  release even after its note died or its voice was stolen, as the SFZ does. Director, independently: clean build,
+  0 warnings; 1572 checks, 0 failures; audit PASS (largest share key 108 1.99 %, pedalU1 2.00 %); R1 2.75 dB (worst
+  key 45 3.33), R2 2.93 dB (limit 3.0), R3 15.3 dB (information, B18); k1v 0.72 / 1.06 dB; held notes bit-identical
+  to main (Piano I and II, 32 renders); Piano II bit-identical through releases, pedal, re-strikes and resonance
+  (own harness: main's --events ignores pedal lines, so the builder's renderer comparison was not like for like).
+  A re-strike after release matches a fresh strike's level in both builds. Decisions: keep the 2 % cap (pedal-up
+  148 / 118 modes, R2 passes), accept R1 2.75 dB, accept KeyRelease. Carried: C7's note fades faster than the
+  recording (6.1 dB at 1 s, 14 dB at 3 s) to B19/B13; --calibrate 0 spread -45.5 to -24.8 dB to B13. Merged
+  (958b8e3). B19 to merge main; if its refit changes G, re-splice RELS/PEDL (pole indices) and re-run R1/R2.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
