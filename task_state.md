@@ -67,5 +67,10 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - B15 page part started early (Sonnet 5.5 medium; depends only on B1): page, pipeline, checks with today's engine as
   placeholder synthesis; final stimuli after B11/B14. Class: code, normal, script + user judgment.
 
+- B15 page round 1 (Sonnet 5.5 medium): done; check_abtest 27/27 (director re-ran: pass), tests 69/0. Director polish
+  (self-check, trivial): the phone results table overflowed its card and broke numbers; now wrapped, percentages
+  unbroken, interval "34-66 %"; subtitle "Lite build." Re-checked 14/14 and looked at the phone screenshot.
+  Final stimuli and the user's judgment come after B11/B14.
+
 ## Next action
-- Wait for B3 and B15; then B4 (Opus) beside B7 (Sonnet).
+- Wait for B3; then B4 (Opus) beside B7 (Sonnet).

@@ -2,8 +2,13 @@
 //   PetrichorRender <output-dir>            render the demo pieces
 //   PetrichorRender --calibrate [I/II] [step] print per-key loudness at a fixed velocity (0 = I, 1 = II), every step keys
 //   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character] [resonance]   one bare note, for measurement
+//   PetrichorRender --events <events.txt> <seconds> <out.wav> [character]   a short passage with the same bare settings as
+//                                           --note; one event per line `time_s key velocity duration_s` (# comments allowed),
+//                                           note-on at time_s, note-off duration_s later, both sample-accurate
+//                                           (used by Tools/abtest for the blind A/B page)
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -415,6 +420,52 @@ int renderBareNote (int key, int velocity, double seconds, float character, floa
     return tools::writeWav24 (path, left, right, kSampleRate) ? 0 : 1;
 }
 
+// A short passage with the bare settings of renderBareNote. Events are applied at their exact sample
+// (process() is split at each event time), note-offs before note-ons that land on the same sample.
+int renderBareEvents (const std::string& eventsPath, double seconds, float character, const std::string& path)
+{
+    struct Ev { long long sample; int order; int key, velocity; };
+    std::vector<Ev> evs;
+    FILE* f = std::fopen (eventsPath.c_str(), "r");
+    if (f == nullptr) { std::fprintf (stderr, "cannot open %s\n", eventsPath.c_str()); return 1; }
+    char line[512];
+    while (std::fgets (line, sizeof line, f) != nullptr)
+    {
+        double t = 0, dur = 0; int key = 0, vel = 0;
+        if (line[0] == '#' || std::sscanf (line, "%lf %d %d %lf", &t, &key, &vel, &dur) != 4) continue;
+        evs.push_back ({ std::llround (t * kSampleRate), 1, key, vel });
+        evs.push_back ({ std::llround ((t + dur) * kSampleRate), 0, key, 0 });
+    }
+    std::fclose (f);
+    std::stable_sort (evs.begin(), evs.end(), [] (const Ev& a, const Ev& b) { return a.sample != b.sample ? a.sample < b.sample : a.order < b.order; });
+
+    PetrichorEngine e;
+    e.prepare (kSampleRate, 256);
+    EngineParams p;
+    p.windSpeedMs = 0.0f; p.windAir = 0.0f; p.rainLevel = 0.0f; p.rumbleMix = 0.0f;
+    p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = 0.0f; p.stereoWidth = 0.0f;
+    p.masterDb = 0.0f; p.character = character;
+    e.setParams (p);
+
+    const size_t n = (size_t) (seconds * kSampleRate);
+    std::vector<float> left (n), right (n);
+    size_t pos = 0, next = 0;
+    while (pos < n)
+    {
+        while (next < evs.size() && evs[next].sample <= (long long) pos)
+        {
+            if (evs[next].order == 1) e.noteOn (evs[next].key, evs[next].velocity);
+            else                      e.noteOff (evs[next].key);
+            ++next;
+        }
+        size_t chunk = std::min<size_t> (64, n - pos);
+        if (next < evs.size()) chunk = std::min<size_t> (chunk, (size_t) std::max<long long> (1, evs[next].sample - (long long) pos));
+        e.process (left.data() + pos, right.data() + pos, (int) chunk);
+        pos += chunk;
+    }
+    return tools::writeWav24 (path, left, right, kSampleRate) ? 0 : 1;
+}
+
 int main (int argc, char** argv)
 {
     const std::string arg = argc > 1 ? argv[1] : ".";
@@ -422,6 +473,8 @@ int main (int argc, char** argv)
         return renderBareNote (std::atoi (argv[2]), std::atoi (argv[3]), std::atof (argv[4]),
                                argc > 6 ? (float) std::atof (argv[6]) : 0.0f,
                                argc > 7 ? (float) std::atof (argv[7]) : 0.0f, argv[5]);
+    if (arg == "--events" && argc >= 5)
+        return renderBareEvents (argv[2], std::atof (argv[3]), argc > 5 ? (float) std::atof (argv[5]) : 0.0f, argv[4]);
     if (arg == "--calibrate")
     {
         calibrate (argc > 2 ? (float) std::atof (argv[2]) : 0.0f, argc > 3 ? std::atoi (argv[3]) : 3);
