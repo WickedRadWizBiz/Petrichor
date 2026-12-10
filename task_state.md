@@ -244,6 +244,18 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   audible; the 30 x 16 piano-cell scan (diag2 --keys all --layers all) not yet run (needs ~5 h of 2 cores; run when
   B11 is done); option to move KEYS onsets to the strike times (changes engine timing) not taken.
 
+- B11 round 1 (Opus 5.5 high, own worktree from b241ddc): dampers (two rates per key, fitted), first undamped key 90
+  (F#6, from rel70's own f1 and the tails of 90-94), release noise on G poles + local modes, pedal noise as modes,
+  RELS/PEDL sections (blob 2.70 MB). Builder: R1 release 1.85 dB mean (pass), R2 pedal 3.30 (limit 3.0), R3 harm*
+  15.2 (limit 3.0), R4/R5 pass, perf 1.2x. Director: R3 was mis-specified. The SFZ plays harm* under trigger=release
+  (Data/str_res.txt, "Release string resonances"), so they are release string resonance (damper landing + the
+  undamped top strings ringing in sympathy + residual bass partials), not pedal-down resonance. New item B18 for it
+  after B11 merges. Round 2 sent: merge main (B17 + B6r2 model), rerun release/pedal against model_final, pedal-up
+  budget 256, release tables within the audit's 2 % rule (audit to fail on breach), absolute release level vs the
+  SFZ rule (+-2 dB; explain key 96's +15.5 dB), measure the 128-sample staircase re-injection for sidebands (<= -60 dB),
+  keep the storm check.
+- Started: Sonnet 5.5 high critic on the analysis code (read-only); B12 (Sonnet 5.5 medium, own worktree from febae81).
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
