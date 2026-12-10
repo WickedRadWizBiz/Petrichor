@@ -37,5 +37,10 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   small quote/number fixes). Done; minors handed to the planner as notes. Literature gaps (JNDs, stereo, piano noise model)
   remain because the session network blocks arxiv/doi/pubmed/aes/dafx — environment limit, not re-run.
 
+- U1 round 2: pass (judge Opus 5.5; minors only: unused SPEED_OF_SOUND export, dead stormDistance read). Both carried
+  into the next commit. U1 done.
+- Prototype saved under research/prototype/ (ESPRIT multi-component fit: low/mid works, attack, late tail and treble do not).
+- P4 planner (Fable 5.2) launched: writes plans/piano-i-resynthesis.md from the audit, research and prototype.
+
 ## Next action
-- R1 round 2 after the P2 scope; U1 verdict; prototype numbers; then P4 plan (Fable).
+- Read the P4 plan; start build items in its order (large items: Opus 5.5 builder, Sonnet 5.5 high critic).

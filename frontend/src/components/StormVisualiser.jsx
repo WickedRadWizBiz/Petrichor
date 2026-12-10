@@ -6,7 +6,6 @@ import { clamp, formatDistance, noteName } from "../params";
 
 function readParams() {
   return {
-    stormDistance: getParamValue("storm_distance"),
     surface: getParamValue("rain_surface"),
     gustLength: getParamValue("gust_length"),
     turbulence: getParamValue("turbulence"),

@@ -218,4 +218,3 @@ export function velocityToDistance(velocity, maxDistance) {
   return maxDistance * clamp((127 - velocity) / 126, 0, 1);
 }
 
-export const SPEED_OF_SOUND = 343;
