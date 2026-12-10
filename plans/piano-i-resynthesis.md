@@ -202,6 +202,45 @@ they call for become item B18 (after B11's merge); R3 is information only until 
   velocity 45 at volume -4 dB, amp_veltrack 90-94 and rt_decay 6-9 dB/s per register group, harmS below 45 at 0 dB
   (amp_veltrack 90-95, rt_decay 7), and harmV3 (amp_veltrack 96, rt_decay 2) in its own group.
 
+[builder B18] As built.
+- Reference: Tools/hybrid/sfz_release.py renders the SFZ's release from the recordings. The note layer's sample is
+  faded by sfizz's amplitude-EG release, x exp(-9 / (T fs)) per sample with T = ampeg_release + the CC72 term
+  (1.001 s below key 89, 4 s for 89-94), down to 1e-4 and then a 50 ms linear fade. rel<n> and the zone's harmL/S and
+  harmV3 each play from their sample 0 at the release, by their group's rule. compare_release.py R3 scores the engine
+  against it with compare_to_recordings.py's metric functions, unchanged.
+- Dampers: the protocol's own rate, 9 / T on every string mode (8.99 /s below key 89, 2.25 /s at 89, none from 90;
+  release.py protocol_damper, written into RELS). B11's rates were measured on harm*, which now plays as tables, so
+  they counted that energy twice; release.py keeps fit_damper as evidence.
+- The damper on the body bank: each voice keeps a ledger of its share of the G states (what its strikes injected,
+  advanced exactly). When the damper lands, the share is moved into the pool at each pole's sigma + the damper's rate,
+  the largest first, up to 256 poles, until all but 1e-4 of the damping's benefit is taken. The other voices' shares
+  and the release tables' atoms ring on. The ledger starts from zero at a new note and is cleared of its damper by any
+  strike; a contact that lands after the damper is moved out at once.
+- HARM: 69 tables (harmL, harmS, harmV3 x 23 zones; keys 21-88), each RELS's form: atoms on the G poles (starts on a
+  512-sample grid, an optional extra decay of 6, 20 or 60 /s as its own pool mode) plus 16 local modes (the zone's
+  string partials x 1/3/8/20 /s and third-octave centres). Fitted from file sample 0 on the gate's band energies with
+  bandfit's machinery; the starts are searched coarse to fine (every 4 grid steps to 0.36 s, every 16 after, two at
+  each late knock, then +-2 steps around each kept start). Each table is held to the 2 % rule (harmL 859-894 atoms,
+  harmS 574-638, harmV3 642-662; HARM 611,140 bytes); HARM stores every table's source length in ms, and audit_blob
+  fails a breach or a zero length (in exact integer arithmetic: a table at exactly 2.000 % passes).
+- Joint polish: a release plays two tables, L or S with V3, and the recordings hold the same strings, so they add by
+  relative phase (sign-flipped sums are 3.4-4.4 dB apart in the gate's terms). Each L and S table is polished in sum
+  with its zone's V3 table (each mode: sign flip, x 0.71 or x 1.41, or unchanged) at the level ratios the SFZ gives at
+  note ages 0.25, 1 and 3 s. R3 2.86 dB after it, 3.22 before (pre-merge numbers).
+- Engine: PianoVoice::getBodyRelease adds the key's harm tables (PianoModel::harmTablesFor: the zone's harmL from
+  velocity 45 or harmS, and harmV3) with their rule's gain, x (1 - c) x the global gain; PianoBody plays them through
+  the release noise's per-key KeyRelease path, aged by the time since the strike (rt_decay). Up to 96 release tables
+  play at once (the oldest gives way). Piano II is untouched: (1 - c) = 0 plays nothing, and the bank share only
+  exists for I's body.
+- Timing and end, for both RELS and HARM: rel<n> opens with 2-50 ms (median 24 ms) before the gate's trim point, from
+  which B11's fit measured; the SFZ plays it from sample 0, so every start moves on by that lead-in on the 256 grid
+  (lead_steps; R1 now scores from the lead-in). Every table ends where its recording does: its pool modes fade at
+  100 /s and its atoms still on the bank move into the pool at sigma + 100 /s. Without the end, R3 was 3.45 dB.
+- Rerun from a model directory M (B19 may move the G poles; the fit reads only the recordings, global.npz and the
+  anchors): python3 Tools/hybrid/resynth/release.py --model-dir M --protocol-only (damper rates and lead-in),
+  python3 Tools/hybrid/resynth/harm.py --model-dir M --jobs N (fit, then the joint polish), then
+  python3 Tools/hybrid/resynth/blob.py splice --model-dir M.
+
 ### 2.7 Engine
 
 - `PianoHybrid` becomes `PianoModel` (Source/DSP/PianoModel.h/.cpp, Data/piano_model.bin). No `residual()`, no mu-law.
@@ -647,6 +686,27 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   Also: R1, R2 and R4 still pass; held notes bit-identical to before (I and II); Piano II bit-identical through
   releases and the pedal; storm k1v <= 1.0 / 2.0 dB; tests 0 failures; perf no worse than +10 %; audit PASS;
   deterministic.
+- [builder B18] Results, after merging main at 776806f (B19; the blob is B19's with B18's RELS and HARM spliced on).
+  R3 2.87 dB mean over 92 items (23 zone centres x V 40 / 100 x held 0.5 / 2 s), worst 4.36 (key 84 V 40 held 2 s),
+  PASS; by window attack 2.71, early 2.73, late 3.16. The same check on main before B18: 8.51, worst 11.16. Steps
+  (pre-merge): harm tables and the rel lead-in 3.45 / 5.74; the tables' end 3.22 / 4.72; the joint polish 2.86 / 4.35.
+  The worst item's attack window (6.2 dB) is the note model's: key 84's held note at V 40 and 2 s is about 10 dB
+  under the recording's in the release's first 100 ms (-77 vs -67 dB), with the note's fade the same 78 dB/s in both.
+  R1 2.75 / worst 3.33, R2 2.93 / 3.14, R4 passes (tests): unchanged. Held notes (PetrichorRender --note k 100 4,
+  keys 21/45/60/84/100, c 0 and 1) bit-identical to main; Piano II (c 1, resonance 0 and 0.5) bit-identical to main
+  through b11r2v's passage of releases, the pedal and a re-strike. k1v 0.67 dB (defaults) / 0.70 dB (max). Tests
+  1585 checks, 0 failures. CPU on the 64-voice benchmark, back to back against main: 8.44 vs 8.14 s (+3.7 %),
+  then 8.87 vs 8.62 s (+2.9 %). audit_blob PASS (3,028,431 bytes, 2.89 MB; largest HARM share 2.000 %, harmV3 zone
+  87); blob.py verify passes against B19's model_final with B18's release/. Demos bit-identical across two runs.
+
+**B21 Note decay against the recordings (treble and soft layers).** Opus. Depends: B20. [director, 2026-12-10]
+- Evidence: C7 V100 against C7v13 is -5.9 dB at 2 s and -13.5 dB at 3 s (equal at 0.5 s); C6 (key 84) held at V40 is
+  about 10 dB under the recording 2 s in (B18's decomposition, b18/diag/decomp.py: the note's level, not the
+  release's); the gate's late window, which is not in its pass line, reads 11.4-16.7 dB on C6, 6.8-7.7 on A7 and
+  5.6-7.7 on D#5. Suspects: S's decay fit in the treble, B19's T60 cap (min(2 x the loud layers' T60, 10 x the
+  analysed length)) on soft layers, and the room floor in the recordings.
+- Check: per anchor and layer, the note's 0.5 / 1 / 2 / 3 s levels within 1.5 dB of the recording, scored against the
+  recording's noise floor where it is within 6 dB of it; the gate not worse; B18's R3 and B20's checks still pass.
 
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the

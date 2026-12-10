@@ -1669,6 +1669,7 @@ void testRelease()
     EngineParams p = dryParams();
     p.resonance = 0.0f;                                    // the free strings would ring with the pedal's sound
     const size_t off = (size_t) kFs;                       // the release after 1 s (a block boundary of render())
+    bool harmOn = true;                                     // the release string resonance (B18) with the noise
     auto play = [&] (int key, int velocity, bool release, bool noise, bool classes, float character, std::vector<float>& l,
                      std::vector<float>& r, double seconds = 2.0)
     {
@@ -1680,6 +1681,7 @@ void testRelease()
         e.setParams (q);
         e.setModelClasses (classes, classes);
         e.setModelNoises (noise, noise);
+        e.setReleaseResonance (harmOn && noise, true);     // the release's sounds: noise and resonance together
         render (e, seconds, l, r, [&] (size_t pos) {
             if (pos == 0) e.noteOn (key, velocity);
             if (release && pos == off) e.noteOff (key);
@@ -1732,18 +1734,28 @@ void testRelease()
         }
         std::vector<double> yl (n, 0.0), yr (n, 0.0);
         const size_t stepSamples = (size_t) std::llround (pm.releaseStep() * kFs);
-        auto add = [&] (double sigma, double hz, std::complex<float> aL, std::complex<float> aR, int startSteps)
+        // The table ends where its recording does: from there every mode fades at kEndRate on top of its decay
+        // (the pool from the start of that 32-sample chunk, as it renders whole chunks).
+        const size_t end = (size_t) std::llround (pm.releaseSeconds (key) * kFs);
+        auto add = [&] (double sigma, double hz, std::complex<float> aL, std::complex<float> aR, int startSteps, bool pool)
         {
-            if (! (hz < 0.49 * kFs))
+            const size_t from = (size_t) startSteps * stepSamples, fadeAt = pool ? end / 32 * 32 : end;
+            if (! (hz < 0.49 * kFs) || from >= end)
                 return;
             const std::complex<double> rot = std::exp (std::complex<double> (-sigma / kFs, 2.0 * M_PI * hz / kFs));
+            const double fade = std::exp (-PianoBody::kEndRate / kFs);
             std::complex<double> zl (aL.real(), aL.imag()), zr (aR.real(), aR.imag());
-            for (size_t i = (size_t) startSteps * stepSamples; i < n; ++i)
+            for (size_t i = from; i < n; ++i)
             {
                 yl[i] += 0.25 * zl.real();
                 yr[i] += 0.25 * zr.real();
                 zl *= rot;
                 zr *= rot;
+                if (i >= fadeAt)
+                {
+                    zl *= fade;
+                    zr *= fade;
+                }
             }
         };
         int extra = 0;
@@ -1753,12 +1765,13 @@ void testRelease()
             if (pm.bodyKind (a.pole) == PianoModel::kBodyNoiseFloor)
                 continue;
             extra += a.extra > 0.0f ? 1 : 0;
-            add ((double) pm.bodyDecay (a.pole) + (double) a.extra, (double) pm.bodyFreq (a.pole), a.amp[0], a.amp[1], a.startSteps);
+            add ((double) pm.bodyDecay (a.pole) + (double) a.extra, (double) pm.bodyFreq (a.pole), a.amp[0], a.amp[1], a.startSteps,
+                 a.extra > 0.0f);
         }
         for (int i = 0; i < pm.releaseLocalCount (key); ++i)
         {
             const auto m = pm.releaseLocal (key, i);
-            add ((double) m.decay, (double) m.freq, m.amp[0], m.amp[1], m.startSteps);
+            add ((double) m.decay, (double) m.freq, m.amp[0], m.amp[1], m.startSteps, true);
         }
         double e = 0, d = 0;
         for (size_t i = 0; i < n; ++i)
@@ -1772,7 +1785,9 @@ void testRelease()
                      key, pm.releaseAtomCount (key), extra, pm.releaseLocalCount (key), nullDb);
     }
 
-    // The release noise in the engine is the body's at the SFZ's level: 10^((-37 - 2 age) / 20) x track(v) x I's gain.
+    // The release noise in the engine is the body's at the SFZ's level: 10^((-37 - 2 age) / 20) x track(v) x I's gain
+    // (the string resonance off: testReleaseResonance holds it to its own rule).
+    harmOn = false;
     for (int velocity : { 127, 64 })
     {
         std::vector<float> l1, r1, l0, r0;
@@ -1814,6 +1829,7 @@ void testRelease()
         play (60, velocity, false, false, true, 0.0f, l3, r3, 1.6);
         CHECK (l2 == l3 && r2 == r3, "V%d: no release, no noise", velocity);
     }
+    harmOn = true;
     {   // A key whose note has fallen silent still makes its release noise (the SFZ plays rel<n> at every release):
         // A7 at V 60 held 3 s, its voice idle before the note-off; the noise is the body's at the rule's level for
         // that age, once.
@@ -1936,6 +1952,122 @@ std::vector<std::uint8_t> embeddedModelBytes()
     for (size_t i = 0; i < b.size(); ++i)
         b[i] = (std::uint8_t) ((data::pianoModelWords[i >> 2] >> (8u * (unsigned) (i & 3u))) & 0xFFu);
     return b;
+}
+
+void testReleaseResonance()
+{
+    std::printf ("Piano I's release string resonance (HARM) and the damper on the body bank (B18)\n");
+    const auto& pm = PianoModel::instance();
+    CHECK (pm.harmTables() == 69, "the blob holds the SFZ's 69 harm tables (harmL, harmS, harmV3 x 23 zones): %d", pm.harmTables());
+    if (pm.harmTables() == 0)
+        return;
+    bool regionsOk = true;
+    for (int key = 21; key <= 108; ++key)
+        for (int velocity : { 1, 44, 45, 127 })
+        {
+            int t[4] = { -1, -1, -1, -1 };
+            const int n = pm.harmTablesFor (key, velocity, t, 4);
+            if (key > 88)
+                regionsOk &= n == 0;
+            else
+                regionsOk &= n == 2 && pm.harmSet (t[0]) == (velocity >= 45 ? PianoModel::kHarmL : PianoModel::kHarmS)
+                             && pm.harmSet (t[1]) == PianoModel::kHarmV3 && std::abs (pm.harmZone (t[0]) - key) <= 1
+                             && pm.harmZone (t[1]) == pm.harmZone (t[0]);
+        }
+    CHECK (regionsOk, "every release of keys 21-88 plays its zone's harmL (velocity >= 45) or harmS, and harmV3; none above");
+
+    EngineParams p = dryParams();
+    p.resonance = 0.0f;
+    const size_t off = 188 * 128;                          // the release after 0.501 s (a block boundary of render())
+    auto play = [&] (int key, int velocity, bool harm, bool damp, bool noise, std::vector<float>& l, std::vector<float>& r,
+                     double seconds = 1.6)
+    {
+        PetrichorEngine e;
+        e.setParams (p);
+        e.prepare (kFs, 512);
+        e.setParams (p);
+        e.setModelNoises (noise, noise);
+        e.setReleaseResonance (harm, damp);
+        render (e, seconds, l, r, [&] (size_t pos) {
+            if (pos == 0) e.noteOn (key, velocity);
+            if (pos == off) e.noteOff (key);
+        });
+    };
+
+    // The resonance in the engine is the body's tables at the SFZ's level for their regions:
+    // 10^((volume - rt_decay age) / 20) x track(v) / track_note(v) x I's gain.
+    for (int velocity : { 100, 40 })
+    {
+        const int key = 57;
+        std::vector<float> l1, r1, l0, r0;
+        play (key, velocity, true, true, true, l1, r1);
+        play (key, velocity, false, true, true, l0, r0);
+        CHECK (std::equal (l1.begin(), l1.begin() + (std::ptrdiff_t) off, l0.begin()), "V%d: nothing before the release", velocity);
+        int t[2];
+        const int tables = pm.harmTablesFor (key, velocity, t, 2);
+        const size_t n = l1.size() - off;
+        std::vector<double> yl (n, 0.0), yr (n, 0.0);
+        for (int j = 0; j < tables; ++j)
+        {
+            PianoBody body;
+            body.prepare (kFs);
+            body.setStereoWidth (p.stereoWidth);
+            BodyRelease rel;
+            rel.valid = true;
+            rel.key = key;
+            rel.harmCount = 1;
+            rel.harm[0] = t[j];
+            rel.harmGain[0] = 1.0f;
+            body.release (rel);
+            std::vector<float> bl (n), br (n);
+            for (size_t pos = 0; pos < n; pos += 32)
+            {
+                body.render (bl.data() + pos, br.data() + pos, (int) std::min<size_t> (32, n - pos));
+                body.controlTick();
+            }
+            const auto rule = pm.harmRule (t[j]);
+            const double v = velocity / 127.0, soft = 1.0 - v * v;
+            const double age = (double) off / kFs;
+            const double g = std::pow (10.0, ((double) rule.volumeDb - (double) rule.ageDbPerSecond * age
+                                              + (double) PianoVoice::modelGainDb() + (double) p.pianoLevelDb) / 20.0)
+                             * (1.0 - rule.veltrack * soft) / (1.0 - pm.harmNoteVeltrack() * soft);
+            for (size_t i = 0; i < n; ++i)
+            {
+                yl[i] += g * (double) bl[i];
+                yr[i] += g * (double) br[i];
+            }
+        }
+        double e = 0, d = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const double x = (double) l1[off + i] - (double) l0[off + i];
+            e += x * x;
+            d += (x - yl[i]) * (x - yl[i]);
+        }
+        const double nullDb = 10.0 * std::log10 (d / std::max (e, 1e-30));
+        CHECK (tables == 2 && e > 0.0 && nullDb < -55.0, "key %d V%d: the string resonance is its %d tables at the SFZ's level (null %.1f dB)",
+               key, velocity, tables, nullDb);
+        std::printf ("  key %d V%d: harm%s + harmV3 vs the body's tables at the SFZ level: null %.1f dB\n", key, velocity,
+                     velocity >= 45 ? "L" : "S", nullDb);
+    }
+
+    // The damper takes the voice's share of the body bank with it (the SFZ fades the whole note): with the release
+    // tables off, the note after its release against the same note with the bank left ringing.
+    for (int key : { 33, 57, 81 })
+    {
+        std::vector<float> ld, rd, lk, rk;
+        play (key, 100, false, true, false, ld, rd);
+        play (key, 100, false, false, false, lk, rk);
+        CHECK (std::equal (ld.begin(), ld.begin() + (std::ptrdiff_t) off, lk.begin()), "key %d: the share changes nothing before the release", key);
+        const size_t w = (size_t) (0.1 * kFs);
+        const double held = levelDb (ld, rd, off - w, w);
+        const double damped = levelDb (ld, rd, off + (size_t) (0.5 * kFs), w), kept = levelDb (lk, rk, off + (size_t) (0.5 * kFs), w);
+        // The strings fall 9 / T: 39 dB in 0.5 s; the bank's share as well, so the note falls at least 35 dB.
+        CHECK (held - damped > 35.0 && kept - damped > 3.0, "key %d: 0.5 s after the release the note is %.1f dB down (bank left ringing: %.1f)",
+               key, held - damped, held - kept);
+        std::printf ("  key %d V100: 0.5 s after the release %.1f dB under the held note (%.1f with the body bank left ringing)\n",
+                     key, held - damped, held - kept);
+    }
 }
 
 void testPianoModelRoundTrip()
@@ -2194,6 +2326,7 @@ int main()
     testPianoIIsSynthesised();
     testPianoBody();
     testRelease();
+    testReleaseResonance();
     testStrouhalLfoRate();
     testRainCoupling();
     testThunderIsTheHammer();

@@ -310,6 +310,20 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   (f1e63a5); the level rule takes a forced limit max(1.0, forced + 0.5) dB; the remainder is B20. Web test build
   to be republished with B19.
 
+- B18 (Opus 5.5 high, own worktree) passed. The harm* recordings as 69 measured tables (23 zones x harmL / harmS /
+  harmV3) in a HARM section, each <= 2 % of its recording, played by the SFZ's rule through KeyRelease; the damper
+  follows the SFZ's release fade (9/T: 8.99 /s, 2.25 /s from key 89; B11's harm-measured rates would count the harm
+  energy twice); release tables end with their recordings; the rel noise starts at the sampler's lead-in. Merged main
+  (B19) itself; GLOB unchanged, so RELS and HARM were spliced onto B19's blob. Director, independently: clean build,
+  0 warnings; 1585 checks, 0 failures; audit PASS (3.03 MB, largest HARM 2.000 %); R1 2.75, R2 2.93, R3 2.87 mean /
+  4.36 worst (main 8.51 / 11.16, builder's figure); 44 held notes bit-identical to main (I and II, keys 21-108,
+  V30 / 100, 4 s); Piano II bit-identical through the passage at resonance 0 / 0.5; k1v 0.67 / 0.70 dB (main the
+  same); CPU 8.95 / 8.54 s vs main 8.99 / 8.81 s back to back; the worst block when 64 keys release or the pedal
+  lifts over 64 keys is no worse than main's (both 1.4-2.3 ms per 64 samples on a loaded machine: a B14 item).
+  Decisions: accept the protocol damper, R1's lead-in cut (unchanged 2.75), the env switches. Carried: key 84's held
+  level and C7's decay to B21 (new); research/b18-harm/r3_resid.py and r3_scan.py import removed constants, fix or
+  retire in B16. Merged (see the merge commit after 776806f).
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,

@@ -20,3 +20,4 @@
 | B12 off-anchor keys + velocity | code, medium, script | Sonnet 5.5 medium | Sonnet 5.5 medium | 1 | off-anchor pass; velocity check moved to B19 |
 | B11 release, dampers, pedal | code, large, script | Opus 5.5 high | Opus 5.5 high | 2 | R3 rescoped to B18 in round 1; director re-ran build, tests, audit, R1-R3, k1v, Piano II passages; merged |
 | B19 every velocity holds | code, large, script | Opus 5.5 high | Opus 5.5 high | 3 | stopped at the cap; director re-ran build, tests, gate, R1/R2, k1v, Piano II, full velocity scans vs main; merged as net gain, rest to B20 |
+| B18 release string resonance | code, large, script | Opus 5.5 high | Opus 5.5 high | 1 | director re-ran build, tests, audit, R1-R3, held notes, Piano II passage, k1v, CPU and release-block timing; merged |
