@@ -8,20 +8,20 @@ metric (trimmed, band_levels, third_octave and level_gain imported from compare_
       on) against rel<key - 20>, trimmed as the gate trims a recording; the synthesis is aligned at the release and cut
       to the recording's length, and scored at its own level (gain 0) over KEYS_R1 (12 keys across the keyboard).
   R2  the pedal's sound: `--body-pedal <table>` against pedalD1/2 and pedalU1/2, the same way.
-  R3  information only (plan 2.6: item B18): the damped release, a note held HOLD_S at V = VELOCITY_R3 and released
-      (`--events`, release noise and pedal off), from its release on, against harmL<note>. The SFZ plays harm* at the
-      note's release ("Release string resonances", trigger=release): the string as the dampers land on it plus the
-      undamped strings ringing in sympathy, which the engine does not model yet (B18). The harm recording is taken
-      from its peak (it starts with an editing fade-in) and the comparison is level-aligned (how long and how hard the
-      recorded note was held is unknown: the check is the decay's shape per band). It does not count in the exit
-      status.
+  R3  the release as the SFZ plays it (item B18): a note held HOLD_R3 at V in VELOCITIES_R3 and released, the engine
+      (`--events`: the damped strings and the body ringing on, the release noise and the release string resonance
+      harm*, all at their rules; recording units: the render divided by Piano I's global gain, `--model-gain`) from the
+      release on, against sfz_release.py's reference (the note's velocity layer with its amplitude-EG release fade,
+      plus rel<n> and the harm* zone by the SFZ's rule, from the recordings), both high-passed as the gate trims and
+      cut to SECONDS_R3 from the release. Every harm zone's centre key (A0 .. D#6), V 40 (harmS) and V 100 (harmL),
+      held 0.5 and 2 s. Scored at gain 0 (both are in recording units); pass: mean <= LIMIT_DB, worst <= WORST_R3_DB.
 
 Each item's distance is the mean of the gate's windows that hold scored cells (attack 0-0.25 s, early 0.25-1 s,
-late 1 s on). A check passes when the mean over its items is within LIMIT_DB.
+late 1 s on). A check passes when the mean over its items is within LIMIT_DB (R3: and its worst within WORST_R3_DB).
 
     python3 Tools/hybrid/compare_release.py [--render build-engine/PetrichorRender] [--samples DIR] [--json OUT]
-                                            [--only R1 R2 R3]
-Exit status 0 when R1 and R2 (those run) pass.
+                                            [--only R1 R2 R3] [--keys 21 33 ...] [--jobs N]
+Exit status 0 when every check run passes.
 """
 
 import argparse
@@ -38,17 +38,21 @@ import soundfile as sf
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import compare_to_recordings as C          # noqa: E402  (the gate's metric, used as is)
+import sfz_release as SR                   # noqa: E402  (the SFZ's release protocol, from the recordings)
 from resynth import io as rio              # noqa: E402
 
 FS = 48000
 LIMIT_DB = 3.0
 KEYS_R1 = [int(round(k)) for k in np.linspace(21, 108, 12)]
 PEDAL_TABLES = ["pedalD1", "pedalD2", "pedalU1", "pedalU2"]      # the blob's PEDL order (resynth/pedal.py)
-HARM_R3 = [("A0", 21), ("A1", 33), ("A2", 45), ("A3", 57), ("A4", 69), ("A5", 81)]
-VELOCITY_R3 = 100
-HOLD_S = 2.0
+KEYS_R3 = list(range(SR.FIRST_HARM_KEY, SR.LAST_HARM_KEY + 1, 3))      # every harm zone's centre, A0 .. D#6
+VELOCITIES_R3 = (40, 100)             # harmS (below 45), harmL
+HOLDS_R3 = (0.5, 2.0)
+SECONDS_R3 = 1.5
+WORST_R3_DB = 4.5
+PRE_R3 = 0.010                        # --events' note-on time (s)
 RENDER_GAIN = 0.25                    # --body-release / --body-pedal render level (scaled back by 1 / RENDER_GAIN)
-INFO_ONLY = ("R3",)
+INFO_ONLY = ()
 
 
 def floors_of(x):
@@ -108,39 +112,59 @@ def check_r2(renderer, samples, tmp):
     return rows
 
 
-def check_r3(renderer, samples, tmp):
-    rows = []
-    for note, key in HARM_R3:
-        rec = C.trimmed(load(samples, f"harmL{note}"))
-        bl = C.band_levels(0.5 * (rec[:, 0] + rec[:, 1]))[1]
-        peak = int(np.argmax(10 * np.log10(np.sum(10 ** (bl / 10), axis=0) + 1e-30)[: int(0.5 * FS / 1024)]))
-        rec = rec[peak * 1024:]
-        ev = os.path.join(tmp, f"harm{key}.txt")
-        with open(ev, "w") as f:
-            f.write(f"0.01 {key} {VELOCITY_R3} {HOLD_S}\n")
-        out = os.path.join(tmp, f"harm{key}.wav")
-        seconds = 0.01 + HOLD_S + len(rec) / FS + 0.05
-        render([renderer, "--events", ev, str(seconds), out], env=dict(PETRICHOR_RELEASE="off", PETRICHOR_PEDAL="off"))
-        syn, _ = sf.read(out, dtype="float64", always_2d=True)
-        syn = syn[int(round((0.01 + HOLD_S) * FS)):]
-        rows.append(dict(item=f"harmL{note} (key {key}, from its peak at {peak * 1024 / FS:.2f} s)",
-                         **score(rec, syn, aligned=True)))
-    return rows
+def r3_pair(renderer, samples, key, velocity, hold, tmp, model_gain_db, env=None, parts=None):
+    """(reference, engine) from the release on, SECONDS_R3 long, recording units, high-passed as the gate trims."""
+    margin = 0.25
+    ref = SR.render(samples, key, velocity, hold, SECONDS_R3 + 2 * margin, pre_s=margin,
+                    **({} if parts is None else dict(parts=parts)))
+    ref = rio.highpass(ref)[int(margin * FS):][:int(SECONDS_R3 * FS)]
+    ev = os.path.join(tmp, f"ev{key}_{velocity}_{hold}.txt")
+    with open(ev, "w") as f:
+        f.write(f"{PRE_R3} {key} {velocity} {hold}\n")
+    out = os.path.join(tmp, f"r3_{key}_{velocity}_{hold}.wav")
+    render([renderer, "--events", ev, str(PRE_R3 + hold + SECONDS_R3 + margin), out], env=env)
+    syn = sf.read(out, dtype="float64", always_2d=True)[0] * 10 ** (-model_gain_db / 20)
+    off = int(round((PRE_R3 + hold) * FS))
+    syn = rio.highpass(syn)[off:][:int(SECONDS_R3 * FS)]
+    return ref, syn
 
 
-def report(name, rows, what):
+def model_gain(renderer):
+    return float(subprocess.run([renderer, "--model-gain"], check=True, capture_output=True, text=True).stdout.split()[0])
+
+
+def _r3_item(args):
+    renderer, samples, key, velocity, hold, tmp, g = args
+    ref, syn = r3_pair(renderer, samples, key, velocity, hold, tmp, g)
+    st = "L" if velocity >= SR.HARM_LOVEL else "S"
+    return dict(item=f"key {key:3d} ({SR.note_name(key)}, harm{st}) V {velocity:3d} held {hold} s",
+                key=key, velocity=velocity, hold=hold, **score(ref, syn, aligned=False))
+
+
+def check_r3(renderer, samples, tmp, keys=None, jobs=1):
+    g = model_gain(renderer)
+    items = [(renderer, samples, k, v, h, tmp, g) for k in (keys or KEYS_R3) for v in VELOCITIES_R3 for h in HOLDS_R3]
+    if jobs > 1:
+        import multiprocessing as mp
+        with mp.get_context("fork").Pool(jobs) as pool:
+            return list(pool.imap(_r3_item, items))
+    return [_r3_item(i) for i in items]
+
+
+def report(name, rows, what, worst_limit=None):
     d = [r["distance"] for r in rows]
-    mean = float(np.nanmean(d))
-    ok = mean <= LIMIT_DB
+    mean, worst = float(np.nanmean(d)), float(np.nanmax(d))
+    ok = mean <= LIMIT_DB and (worst_limit is None or worst <= worst_limit)
     print(f"{name}: {what}")
     for r in rows:
-        w = " ".join(f"{k} {r['gain0' if name != 'R3' else 'aligned'][k]:5.2f}" for k in ("attack", "early", "late")
-                     if k in r["gain0" if name != "R3" else "aligned"])
+        w = " ".join(f"{k} {r['gain0'][k]:5.2f}" for k in ("attack", "early", "late") if k in r["gain0"])
         print(f"  {r['item']:<44} {w:<36} -> {r['distance']:5.2f} dB  (level-aligned {distance(r['aligned']):5.2f}, "
               f"level offset {r['level_gain']:+6.2f} dB)")
-    verdict = ("information only (B18)" if name in INFO_ONLY else "PASS" if ok else "FAIL") + f": mean <= {LIMIT_DB} dB"
-    print(f"  MEAN {mean:.2f} dB, worst {np.nanmax(d):.2f} dB   [{verdict}]")
-    return dict(rows=rows, mean=mean, worst=float(np.nanmax(d)), passed=ok, information_only=name in INFO_ONLY)
+    rule = f"mean <= {LIMIT_DB} dB" + ("" if worst_limit is None else f", worst <= {worst_limit} dB")
+    verdict = ("information only" if name in INFO_ONLY else "PASS" if ok else "FAIL") + ": " + rule
+    print(f"  MEAN {mean:.2f} dB, worst {worst:.2f} dB (level-aligned mean "
+          f"{float(np.nanmean([distance(r['aligned']) for r in rows])):.2f})   [{verdict}]")
+    return dict(rows=rows, mean=mean, worst=worst, passed=ok, information_only=name in INFO_ONLY)
 
 
 def main():
@@ -149,6 +173,8 @@ def main():
     ap.add_argument("--samples", default=rio.DEFAULT_SAMPLES)
     ap.add_argument("--json", default=None)
     ap.add_argument("--only", nargs="*", default=["R1", "R2", "R3"])
+    ap.add_argument("--keys", type=int, nargs="*", default=None, help="R3 on these keys only (default: KEYS_R3)")
+    ap.add_argument("--jobs", type=int, default=1, help="R3 items rendered in parallel")
     a = ap.parse_args()
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
@@ -159,9 +185,9 @@ def main():
             results["R2"] = report("R2", check_r2(a.render, a.samples, tmp),
                                    "pedal sound vs pedalD/U, at the fitted level (gain 0)")
         if "R3" in a.only:
-            results["R3"] = report("R3", check_r3(a.render, a.samples, tmp),
-                                   f"damped release (V {VELOCITY_R3}, held {HOLD_S} s) vs harmL, from the peak, "
-                                   "level-aligned (information: the release string resonance is B18)")
+            results["R3"] = report("R3", check_r3(a.render, a.samples, tmp, a.keys, a.jobs),
+                                   f"the release ({SECONDS_R3} s from note-off, held {' / '.join(map(str, HOLDS_R3))} s) vs "
+                                   "the SFZ's release protocol from the recordings, at gain 0", worst_limit=WORST_R3_DB)
     if a.json:
         with open(a.json, "w") as f:
             json.dump(results, f, indent=1)
