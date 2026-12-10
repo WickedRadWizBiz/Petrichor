@@ -20,8 +20,8 @@ struct StrikeSettings
     float absorption      = 0.5f;    // 0..1, scales alpha(f): how strongly distance darkens the strike
     float crackLevel      = 0.5f;    // broadband crack S(t) = A e^(-t/tau) n(t) in the hammer force
     float multipath       = 0.2f;    // 0..1, rolling multipath in the hammer-string contact
-    float rumbleLevel     = 0.5f;    // 0..1, rumble aftertouch level (reserved for B10: inert for now)
-    float rumbleSeconds   = 3.5f;    // how long the rumble lasts (reserved for B10: inert for now)
+    float rumbleLevel     = 0.5f;    // 0..1, rumble aftertouch: -38 + 24 x level dB under the note (0 = off)
+    float rumbleSeconds   = 3.5f;    // rumble aftertouch time scale T (s), x (0.5 + 0.5 d)
     float character       = 0.0f;    // 0 = I, the Salamander grand (Yamaha C5) synthesised; 1 = II, Rhodes-style tine piano
     float stereoWidth     = 0.7f;    // 0..1; I: 0.7 = as recorded, 0 = mono; II: key pan and mode-pair width
     bool  softPedal       = false;   // una corda
@@ -60,7 +60,12 @@ struct VoiceWindSettings
     into its aftersound (frequencies and decays geometric, amplitudes linear), the rest fade out.
 
     THUNDER IS THE HAMMER-STRING INTERACTION: velocity is distance, the force carries the crack and
-    the soft re-contacts, and every mode's drive is weighted by exp(-alpha(f) x).
+    the soft re-contacts, and every mode's drive is weighted by exp(-alpha(f) x). Below middle C a
+    gentle rumble "aftertouch" follows: a low-frequency force on the string with thunder's rumble
+    spectrum |HP1 LP2|, one tone per partial below 400 Hz (f_r = A m(t) sum_g b_g cos(W_g t + phi_g)),
+    through the same drives, so it reaches the output only through the string's own modes. Its level
+    A is set open loop at the strike, from the predicted rumble and note powers, so the rumble stays a
+    fixed number of dB under the note (see startRumble()). The damper stops it.
 
     WIND (fused) bends the string modes (f ~ U) and tilts their weights; RAIN (fused) lands on the
     strings as impulses and hiss, scaled by the strike's open-loop reference energy.
@@ -125,6 +130,13 @@ public:
     int getNumActiveModes() const noexcept { return numModes; }
     int getForceLength() const noexcept    { return forceLength; }
     const float* getForce() const noexcept { return force.data(); }
+    /** Frequency of mode i (Hz; 0 for an unused slot), i < getNumActiveModes(). */
+    float getModeHz (int i) const noexcept { return i >= 0 && i < kMaxModes ? modeHz[i] : 0.0f; }
+    /** Rumble aftertouch of the latest strike: true while its force runs, the number of modes it drives,
+        and the time (s after the strike) its force ends. */
+    bool  isRumbling() const noexcept          { return rumble.on; }
+    int   getRumbleModeCount() const noexcept  { return rumble.on ? rumble.count : rumble.lastCount; }
+    float getRumbleSeconds() const noexcept    { return rumble.endSeconds; }
     /** True when the latest strike came from PianoModel (Piano I or the I <-> II morph). */
     bool usesModel() const noexcept        { return modelStrike; }
 
@@ -138,6 +150,9 @@ public:
 
     /** How strongly thunder's register overlaps a key: 0 from middle C up, rising to 1 at A0 (for the rumble aftertouch). */
     static float thunderKeyWeight (int midiKey) noexcept;
+
+    /** The rumble aftertouch's level across the keys below middle C (amplitude, 1 at A0); 0 from middle C up. */
+    static float rumbleKeyGain (int midiKey) noexcept;
 
 private:
     struct HammerSetup
@@ -158,6 +173,9 @@ private:
     void  updateWeights (float centreHz, float emphasis, float tilt) noexcept;
     void  updateCoefficients() noexcept;
     void  trimSilentModes() noexcept;
+    void  startRumble (const StrikeSettings& s, int midiKey) noexcept;
+    void  renderRumble (int n) noexcept;
+    void  endRumble() noexcept;
 
     float fs = 48000.0f;
 
@@ -201,8 +219,27 @@ private:
     // model's exact one, and this keeps a slow mode's phase and decay true over many seconds.
     alignas (32) float corrRe[kMaxModes] {};
     alignas (32) float corrIm[kMaxModes] {};
+    // The complex state the latest strike leaves in each mode (open loop): the note the rumble is measured against.
+    alignas (32) float noteRe[kMaxModes] {};
+    alignas (32) float noteIm[kMaxModes] {};
     int numModes = 0;
     bool poleCorrection = false;
+
+    // Rumble level prediction scratch (kept off the stack, allocated in prepare()). Modes closer than
+    // 4 Hz form a cluster (a partial's unison components): within one the note's and the rumble's
+    // components add coherently (beats included), and clusters add as powers.
+    struct RumbleScratch
+    {
+        int   order[kMaxModes] {}, cluster[kMaxModes] {}, candidates[kMaxModes] {}, tone[kMaxModes] {};
+        float score[kMaxModes] {};
+        float aRe[kMaxModes] {}, aIm[kMaxModes] {}, eRe[kMaxModes] {}, eIm[kMaxModes] {}; // note: c s, its step
+        float crackP[kMaxModes] {}, crackQ[kMaxModes] {};   // the crack's expected output power per mode, its step
+        float sRe[kMaxModes] {}, sIm[kMaxModes] {};    // rumble: each driven mode's state per unit A
+        float qRe[kMaxModes] {}, qIm[kMaxModes] {};    // z^N (one grid step)
+        float kRe[kMaxModes] {}, kIm[kMaxModes] {};    // what one step of its tone at unit m and phase 0 adds
+        float cRe[kMaxModes] {}, cIm[kMaxModes] {};    // mono output coefficient
+    };
+    std::vector<RumbleScratch> rumbleScratch; // one element, allocated in prepare()
 
     // Strike scratch (kept off the stack): the model's modes before they are laid out.
     struct ModelScratch
@@ -228,11 +265,16 @@ private:
     std::vector<float> crackForce, crackScratch; // the crack, kept apart: it drives the modes by their shape
     int maxExcitation = 0, maxForce = 0;
     int forceLength = 0, forcePos = 0, stepAt = -1, measuredLength = 0, currentPulseLength = 0;
+    // The latest contact's taps (gain, delay in samples, one-pole coefficient), for the rumble's note prediction.
+    int   tapCount = 0;
+    int   tapDelay[8] {};
+    float tapGain[8] {}, tapCoef[8] {};
 
     // Per-chunk scratch for the block inner loop.
     alignas (32) float accL[kChunk][kLanes] {};
     alignas (32) float accR[kChunk][kLanes] {};
     alignas (32) float chunkForce[kChunk] {}, chunkDiff[kChunk] {}, chunkCrack[kChunk] {}, chunkStep[kChunk] {};
+    alignas (32) float chunkRumble[kChunk] {};
     alignas (32) float monoL[kChunk] {}, monoR[kChunk] {};
 
     // State
@@ -264,7 +306,7 @@ private:
     float lfoValue = 0.0f;
 
     // Irregular swells t_k, width tau_k, height a_k: r(t) = sum a_k (u/tau_k) e^(1 - u/tau_k), u = t - t_k.
-    // Used by the rumble aftertouch (B10). Not instantiated or run yet.
+    // The rumble aftertouch's envelope m(t) = min(r(t), 1.2).
     struct SwellTrain
     {
         static constexpr int kMaxSwells = 5;
@@ -299,8 +341,51 @@ private:
             }
             return acc;
         }
+
+        /** When the train has faded: every swell is 8 widths past its start (x e^(1-x) < 0.008, -43 dB). */
+        float end() const noexcept
+        {
+            float t = 0.0f;
+            for (int i = 0; i < count; ++i)
+                t = std::max (t, time[i] + 8.0f * width[i]);
+            return t;
+        }
     };
     float windSwell = 1.0f;
+
+    // The rumble aftertouch: a force on the string, f_r = A m(t) sum_g b_g cos(W_g t + phi_g): thunder's
+    // low-frequency rumble (spectrum |HP1|^2 |LP2|^2) at the string's own clusters g below 400 Hz, where alone
+    // a string answers a force, each with a random phase from its own generator (voice seed x strike count
+    // x key, so no other random sequence moves). By superposition it runs as a small bank beside the main
+    // one: the driven modes' rumble states start at zero, step with the main bank's poles (wind pitch,
+    // damper, pole correction) and output coefficients, and are added into the main states when the force
+    // ends. Only modes within 40 dB of the most strongly driven one get a lane. So the extra cost is only
+    // for the driven modes while the rumble lasts, and with the rumble off the main bank is exactly what it was.
+    static constexpr int kMaxRumbleModes = 128;   // 16 lane groups
+    static constexpr int kMaxRumbleTones = 32;
+    struct Rumble
+    {
+        bool  on = false;
+        int   count = 0, lastCount = 0;           // driven modes (lanes past count are idle)
+        int   top = 0;                            // the main bank keeps modes [0, top) while the rumble runs
+        int   sample = 0, endSample = 0;          // samples since the strike; when the force stops
+        float endSeconds = 0.0f;
+        float amp = 0.0f, envelope = 0.0f;        // A; m(t) at the end of the latest chunk
+        int   tones = 0, toneTop = 0;             // tones; rounded up to whole lane groups (idle: b = 0)
+        alignas (32) float toneRe[kMaxRumbleTones] {};     // e^(j (W t + phi))
+        alignas (32) float toneIm[kMaxRumbleTones] {};
+        alignas (32) float toneStepRe[kMaxRumbleTones] {}; // e^(j W)
+        alignas (32) float toneStepIm[kMaxRumbleTones] {};
+        alignas (32) float toneAmp[kMaxRumbleTones] {};    // b_g
+        SwellTrain swells;
+        Rng rng { 0x5EEDu };
+        int index[kMaxRumbleModes] {};
+        alignas (32) float re[kMaxRumbleModes] {}; // state per unit drive s' (the mode's rumble state is D s')
+        alignas (32) float im[kMaxRumbleModes] {};
+        alignas (32) float dr[kMaxRumbleModes] {}; // drive D = dII + dI (0 in idle lanes)
+        alignas (32) float di[kMaxRumbleModes] {};
+    } rumble;
+    uint32_t voiceSeed = 0, strikeCount = 0;
 
     // II's soundboard knock that accompanies the strike (heard directly, panned with the key).
     struct Thump

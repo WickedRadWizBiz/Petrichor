@@ -60,8 +60,8 @@ StrikeSettings PetrichorEngine::makeStrikeSettings() const noexcept
     s.absorption     = params.airAbsorption;
     s.crackLevel     = params.crackLevel;
     s.multipath      = 0.67f * params.crackLevel; // the hammer's soft re-contacts belong to the strike
-    s.rumbleLevel    = params.rumbleMix;          // reserved for the rumble aftertouch (B10); inert until then
-    s.rumbleSeconds  = params.rumbleDecayS;       // likewise (B10)
+    s.rumbleLevel    = params.rumbleMix;          // rumble aftertouch below C4: -38 + 24 x mix dB under the note
+    s.rumbleSeconds  = params.rumbleDecayS;       // its swell train's time scale T (s)
     s.character      = params.character;
     s.stereoWidth    = params.stereoWidth;
     s.softPedal      = softPedal;

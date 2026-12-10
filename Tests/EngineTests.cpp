@@ -401,41 +401,16 @@ void testVelocityIsDistance()
 
 void testThunderIsOnlyTheStrike()
 {
-    std::printf ("Thunder: the strike alone - no roll, no pitch sag, no body noise; the rumble controls are inert\n");
+    std::printf ("Thunder: the strike - no roll, no pitch sag, no body noise\n");
     CHECK (PianoVoice::thunderKeyWeight (60) == 0.0f && PianoVoice::thunderKeyWeight (72) == 0.0f, "nothing from middle C up");
     CHECK (PianoVoice::thunderKeyWeight (21) == 1.0f && PianoVoice::thunderKeyWeight (33) > PianoVoice::thunderKeyWeight (48),
            "the weight grows toward A0");
 
-    auto renderNote = [] (int key, int vel, float rumble, float decay) {
-        PetrichorEngine e;
-        e.prepare (kFs, 512);
-        EngineParams p = dryParams();
-        p.rumbleMix = rumble;
-        p.rumbleDecayS = decay;
-        e.setParams (p);
-        std::vector<float> l, r;
-        render (e, 3.0, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, vel); });
-        return mono (l, r);
-    };
-
-    // Rumble Mix and Rumble Decay change nothing yet: renders are bit-identical.
     const int keys[5] = { 21, 33, 45, 60, 72 };
-    for (int key : keys)
-    {
-        const auto ref = renderNote (key, 100, 0.0f, 3.5f);
-        double diff = 0.0, peak = 0.0;
-        for (float x : ref) peak = std::max (peak, (double) std::abs (x));
-        const float settings[3][2] = { { 1.0f, 3.5f }, { 1.0f, 12.0f }, { 0.5f, 0.5f } };
-        for (const auto& st : settings)
-        {
-            const auto other = renderNote (key, 100, st[0], st[1]);
-            for (size_t i = 0; i < ref.size(); ++i) diff += std::abs ((double) ref[i] - other[i]);
-        }
-        CHECK (peak > 0.01 && diff == 0.0, "key %d: rumble controls are inert (peak %f, diff %g)", key, peak, diff);
-    }
 
     // No pitch sag: with the wind off the ratio is only the hammer's own tiny upward glide (never
-    // below 1, <= 0.0011), and exactly the same whatever the rumble controls say.
+    // below 1, <= 0.0011), and exactly the same whatever the rumble controls say (the rumble aftertouch
+    // presses on the string's modes, never on its pitch).
     for (int key : keys)
     {
         auto trace = [key] (float rumble) {
@@ -461,6 +436,162 @@ void testThunderIsOnlyTheStrike()
         for (float r : on) { lowest = std::min (lowest, r); highest = std::max (highest, r); }
         CHECK (off == on, "key %d: pitch independent of the rumble controls", key);
         CHECK (lowest >= 1.0f && highest <= 1.0011f, "key %d: no sag (%f..%f)", key, lowest, highest);
+    }
+}
+
+void testThunderRumbleIsAftertouch()
+{
+    std::printf ("Thunder: the rumble aftertouch - below C4 only, through the string's own modes, under the note\n");
+    CHECK (PianoVoice::rumbleKeyGain (60) == 0.0f && PianoVoice::rumbleKeyGain (96) == 0.0f, "nothing from middle C up");
+    CHECK (PianoVoice::rumbleKeyGain (21) == 1.0f && PianoVoice::rumbleKeyGain (59) > 0.7f, "a gentle lean toward A0");
+
+    // Default parameters with the weather off; "rumble" is a render minus the same render at rumble_mix 0
+    // (identical seeds: the rumble draws from its own generator).
+    auto renderNote = [] (int key, int vel, float mix, float decay, double seconds, float character = 0.0f,
+                          float* peak = nullptr) {
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        EngineParams p;
+        p.windSpeedMs = 0.0f;
+        p.windAir = 0.0f;
+        p.rainLevel = 0.0f;
+        p.rainRateMMh = 0.0f;
+        p.rumbleMix = mix;
+        p.rumbleDecayS = decay;
+        p.character = character;
+        e.setParams (p);
+        std::vector<float> l, r;
+        render (e, seconds, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, vel); });
+        if (peak != nullptr)
+        {
+            *peak = 0.0f;
+            for (size_t i = 0; i < l.size(); ++i)
+                *peak = std::isfinite (l[i]) && std::isfinite (r[i]) ? std::max ({ *peak, std::abs (l[i]), std::abs (r[i]) })
+                                                                     : INFINITY;
+        }
+        return mono (l, r);
+    };
+    auto db = [] (double ratio) { return 10.0 * std::log10 (std::max (ratio, 1.0e-30)); };
+
+    // 1, 3, 4, 5: the low strings.
+    constexpr size_t kWin = 4800;          // 100 ms
+    constexpr size_t kFft = (size_t) 1 << 18; // 5.5 s: bins of 0.18 Hz, finer than 3 % of A0
+    const int lowKeys[4] = { 21, 33, 45, 57 };
+    const int vels[3] = { 40, 80, 120 };
+    for (int key : lowKeys)
+        for (int vel : vels)
+        {
+            const auto off = renderNote (key, vel, 0.0f, 3.5f, 8.0);
+            const auto half = renderNote (key, vel, 0.5f, 3.5f, 8.0);
+            const auto full = renderNote (key, vel, 1.0f, 3.5f, 8.0);
+
+            // 1: in every 100 ms window (while the note is within 60 dB of its loudest) the rumble stays
+            // >= 20 dB under the note, and where it is loudest against the note it is within 36 dB of it.
+            double noteMax = 0.0;
+            for (size_t w = 0; w + kWin <= off.size(); w += kWin)
+                noteMax = std::max (noteMax, energy (off, w, w + kWin));
+            double worst = 0.0, worstFull = 0.0, loudest = 0.0, loudestRatio = 0.0, eHalf = 0.0, eFull = 0.0;
+            for (size_t w = 0; w + kWin <= off.size(); w += kWin)
+            {
+                double en = 0.0, eh = 0.0, ef = 0.0;
+                for (size_t i = w; i < w + kWin; ++i)
+                {
+                    en += (double) off[i] * off[i];
+                    const double dh = (double) half[i] - off[i], df = (double) full[i] - off[i];
+                    eh += dh * dh;
+                    ef += df * df;
+                }
+                eHalf += eh;
+                eFull += ef;
+                if (en < 1.0e-6 * noteMax)
+                    continue;
+                worst = std::max (worst, eh / en);
+                worstFull = std::max (worstFull, ef / en);
+                if (eh > loudest) { loudest = eh; loudestRatio = eh / en; }
+            }
+            CHECK (db (worst) <= -20.0, "key %d V%d: rumble %.1f dB under the note at most", key, vel, -db (worst));
+            CHECK (db (worst) >= -36.0, "key %d V%d: rumble present (%.1f dB under the note at its closest)", key, vel, -db (worst));
+
+            // 5: mix 1 is 6-16 dB above mix 0.5 and still >= 10 dB under the note.
+            const double step = db (eFull / std::max (eHalf, 1.0e-30));
+            CHECK (step >= 6.0 && step <= 16.0, "key %d V%d: mix 1 is %.1f dB above mix 0.5", key, vel, step);
+            CHECK (db (worstFull) <= -10.0, "key %d V%d: mix 1 at most %.1f dB under the note", key, vel, db (worstFull));
+
+            // 3: the rumble is heard through the string's own modes: >= 90 % of its energy within 3 % of
+            // them. 4: above 300 Hz the third-octave levels do not move (< 1 dB).
+            PianoVoice v;
+            v.prepare (kFs, 1);
+            StrikeSettings st;
+            const EngineParams defaults;
+            st.a4Hz = defaults.tuningA4Hz;
+            st.unisonCents = defaults.unisonCents;
+            st.character = defaults.character;
+            v.strike (key, (float) vel / 127.0f, st);
+            std::vector<float> modes;
+            for (int i = 0; i < v.getNumActiveModes(); ++i)
+                if (v.getModeHz (i) > 0.0f) modes.push_back (v.getModeHz (i));
+            std::vector<float> rumble (off.size());
+            for (size_t i = 0; i < off.size(); ++i) rumble[i] = half[i] - off[i];
+            const auto R = magnitudeSpectrum (rumble, 0, kFft);
+            const auto A = magnitudeSpectrum (off, 0, kFft), B = magnitudeSpectrum (half, 0, kFft);
+            double near = 0.0, total = 0.0;
+            for (size_t k = 1; k < R.size(); ++k)
+            {
+                const double f = (double) k * kFs / (double) kFft, p = R[k] * R[k];
+                bool onMode = false;
+                for (float m : modes) onMode |= std::abs (f - m) <= 0.03 * m;
+                total += p;
+                near += onMode ? p : 0.0;
+            }
+            CHECK (near >= 0.9 * total, "key %d V%d: %.1f %% of the rumble on the string's modes", key, vel, 100.0 * near / total);
+            double bandWorst = 0.0;
+            for (double centre = 315.0; centre < 16000.0; centre *= std::pow (2.0, 1.0 / 3.0))
+            {
+                const size_t lo = (size_t) (centre * std::pow (2.0, -1.0 / 6.0) * (double) kFft / kFs);
+                const size_t hi = (size_t) (centre * std::pow (2.0, 1.0 / 6.0) * (double) kFft / kFs);
+                double ea = 0.0, eb = 0.0;
+                for (size_t k = lo; k < hi && k < A.size(); ++k) { ea += A[k] * A[k]; eb += B[k] * B[k]; }
+                if (ea > 0.0) bandWorst = std::max (bandWorst, std::abs (db (eb / ea)));
+            }
+            CHECK (bandWorst < 1.0, "key %d V%d: third octaves above 300 Hz move %.2f dB", key, vel, bandWorst);
+            std::printf ("  key %d V%3d: rumble >= %.1f dB under the note (loudest window %.1f dB under), "
+                         "mix 1 +%.1f dB (>= %.1f dB under), %.1f %% on modes, bands > 300 Hz %.2f dB\n",
+                         key, vel, -db (worst), -db (loudestRatio), step, -db (worstFull), 100.0 * near / total, bandWorst);
+        }
+
+    // 2: from middle C up nothing moves, whatever the rumble controls say (also on Piano II).
+    const int highKeys[3] = { 60, 72, 96 };
+    for (int key : highKeys)
+        for (float character : { 0.0f, 1.0f })
+        {
+            if (character > 0.0f && key != 60) continue;
+            const auto ref = renderNote (key, 100, 0.0f, 3.5f, 3.0, character);
+            double peak = 0.0, diff = 0.0;
+            for (float x : ref) peak = std::max (peak, (double) std::abs (x));
+            const float settings[4][2] = { { 0.5f, 3.5f }, { 1.0f, 3.5f }, { 1.0f, 12.0f }, { 0.5f, 0.5f } };
+            for (const auto& st : settings)
+            {
+                const auto other = renderNote (key, 100, st[0], st[1], 3.0, character);
+                for (size_t i = 0; i < ref.size(); ++i) diff += std::abs ((double) ref[i] - other[i]);
+            }
+            CHECK (peak > 0.01 && diff == 0.0, "key %d (character %g): rumble controls change nothing (peak %f, diff %g)",
+                   key, character, peak, diff);
+        }
+
+    // Piano II receives it below C4 too.
+    {
+        const auto off = renderNote (33, 80, 0.0f, 3.5f, 4.0, 1.0f), on = renderNote (33, 80, 0.5f, 3.5f, 4.0, 1.0f);
+        double en = 0.0, er = 0.0;
+        for (size_t i = 0; i < off.size(); ++i) { en += (double) off[i] * off[i]; er += ((double) on[i] - off[i]) * ((double) on[i] - off[i]); }
+        CHECK (db (er / en) < -20.0 && db (er / en) > -50.0, "Piano II key 33: rumble %.1f dB under the note", -db (er / en));
+    }
+
+    // 5: 20 s of the most extreme rumble on A0 stays finite and inside the master's range.
+    for (int vel : { 127, 1 })
+    {
+        float peak = 0.0f;
+        renderNote (21, vel, 1.0f, 12.0f, 20.0, 0.0f, &peak);
+        CHECK (std::isfinite (peak) && peak <= 1.0f, "A0 V%d, mix 1, decay 12, 20 s: peak %f", vel, peak);
     }
 }
 
@@ -1241,6 +1372,7 @@ int main()
     testPitchAndInharmonicity();
     testVelocityIsDistance();
     testThunderIsOnlyTheStrike();
+    testThunderRumbleIsAftertouch();
     testPianoIIsSynthesised();
     testStrouhalLfoRate();
     testRainCoupling();
