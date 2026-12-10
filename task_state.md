@@ -187,8 +187,11 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   <= 2.0 cannot be reached by any honest model (clean: room cells ~11 dB off; seeded hiss: ~5 dB off, 2.18 on gate8)
   -> acceptance criterion goes to the user with the room-tone decision.
 
+- USER DECISION (2026-12-10): room tone option A - Piano I stays clean. Acceptance (a) becomes the gate's third-octave
+  metric over piano cells (recording >= mean room level + 6 dB, diag_cells v2) <= 2.0, official number reported beside
+  it; partials <= 1.5 and spread <= 1.0 unchanged; the blind A/B stays the final judge. Plan section 0 updated.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then the Sonnet 5.5 high
   critic on the analysis code. In parallel B9 (Opus 5.5 high, own worktree, frozen inputs piano_model_b6.bin and
-  b6/model_final): engine body G + strike pool K. User decisions pending: acceptance measure (official gate vs
-  piano-only cells) and room tone; key balance (recorded by default); rumble level (pure w by default).
+  b6/model_final): engine body G + strike pool K. User decisions pending: key balance (recorded by default); rumble level (pure w by default).

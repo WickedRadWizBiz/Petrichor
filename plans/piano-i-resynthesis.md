@@ -11,6 +11,11 @@ Saved by the director from the planner's reply (the planner's tools were read-on
 (a) `python3 Tools/hybrid/compare_to_recordings.py <Salamander>/Samples build-engine/PetrichorRender` prints
     third-octave (all) <= 2.0 dB, partials <= 1.5 dB, velocity-curve spread <= 1.0 dB (the brief says "small"; this plan
     fixes it at 1.0). The tool is the final authority and its metric code is not changed by any item.
+    User decision 2026-12-10 (option A): the instrument stays clean (no room tone). The tool also scores cells where
+    the recording holds only its room noise, which no honest model reaches, so the third-octave pass line is the
+    same metric counted over piano cells (recording >= the band's mean room level + 6 dB; diag_cells v2, information
+    beside the unchanged tool); the official number is always reported beside it. Partials and spread are as above.
+    The blind A/B (b) stays the final judge.
 (b) A blind A/B page (recording vs synthesis, randomized, loudness-matched) that the user judges.
 (c) `./build-engine/PetrichorTests` prints `0 failures`.
 (d) Thunder: at defaults the rumble aftertouch is >= 20 dB under the note; keys from C4 up hear only the strike.
