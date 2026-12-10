@@ -108,6 +108,11 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
         return;
     bytes.assign (src, src + size);
     valid = parse();
+    energies.clear();
+    poleBands.clear();
+    companions.clear();
+    if (valid)
+        derive();
     if (! valid)
     {
         anchors.clear();
@@ -1037,6 +1042,128 @@ float PianoModel::onsetAt (int a, const LayerBlend& blend) const noexcept
     if (blend.count == 1)
         return o0;
     return blend.weight[0] * o0 + blend.weight[1] * onset (a, blend.layer[1]);
+}
+
+//==============================================================================
+// B20: the whole-layer crossfade.
+namespace
+{
+    /** sum |A|^2 (1 - e^(-2 sigma T)) / (2 sigma) (T for sigma = 0): a mode's energy over its first T seconds
+        (model.py mode_energy). */
+    double modeEnergy (double norm, double sigma, double seconds) noexcept
+    {
+        const double s = std::max (sigma, 0.0);
+        return norm * (s > 1.0e-9 ? -std::expm1 (-2.0 * s * seconds) / (2.0 * s) : seconds);
+    }
+}
+
+void PianoModel::derive()
+{
+    // Layer energies per crossfade band (model.py KeyModel.layer_energy): strings, class G at the layer's centre
+    // (no noise floor) and strike modes, both channels, untransposed, each mode in the band of its frequency.
+    const double T = kCrossfadeSeconds;
+    energies.assign (anchors.size() * (std::size_t) kLayers * kCrossfadeBands, 0.0);
+    poleBands.assign ((std::size_t) std::max (0, glob.poles), 0);
+    for (int p = 0; p < glob.poles; ++p)
+        poleBands[(std::size_t) p] = (std::uint8_t) crossfadeBand ((double) bodyFreq (p));
+    std::vector<float> gains ((std::size_t) std::max (1, glob.bands), 0.0f);
+    for (int a = 0; a < numAnchors(); ++a)
+        for (int l = 0; l < kLayers; ++l)
+        {
+            double* e = energies.data() + ((std::size_t) a * kLayers + (std::size_t) l) * kCrossfadeBands;
+            for (int m = 0; m < modeCount (a); ++m)
+            {
+                const int band = crossfadeBand ((double) ratio (a, m) * (double) f1 (a));
+                for (int ch = 0; ch < kChannels; ++ch)
+                    e[band] += modeEnergy ((double) std::norm (amplitude (a, m, l, ch)), (double) decay (a, m), T);
+            }
+            if (glob.poles > 0)
+            {
+                const auto b = bodyBlend ((float) centres[l]);
+                const float* g = nullptr;
+                if (glob.form == kBodyRank1)
+                {
+                    bodyGainsDb (a, b, gains.data());
+                    g = gains.data();
+                }
+                for (int p = 0; p < glob.poles; ++p)
+                {
+                    if (bodyKind (p) == kBodyNoiseFloor)
+                        continue;
+                    for (int ch = 0; ch < kChannels; ++ch)
+                    {
+                        float lm, ph;
+                        if (bodyLogAmplitude (a, p, ch, b, g, lm, ph))
+                            e[poleBands[(std::size_t) p]] += modeEnergy (std::exp (2.0 * (double) lm), (double) bodyDecay (p), T);
+                    }
+                }
+            }
+            const auto sb = strikeBlend ((float) centres[l]);
+            for (int i = 0; i < strikeModeCount (a); ++i)
+            {
+                const int band = crossfadeBand ((double) strikeFreq (a, i));
+                for (int ch = 0; ch < kChannels; ++ch)
+                    e[band] += modeEnergy ((double) std::norm (strikeAmplitudeAt (a, i, sb, ch)), (double) strikeDecay (a, i), T);
+            }
+        }
+
+    // The strike modes on a class G pole's frequency (model.py g_companions).
+    std::vector<double> poles;
+    poles.reserve ((std::size_t) glob.poles);
+    for (int p = 0; p < glob.poles; ++p)
+        poles.push_back ((double) bodyFreq (p));
+    std::sort (poles.begin(), poles.end());
+    std::size_t total = 0;
+    for (auto& a : anchors)
+    {
+        a.strikeIndex = total;
+        total += (std::size_t) a.strikeModes;
+    }
+    companions.assign (total, 0);
+    for (int a = 0; a < numAnchors(); ++a)
+        for (int i = 0; i < strikeModeCount (a); ++i)
+        {
+            const double f = (double) strikeFreq (a, i);
+            const auto it = std::lower_bound (poles.begin(), poles.end(), f);
+            double near = 1.0e300;
+            if (it != poles.end())
+                near = std::min (near, std::abs (*it - f));
+            if (it != poles.begin())
+                near = std::min (near, std::abs (*(it - 1) - f));
+            companions[anchors[(size_t) a].strikeIndex + (std::size_t) i] = near <= kCompanionTolerance * f ? 1 : 0;
+        }
+}
+
+double PianoModel::crossfadeWeight (double r, double a) noexcept
+{
+    if (! (r > 0.0) || std::abs (r - 1.0) < 1.0e-4)
+        return a;
+    return (std::pow (r, a) - 1.0) / (r - 1.0);
+}
+
+PianoModel::Crossfade PianoModel::crossfade (int a, float velocity) const noexcept
+{
+    Crossfade x;
+    const auto b = layerBlend (velocity);
+    x.layer[0] = b.layer[0];
+    x.velocity[0] = std::isfinite (velocity) ? velocity : 0.0f;
+    for (int k = 0; k < kCrossfadeBands; ++k)
+        x.weight[0][k] = 1.0f;
+    if (b.count == 1 || ! inRange (a))
+        return x;
+    x.count = 2;
+    x.layer[1] = b.layer[1];
+    x.velocity[0] = (float) centres[b.layer[0]];
+    x.velocity[1] = (float) centres[b.layer[1]];
+    for (int k = 0; k < kCrossfadeBands; ++k)
+    {
+        const double e0 = layerEnergy (a, b.layer[0], k), e1 = layerEnergy (a, b.layer[1], k);
+        const double r = e0 > 0.0 && e1 > 0.0 ? std::sqrt (e1 / e0) : 1.0;
+        const double w = crossfadeWeight (r, (double) b.weight[1]);
+        x.weight[0][k] = (float) (1.0 - w);
+        x.weight[1][k] = (float) w;
+    }
+    return x;
 }
 
 } // namespace petrichor

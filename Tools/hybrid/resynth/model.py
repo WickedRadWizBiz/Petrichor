@@ -30,17 +30,33 @@ On disk (directory, default build-analysis/model):
                          (gate dB), err_free / err_rank1 / rel_err (fit information)
 Writing the engine blob from this is B7's job (Tools/hybrid/resynth/blob.py).
 
-Velocity (plan 2.5, B19: one rule for every class, log_arc): layer centres are the gate's integer layer velocities
-(io.layer_centre_velocity). Between two centres each mode's log-magnitude is linear in velocity and its phase moves
-by the shortest arc, per channel, in the anchor's common frame (class K's amplitudes, stored at each layer's own
-start, are moved into that frame for the blend: strike_modes); at a centre the layer's own fit is returned exactly;
-below layer 1, layer 1 scaled by the Salamander SFZ's velocity gain re layer 1's centre (sfz_gain, amp_veltrack 73 %;
-the old v / v1 made V1 23 dB below V14, the sampler moves ~1 dB there); above layer 16, layer 16. The onset time is
-interpolated linearly.
+Velocity (plan 2.5, B20: the whole-layer crossfade, KeyModel.crossfade): layer centres are the gate's integer layer
+velocities (io.layer_centre_velocity). At a centre the layer's own fit plays exactly; below layer 1, layer 1 scaled by
+the Salamander SFZ's velocity gain re layer 1's centre (sfz_gain, amp_veltrack 73 %); above layer 16, layer 16.
+Between two centres j and j + 1 (a = the position between them) the note is (1 - w_b) x layer j + w_b x layer j + 1,
+each layer whole - its strings, body and strike modes, each from its own onset in the anchor's common frame - with a
+weight per third-octave band b (XF_BANDS from 31.25 Hz; a mode's band from its frequency in the anchor's frame):
+w_b = (r_b^a - 1) / (r_b - 1), r_b = sqrt(E_j+1,b / E_j,b) the layers' amplitude ratio in the band (layer_energy:
+the modes' energies over the first XFADE_SECONDS, incoherently), so every band moves about log-linearly in velocity;
+w_b = a when r_b = 1. Modes that cancel each other (a strike mode and the string or body mode it corrects) share a
+frequency, so a band and its weight. (B19 blended every mode's log-magnitude and phase instead: that cancellation
+held at the centres only, and the level rose and fell between them by up to 5 dB. One weight for all bands, from the
+total energy, moved a band whose layers differ more than the total up to 1.6 x its share of the segment in the
+first step.)
+The log-magnitude / shortest-arc blend (log_arc) remains the rule of class G between its stored layers (free4).
 
-Unsampled keys: the nearest anchor in the model (ties to the lower one, as the SFZ zones), transposed by d semitones:
-frequency and decay rate x 2^(d / 12), as resampling does. Class G is NOT transposed (plan 2.5): the nearest
-anchor's amplitudes play on the fixed poles.
+Unsampled keys: the nearest anchor in the model (ties to the lower one, as the SFZ zones), transposed by d semitones
+as resampling does, about one pivot p, the earliest part's onset (B20; the sound starts there, as each recording
+does; one pivot for both parts of a crossfade keeps them coherent - each about its own onset turned them apart by
+omega (1 - r) dt and the crossfade dipped 7 dB at G#7): with r = 2^(d / 12) a string mode's frequency and decay x r
+and its amplitude (common frame) x exp(lambda (1 - r) p), so the transposed strings are x(p + r (t - p)) of the
+anchor's, and a part's strings start at p + (o - p) / r. Class G is NOT transposed (plan 2.5): the nearest
+anchor's amplitudes play on the fixed poles; neither are the strike modes that are build-up companions of class G
+poles (a frequency equal to a G pole's, within G_COMPANION_TOL). Every other strike mode is transposed with the
+strings (B20): frequency and decay x r, start p + (t_i - p) / r, the same amplitude at its start. They correct the
+strings' first milliseconds and cancel part of them, which an untransposed strike broke (G#7 and A#7 peaked 7.5 dB
+over the transposed recording at V 124); since every strike mode starts at or after its part's onset o >= p
+(delay >= pre), the transposed ones start at or after that part's transposed onset.
 
 Class G velocity (plan 2.3): 'rank1' = the reference layer's (v12) complex amplitudes x a real gain per layer and
 band, the gain interpolated in dB between layer centres (below layer 1: - 20 log10(v1 / v)); 'free4' = free complex
@@ -62,6 +78,55 @@ FORMAT_VERSION = 1
 LAYERS = 16
 CENTRES = np.array([rio.layer_centre_velocity(l) for l in range(1, LAYERS + 1)], float)
 SFZ_VELTRACK = 0.73        # the Salamander SFZ's amp_veltrack (100 % - 100 % x curve 2 (1 - x) of set_hdcc99 = 0.73)
+XFADE_SECONDS = 0.5        # s: the window of the layers' energies that set the crossfade's weights (layer_energy)
+XF_BAND_LOW = 31.25        # Hz: the crossfade's third-octave bands start here (band 0 also takes everything below)
+XF_BANDS = 27              # up to 16 kHz (the last band also takes everything above)
+G_COMPANION_TOL = 1e-6     # relative: a strike mode this close to a class G pole's frequency is that pole's companion
+
+
+def mode_energy(amp, decay, seconds=XFADE_SECONDS):
+    """sum over channels and modes of |A|^2 (1 - exp(-2 s T)) / (2 s) (T for s = 0): the modes' energy over their first
+    T seconds, incoherently (no cross terms). amp (2, K) complex, decay (K,) 1/s. PianoModel.cpp mirrors it."""
+    s = np.maximum(np.asarray(decay, float), 0.0)
+    q = np.where(s > 1e-9, -np.expm1(-2.0 * np.maximum(s, 1e-9) * seconds) / (2.0 * np.maximum(s, 1e-9)), seconds)
+    return float(np.sum((np.abs(np.asarray(amp)) ** 2) * q[None, :]))
+
+
+def xf_band(freq):
+    """The crossfade band of a frequency (Hz, the anchor's frame): floor(3 log2(f / XF_BAND_LOW)) in [0, XF_BANDS).
+    PianoModel::crossfadeBand mirrors it."""
+    f = np.maximum(np.asarray(freq, float), 1e-9)
+    return np.clip(np.floor(3.0 * np.log2(f / XF_BAND_LOW)), 0, XF_BANDS - 1).astype(int)
+
+
+def band_energy(amp, decay, freq, seconds=XFADE_SECONDS):
+    """(XF_BANDS,) mode_energy per crossfade band."""
+    s = np.maximum(np.asarray(decay, float), 0.0)
+    q = np.where(s > 1e-9, -np.expm1(-2.0 * np.maximum(s, 1e-9) * seconds) / (2.0 * np.maximum(s, 1e-9)), seconds)
+    e = np.sum(np.abs(np.asarray(amp)) ** 2, axis=0) * q
+    return np.bincount(xf_band(freq), weights=e, minlength=XF_BANDS)[:XF_BANDS]
+
+
+def xfade_weight(r, a):
+    """The crossfade's weight of the upper layer: (r^a - 1) / (r - 1) for the layers' amplitude ratio r and the
+    position a in [0, 1] between their centres (a when |r - 1| < 1e-4). Two coherent layers then sound at r^a:
+    (1 - w) + w r = r^a."""
+    r = float(r)
+    if not (r > 0.0) or abs(r - 1.0) < 1e-4:
+        return float(a)
+    return float((r ** a - 1.0) / (r - 1.0))
+
+
+def g_companions(freq, glob):
+    """(K,) bool: the strike modes at a class G pole's frequency (build-up companions of the body, strike.py's
+    body_companion_candidates), which stay with the body when a key is transposed."""
+    f = np.asarray(freq, float)
+    if glob is None or not len(f) or not len(glob.get("freq", ())):
+        return np.zeros(len(f), bool)
+    gf = np.sort(np.asarray(glob["freq"], float))
+    i = np.clip(np.searchsorted(gf, f), 0, len(gf) - 1)
+    near = np.minimum(np.abs(gf[i] - f), np.abs(gf[np.maximum(i - 1, 0)] - f))
+    return near <= G_COMPANION_TOL * f
 
 
 def sfz_gain(velocity):
@@ -173,6 +238,33 @@ class KeyModel:
         w = self.layer_weights(velocity)
         return float(sum(wt * self.onset[j] for j, wt, _ in w))
 
+    def layer_energy(self, layer, glob):
+        """(XF_BANDS,) layer `layer`'s (0-based) energy per crossfade band for the crossfade's weights: band_energy
+        of its strings, its class G (no noise-floor poles; the body's rule at the layer's centre) and its strike
+        modes (at their own starts), in the anchor's frame. PianoModel::layerEnergy mirrors it."""
+        e = band_energy(np.asarray(self.strings["amp"])[layer], self.strings["decay"], self.strings["freq"])
+        if glob is not None and "amp" in self.body:
+            A, _ = self.body_amplitudes(glob, CENTRES[layer])
+            sel = np.asarray(glob["kind"]) != 2
+            e = e + band_energy(A[:, sel], np.asarray(glob["decay"], float)[sel], np.asarray(glob["freq"], float)[sel])
+        k = self.strike
+        if len(k.get("freq", ())):
+            e = e + band_energy(np.asarray(k["amp"])[layer], k["decay"], k["freq"])
+        return e
+
+    def crossfade(self, velocity, glob):
+        """[(velocity the part plays at, (XF_BANDS,) amplitude weights per crossfade band, layer index)]: one part
+        (a centre, below layer 1 or above layer 16: the velocity itself, weight 1) or two (the neighbouring
+        centres, 1 - w_b and w_b; xfade_weight per band)."""
+        lw = self.layer_weights(velocity)
+        if len(lw) == 1:
+            return [(float(velocity), np.ones(XF_BANDS), lw[0][0])]
+        (j, _, _), (j1, a, _) = lw
+        e0, e1 = self.layer_energy(j, glob), self.layer_energy(j1, glob)
+        w = np.array([xfade_weight(math.sqrt(e1[b] / e0[b]) if e0[b] > 0.0 and e1[b] > 0.0 else 1.0, a)
+                      for b in range(XF_BANDS)])
+        return [(float(CENTRES[j]), 1.0 - w, j), (float(CENTRES[j1]), w, j1)]
+
     def body_amplitudes(self, glob, velocity, form=None):
         """(2, P) complex class G amplitudes at `velocity` (common frame) in the form `form` (default: the global
         file's), and the onset (s)."""
@@ -202,9 +294,12 @@ class KeyModel:
             return self.body["amp_ref"]
         return self.body["amp"][ref]
 
-    def strike_modes(self, velocity):
+    def strike_modes(self, velocity, semitones=0.0, glob=None, pivot=None):
         """(freq, decay, amp (2, K) complex at each mode's own start, start time (K,) in the common frame) of class K
-        at a velocity. B19: the rule of every class (log_arc between the layer centres, layer 1 x below_first_scale
+        at a velocity, transposed by `semitones` (B20: every mode but the class G companions, g_companions(glob), as
+        resampling about the pivot p (default: the onset): frequency and decay x 2^(d / 12), start
+        p + (t_i - p) / 2^(d / 12), the amplitude at the start unchanged). Between two centres the renderer plays the layers' crossfade (crossfade); the blend below is B19's
+        rule, still exact at the centres: the rule of every class (log_arc between the layer centres, layer 1 x below_first_scale
         under its centre), applied in the common frame as the strings' and the body's: layer l's amplitude B_l at its
         start t_l = onset_l - pre + delay is A_l = B_l exp(-lambda t_l) there, A(v) = log_arc(A_j, A_j+1, a) and
         B(v) = A(v) exp(lambda t(v)), t(v) = onset(v) - pre + delay. In closed form (as PianoModel.cpp computes it):
@@ -234,13 +329,27 @@ class KeyModel:
             amp = np.where((m0 == 0) & (m1 == 0), 0, amp)
         pre = float(self.meta.get("strike_pre", 0.002))
         start = self.onset_at(velocity) - pre + np.asarray(k["delay"], float)
-        return f, np.asarray(k["decay"], float), amp, start
+        decay = np.asarray(k["decay"], float)
+        if semitones != 0:
+            r = 2.0 ** (semitones / 12.0)
+            o = self.onset_at(velocity) if pivot is None else float(pivot)
+            t = ~g_companions(f, glob)
+            f, decay = np.where(t, f * r, f), np.where(t, decay * r, decay)
+            start = np.where(t, o + (start - o) / r, start)
+        return f, decay, amp, start
 
-    def string_modes(self, velocity, semitones=0.0):
-        """(freq, decay, amp (2, K), onset) of the string modes at a velocity, transposed by `semitones`."""
+    def string_modes(self, velocity, semitones=0.0, pivot=None):
+        """(freq, decay, amp (2, K), onset) of the string modes at a velocity, transposed by `semitones` about the
+        pivot p (B20; default: the onset o): frequency and decay x r, amplitude x exp(lambda (1 - r) p),
+        lambda = -decay + j 2 pi f, onset p + (o - p) / r."""
         r = 2.0 ** (semitones / 12.0)
         amp, onset = self.amplitudes_at(self.strings["amp"], velocity)
-        return self.strings["freq"] * r, self.strings["decay"] * r, amp, onset
+        f, s = np.asarray(self.strings["freq"], float), np.asarray(self.strings["decay"], float)
+        if semitones != 0:
+            p = onset if pivot is None else float(pivot)
+            amp = amp * np.exp((-s + 2j * np.pi * f) * (1.0 - r) * p)[None, :]
+            onset = p + (onset - p) / r
+        return f * r, s * r, amp, onset
 
 
 class KeyModel4(KeyModel):
@@ -364,19 +473,37 @@ class Model:
     def render(self, key, velocity, seconds, pre=0.010, body=True, floor=True, form=None, strike=None):
         """Stereo render (n, 2) of the strings and (when present and asked for) class G, without the noise-floor
         poles if not `floor`, and class K (`strike`, default: as `body`; body=False is the strings alone): the
-        common onset frame's t = 0 at `pre` seconds."""
+        common onset frame's t = 0 at `pre` seconds. Between two layer centres, their crossfade (KeyModel.crossfade)."""
         km, d = self.anchor_for(int(key))
-        f, s, A, onset = km.string_modes(velocity, d)
-        ok = f < 0.49 * FS                     # a far transposition must not alias
         n = int(round(seconds * FS))
+        parts = km.crossfade(velocity, self.global_modes)
+        if len(parts) == 1:
+            return self.render_part(km, d, parts[0][0], n, pre, body, floor, form, strike)
+        pivot = min(km.onset_at(vel) for vel, _, _ in parts)     # a transposed key's one resampling pivot
+        y = np.zeros((n, 2))
+        for vel, weight, _ in parts:
+            y += self.render_part(km, d, vel, n, pre, body, floor, form, strike, pivot, weight)
+        return y
+
+    def render_part(self, km, d, velocity, n, pre, body=True, floor=True, form=None, strike=None, pivot=None,
+                    weight=None):
+        """One part of render(): anchor km transposed by d semitones (about `pivot`, default its onset) at
+        `velocity` (a layer centre, or a velocity outside the centres' span), every mode x `weight` (XF_BANDS,) of
+        its crossfade band (default 1), (n, 2)."""
+        def wb(freq):
+            return 1.0 if weight is None else np.asarray(weight, float)[xf_band(freq)][None, :]
+        f, s, A, onset = km.string_modes(velocity, d, pivot)
+        A = A * wb(np.asarray(km.strings["freq"], float))
+        ok = f < 0.49 * FS                     # a far transposition must not alias
         y = synth(f[ok], s[ok], A[:, ok], n, t_start=onset, t0=pre)
         g = self.global_modes
         if body and g is not None and "amp" in km.body:
             Ab, onset_b = km.body_amplitudes(g, velocity, form)
+            Ab = Ab * wb(np.asarray(g["freq"], float))
             sel = np.ones(len(g["freq"]), bool) if floor else np.asarray(g["kind"]) != 2
             y += synth(np.asarray(g["freq"])[sel], np.asarray(g["decay"])[sel], Ab[:, sel], n, t_start=onset_b, t0=pre)
         if body if strike is None else strike:
-            y += render_strike(km, velocity, n, pre)
+            y += render_strike(km, velocity, n, pre, d, g, pivot, weight)
         return y
 
 
@@ -400,12 +527,18 @@ def strike_weights(velocity, layers=(4, 8, 12, 16)):
     return w
 
 
-def render_strike(km, velocity, n, pre):
-    """Class K of an anchor at a velocity, (n, 2): each start-time group synthesised from its own start."""
-    f, s, A, start = km.strike_modes(velocity)
+def render_strike(km, velocity, n, pre, semitones=0.0, glob=None, pivot=None, weight=None):
+    """Class K of an anchor at a velocity, transposed by `semitones` about `pivot` (strike_modes), every mode x
+    `weight` of its crossfade band (anchor frame; default 1), (n, 2): each start-time group synthesised from its own
+    start."""
+    f, s, A, start = km.strike_modes(velocity, semitones, glob, pivot)
+    if weight is not None and len(f):
+        A = A * np.asarray(weight, float)[xf_band(np.asarray(km.strike["freq"], float))][None, :]
     y = np.zeros((n, 2))
     if not len(f):
         return y
+    ok = f < 0.49 * FS                         # a transposed mode must not alias
+    f, s, A, start = f[ok], s[ok], A[:, ok], start[ok]
     lam = -s + 2j * np.pi * f
     for t in np.unique(start):
         sel = start == t
