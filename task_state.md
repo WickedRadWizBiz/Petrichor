@@ -63,5 +63,9 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   one Sonnet 5.5 high critic reviews the analysis code after B6 (correctness, "no recorded audio" rule) instead of a
   model judge each round; the Opus 5.5 high second opinion runs at B16.
 
+- B3 started (Opus 5.5 high, builder-heavy): strings analysis A0-D#5, reference renderer. Class: code, large, script.
+- B15 page part started early (Sonnet 5.5 medium; depends only on B1): page, pipeline, checks with today's engine as
+  placeholder synthesis; final stimuli after B11/B14. Class: code, normal, script + user judgment.
+
 ## Next action
-- B3 (Opus 5.5 high): strings analysis A0-D#5 and the reference renderer.
+- Wait for B3 and B15; then B4 (Opus) beside B7 (Sonnet).
