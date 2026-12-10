@@ -30,6 +30,7 @@ struct DropEvent
     int   offset;    // sample offset within the block
     float amount;    // impact strength (kinetic-energy based)
     float centreHz;  // spectral centre of the impact
+    float diameter;  // drop diameter (mm)
 };
 
 /**
@@ -46,9 +47,11 @@ struct DropEvent
     beside the piano - like a texturiser it also listens to the piano: louder playing brings
     denser, louder rain, and grain spectra lean toward the piano's own spectral centre.
 
-    FUSE: the same drops become events the engine lands on the ringing strings, a "patter"
-    signal the engine uses to modulate the piano's amplitude grain by grain, and a hiss level that
-    excites the strings' modes - so the rain sounds inside the notes.
+    FUSE: the same drops become events the engine lands on the ringing strings as small detune kicks
+    on the partials in each drop's impact band (PianoVoice::rainDrop): the rain is heard as a shimmer
+    inside the notes, never as added sound or level. fusedKickCents sets a typical drop's kick so that
+    the shimmer's depth follows the texture amount, not how many drops fall (more rain: more, smaller
+    kicks).
 */
 class RainTexture
 {
@@ -63,8 +66,8 @@ public:
     int beginBlock (int numSamples) noexcept;
     const DropEvent* getEvents() const noexcept { return events; }
 
-    /** Adds the overlay layer to left/right and writes the fused patter modulator (overwrites). */
-    void render (float* left, float* right, float* patterLeft, float* patterRight, int numSamples) noexcept;
+    /** Adds the overlay layer to left/right. */
+    void render (float* left, float* right, int numSamples) noexcept;
 
     float getRainRate() const noexcept        { return rainRate; }
     float getLambda() const noexcept          { return lambda; }
@@ -73,12 +76,14 @@ public:
     float getMeanImpactSpeed() const noexcept { return meanImpactSpeed; }
     int   getActiveGrains() const noexcept    { return numGrains; }
 
-    /** Fused rain: hiss level that excites the strings, relative to their own amplitude. */
-    float getFusedHiss() const noexcept       { return fusedHiss; }
-    /** Fused rain: depth of the patter amplitude modulation. */
-    float getPatterDepth() const noexcept     { return patterDepth; }
-    /** Fused rain: strength of a drop landing on a string, for a drop of typical size. */
-    float getFusedDropGain() const noexcept   { return fusedDropGain; }
+    /** Fused rain: the detune kick (cents, at the centre of its impact band) of a drop of typical
+        strength landing on a string; 0 when no rain is fused. */
+    float getFusedKickCents() const noexcept  { return fusedKickCents; }
+
+    /** Fused rain: kick size scale, k = kKickScaleCents sqrt(fuse x level x min(density, 2) / grain rate),
+        so the shimmer's RMS detune ~ kKickScaleCents sqrt(fuse level min(density, 2) tau / 2) (tau the
+        kick's decay) does not depend on the drop rate. */
+    static constexpr float kKickScaleCents = 40.0f;
 
     /** Fused rain: compressed strength of one drop, ~1 for a typical drop, at most 2.5. */
     static float fusedDropStrength (float amount) noexcept
@@ -101,7 +106,7 @@ private:
         // Envelope = decay - attack (a difference of exponentials): it swells in over ~0.25 ms
         // instead of switching on, which is what made the old grains click like gravel.
         float decayEnv, attackEnv, decayMul, attackMul;
-        float audible, sign, patterGain;
+        float audible;
         Svf   body;                    // the struck surface's "pat"
         OnePoleLP tick1, tick2;        // the impact's noise, darkened by distance
         float bodyMix, tickMix;
@@ -146,7 +151,7 @@ private:
     float windSpeed = 0.0f;
     float level = 0.0f, surface = 0.0f, overlay = 1.0f;
     float followFactor = 1.0f, spectralLean = 0.0f, pianoCentroid = 0.0f;
-    float fusedHiss = 0.0f, patterDepth = 0.0f, fusedDropGain = 0.0f;
+    float fusedKickCents = 0.0f;
 
     // Diffuse hiss bed of the overlay layer (decorrelated left / right).
     Pinker pinkL, pinkR;

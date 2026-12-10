@@ -136,6 +136,8 @@ DEFAULTS = dict(
                             # weighted like a gated cell of its window); a band nothing constrains keeps gain 1
     min_decay=0.05,         # 1/s: bounds of a pole's decay
     max_decay=2000.0,
+    excess_hold=3,          # B6 r2: frames (21 ms hop): the excess term skips unscored cells within this many frames
+                            # of a scored one (a noisy band's momentary dips; see GateFrames)
 )
 
 
@@ -949,6 +951,13 @@ class GateFrames:
                 w = np.zeros(R.shape)
                 wx = np.zeros(R.shape)
                 gate_m = (R > R.max(axis=0, keepdims=True) - 50) & (R > gfloor[:, None] + 10)
+                if opts.get("excess_hold", 0) > 0:
+                    # a cell counts as unscored only when the recording stays under the gate's threshold for
+                    # +-excess_hold frames: a momentary dip of a noisy band inside its scored span is not the
+                    # recording's end, and charging the model there for not following the dip cut G in low bands
+                    from scipy.ndimage import maximum_filter1d
+                    k = int(opts["excess_hold"])
+                    gate_m = gate_m | maximum_filter1d(gate_m.astype(np.uint8), 2 * k + 1, axis=1).astype(bool)
                 wins = ((0.0, opts["gain_t0"]),) if opts.get("gain_attack", False) else ()
                 for t0, t1 in wins + ((opts["gain_t0"], 1.0), (1.0, 1e9)):
                     sel = (t >= t0) & (t < t1)

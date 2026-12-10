@@ -162,6 +162,19 @@ inline float absorptionCascadeCutoff (float distanceM, int stages) noexcept
     return 1000.0f * std::sqrt ((float) stages / (2.0f * kAbsorptionAt1kHz * distanceM));
 }
 
+/** Thunder's rumble spectrum, |H_r(f)| = |HP1(f)| |LP2(f)| (linear magnitude, f in Hz): HP1 a one-pole
+    high-pass at 20 Hz, LP2 a two-pole low-pass (Q 0.7) at 90 x 2^(-d) Hz, d = the strike's distance
+    fraction 0..1 (90 Hz overhead, 45 Hz far away: distance strips the rumble's upper octave). */
+inline float thunderRumbleMagnitude (float hz, float distanceFraction) noexcept
+{
+    const float f = std::max (hz, 1.0e-3f);
+    const float h = f / 20.0f;
+    const float hp = h / std::sqrt (1.0f + h * h);
+    const float x = f / (90.0f * std::exp2 (-clampf (distanceFraction, 0.0f, 1.0f)));
+    const float a = 1.0f - x * x, b = x / 0.7f;
+    return hp / std::sqrt (a * a + b * b);
+}
+
 /** MIDI velocity as distance to the strike: x = xMax (127 - V) / 126. */
 inline float velocityToDistance (float midiVelocity, float maxDistanceM) noexcept
 {

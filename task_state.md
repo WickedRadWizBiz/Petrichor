@@ -207,7 +207,46 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   cost could halve (B14); the voice's own 8-lane loop has the same GCC unroll problem, 2.6x faster with the pragma (B14);
   --calibrate 0 now -24.8..-43.8 dB (B13).
 
+- USER REPORT + DECISION (2026-12-10): "the note swells a lot in volume"; wants the storm to shift other
+  characteristics slightly instead; rumble: "Modulate, add nothing". Director measured the cause: fused rain (drops +
+  hiss re-excite the modes: +15-25 dB over the natural decay within 1-2 s) and wind fuse timbre (+-2-6 dB in the bass);
+  the rumble force is < 0.2 dB. New item B17 (plan 2.10): every fused storm effect becomes level-neutral modulation.
+
+- B17 (Opus 5.5 high, own worktree), 2 rounds. Round 1: rumble force removed (sag 20 cents and darkening 0.45 x
+  D m(t), D = mix (0.6 + 0.4 d) w); rain drops/hiss/patter AM removed (40 ms detune kicks per drop, in band); wind
+  timbre and darkening held to open-loop predicted cluster power. Director's independent harness (2 s of weather
+  first, gust length 2 in the max set) failed K1: 1.25 dB defaults, 2.99 dB max, all from the wind timbre. Round 2:
+  the hold was on 0.5(L^2 + R^2), not the mono sum; now separate mid/side gains (side clamped to mid x [0.5, 2]);
+  wind bend onset a 250 ms smoothstep. Director re-ran from a clean build: 0 warnings; 1547 checks 0 failures;
+  K1 (director k1v, 14 keys x 3 vel, 300 ms frames) defaults 0.84 / 0.86 dB (strike off/on), max 1.05 / 1.08 dB;
+  K2 rumble A1 v80 sag 4.2 cents (partial 1 5.0), > 8 f1 -3.5 dB, mix 1 x2.00/x2.12, keys 60/72/84 bit-identical
+  to mix 0; rain 1.35/1.24/0.63 cents RMS (A1/A2/A3); wind pitch 9.17 vs 9.18 cents RMS; K3 24 bare WAVs (I and II)
+  byte-identical; ids/ranges/defaults unchanged (params.js desc/long only); web build OK, played headless.
+  Swell harness before -> after (A1 / C4 v80): rain fuse +24.7 / +27.3 dB -> 0.4 / 0.1 dB; wind +-4.4 / +-1.8 ->
+  +-0.6 / +-0.4 dB. Verdict: pass, merged (de9fb4e). Carried: the overlay layers (audible rain/wind; rain "Piano
+  Follow" rises with each note) still make the tail louder at defaults (by design, not the note); referenceEnergy
+  has no reader (B16 cleanup); rain kicks against the unbent K modes cost A6 v120 -0.66 dB in its first frame at max.
+
+- B6 round 2 (Opus 5.5 high, main tree). Causes found: (1) the layers' onsets (the gate's 1 % crossing) sit 1-17 ms
+  before the hammer's strike, so S and G, fitted from 20 ms / 5 ms and extrapolated back, rang at full level before
+  the strike (fix: time-domain LS over K's first 50 ms, td_weight 4, and build-up companions for the 16 strongest G
+  poles); (2) G "junk": gate gains compounded across body and joint stages, up to +91 dB in unscored treble cells
+  (fix: one-sided excess term for unscored cells, joint refit on plain LS amplitudes, excess_hold 3). Also fixed:
+  strike_hash ignored G amplitudes, so round 1's post-joint strike pass never ran. v2 room split (room2.py) done.
+  Director verified on the final model: gate8 (Python) attack 1.70 early 1.93 late 6.03 partials 0.59 spread 0.2
+  (round 1: 1.86/1.89/6.04/0.56/0.2); piano cells (v2) attack 1.65 early 1.36 late 1.25 (pass line 2.0; room cells
+  5.61/5.07/10.92); first 50 ms 16/16 within 1.5 dB (worst 1.16; round 1 9/16); budgets 0 over, G 1024 poles (965/59)
+  max T60 23.97 s; blob 2.15 MB audit PASS, verify 0.005 dB, layout identical. Installed; engine clean build 0
+  warnings, 1547 checks 0 failures; engine null vs Python worst -57.0 dB, Piano II -123.6..-127.6 dB; engine gate
+  attack 1.74 early 1.93 late 5.89 partials 0.59 spread 0.2.
+  Verdict: pass. Carried: A7 piano cells attack 2.7-3.2 / early 3.1-3.9 (limit 2.5; the shared G pole set cannot
+  follow A7's decay, three attempts; next lever a treble pole-register pass) -> listen in the A/B, revisit in B12 if
+  audible; the 30 x 16 piano-cell scan (diag2 --keys all --layers all) not yet run (needs ~5 h of 2 cores; run when
+  B11 is done); option to move KEYS onsets to the strike times (changes engine timing) not taken.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
-  re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B11 (release, dampers,
-  pedal) and B12 (off-anchor keys, velocity). User decisions pending: key balance (recorded by default); rumble level (pure w by default).
+  re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
+  velocity). B11 (release, dampers, pedal; Opus 5.5 high) started in its own worktree from b241ddc: new modules
+  release.py/pedal.py, RELS/PEDL sections appended in blob.py, no edits to strike.py/body.py/build_model.py. B17 merged (de9fb4e); web test build updated (artifact version 3). User decisions
+  pending: key balance (recorded by default).

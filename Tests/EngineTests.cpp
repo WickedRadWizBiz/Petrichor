@@ -399,31 +399,56 @@ void testVelocityIsDistance()
     CHECK (close > 2.0 * far, "close crack vs distant thud: %f / %f", close, far);
 }
 
+/** The worst |level difference| (dB) between two renders in 300 ms frames where the reference is within
+    40 dB of its loudest frame (the fused storm's level check). */
+double worstFrameDb (const std::vector<float>& reference, const std::vector<float>& variant)
+{
+    constexpr size_t kFrame = 14400; // 300 ms at 48 kHz
+    const size_t frames = std::min (reference.size(), variant.size()) / kFrame;
+    double loudest = 0.0;
+    for (size_t f = 0; f < frames; ++f)
+        loudest = std::max (loudest, energy (reference, f * kFrame, (f + 1) * kFrame));
+    double worst = 0.0;
+    for (size_t f = 0; f < frames; ++f)
+    {
+        const double a = energy (reference, f * kFrame, (f + 1) * kFrame), b = energy (variant, f * kFrame, (f + 1) * kFrame);
+        if (a < 1.0e-4 * loudest)
+            continue;
+        worst = std::max (worst, std::abs (10.0 * std::log10 (std::max (b, 1.0e-30) / a)));
+    }
+    return worst;
+}
+
 void testThunderIsOnlyTheStrike()
 {
-    std::printf ("Thunder: the strike - no roll, no pitch sag, no body noise\n");
+    std::printf ("Thunder: the strike, and below C4 a rumble that only modulates (pitch sag)\n");
     CHECK (PianoVoice::thunderKeyWeight (60) == 0.0f && PianoVoice::thunderKeyWeight (72) == 0.0f, "nothing from middle C up");
     CHECK (PianoVoice::thunderKeyWeight (21) == 1.0f && PianoVoice::thunderKeyWeight (33) > PianoVoice::thunderKeyWeight (48),
            "the weight grows toward A0");
+    CHECK (PianoVoice::rumbleDepth (60, 1.0f, 1.0f) == 0.0f && PianoVoice::rumbleDepth (33, 0.0f, 0.5f) == 0.0f,
+           "rumble depth 0 from middle C up and at mix 0");
+    CHECK (std::abs (PianoVoice::rumbleDepth (33, 1.0f, 0.5f) - 2.0f * PianoVoice::rumbleDepth (33, 0.5f, 0.5f)) < 1.0e-6f
+           && PianoVoice::rumbleDepth (21, 1.0f, 1.0f) <= 1.0f, "rumble depth linear in the mix, at most 1");
 
     const int keys[5] = { 21, 33, 45, 60, 72 };
 
-    // No pitch sag: with the wind off the ratio is only the hammer's own tiny upward glide (never
-    // below 1, <= 0.0011), and exactly the same whatever the rumble controls say (the rumble aftertouch
-    // presses on the string's modes, never on its pitch).
+    // With the wind off the ratio is the hammer's own tiny upward glide (never below 1, <= 0.0011) unless
+    // the rumble runs: below middle C it sags the pitch by at most kRumbleSagCents x D x 1.2 during its
+    // swells and hands it back exactly once they end; from middle C up the rumble controls change nothing.
     for (int key : keys)
     {
-        auto trace = [key] (float rumble) {
+        auto trace = [key] (float rumble, float seconds, float& end) {
             PianoVoice v;
             v.prepare (kFs, 9);
             StrikeSettings s;
             s.rumbleLevel = rumble;
-            s.rumbleSeconds = 12.0f;
+            s.rumbleSeconds = seconds;
             v.strike (key, 100.0f / 127.0f, s);
+            end = v.isRumbling() ? v.getRumbleSeconds() : 0.0f;
             WindState calm;
             VoiceWindSettings ws;
             std::vector<float> ratios, out (32);
-            for (int block = 0; block < (int) (2.0 * kFs / 32); ++block)
+            for (int block = 0; block < (int) (3.0 * kFs / 32); ++block)
             {
                 v.controlTick (calm, ws, 0.0f, 32.0f / (float) kFs);
                 v.render (out.data(), 32);
@@ -431,22 +456,33 @@ void testThunderIsOnlyTheStrike()
             }
             return ratios;
         };
-        const auto off = trace (0.0f), on = trace (1.0f);
+        float endOff = 0.0f, endOn = 0.0f, endShort = 0.0f;
+        const auto off = trace (0.0f, 3.5f, endOff), on = trace (1.0f, 3.5f, endOn), brief = trace (1.0f, 0.6f, endShort);
         float lowest = 2.0f, highest = 0.0f;
-        for (float r : on) { lowest = std::min (lowest, r); highest = std::max (highest, r); }
-        CHECK (off == on, "key %d: pitch independent of the rumble controls", key);
-        CHECK (lowest >= 1.0f && highest <= 1.0011f, "key %d: no sag (%f..%f)", key, lowest, highest);
+        for (float r : off) { lowest = std::min (lowest, r); highest = std::max (highest, r); }
+        CHECK (endOff == 0.0f && lowest >= 1.0f && highest <= 1.0011f, "key %d: no sag without the rumble (%f..%f)", key, lowest, highest);
+        const float depth = PianoVoice::rumbleDepth (key, 1.0f, 27.0f / 126.0f);
+        if (key >= 60)
+        {
+            CHECK (off == on && off == brief && endOn == 0.0f, "key %d: pitch independent of the rumble controls", key);
+            continue;
+        }
+        double sag = 0.0;
+        for (size_t t = 0; t < on.size(); ++t) sag = std::min (sag, 1200.0 * std::log2 ((double) on[t] / off[t]));
+        CHECK (sag < -0.05 && sag >= -1.2 * PianoVoice::kRumbleSagCents * depth - 0.01,
+               "key %d: the rumble sags the pitch %.2f cents (depth %.3f)", key, sag, depth);
+        bool back = endShort > 0.0f && endShort < 2.5f;
+        for (size_t t = (size_t) ((endShort + 0.05f) * kFs / 32.0f); back && t < brief.size(); ++t) back &= brief[t] == off[t];
+        CHECK (back, "key %d: after its swells (%.2f s) the pitch is the plain note's again", key, endShort);
+        std::printf ("  key %d V100, mix 1: depth %.3f, deepest sag %.2f cents\n", key, depth, sag);
     }
 }
 
-void testThunderRumbleIsAftertouch()
+void testThunderRumbleModulates()
 {
-    std::printf ("Thunder: the rumble aftertouch - below C4 only, through the string's own modes, under the note\n");
-    CHECK (PianoVoice::rumbleKeyGain (60) == 0.0f && PianoVoice::rumbleKeyGain (96) == 0.0f, "nothing from middle C up");
-    CHECK (PianoVoice::rumbleKeyGain (21) == 1.0f && PianoVoice::rumbleKeyGain (59) < 0.01f, "it grows toward A0, with thunder's register");
+    std::printf ("Thunder: the rumble modulates the note below C4 - character, not level, and no sound of its own\n");
 
-    // Default parameters with the weather off; "rumble" is a render minus the same render at rumble_mix 0
-    // (identical seeds: the rumble draws from its own generator).
+    // Default parameters with the weather off, the rumble controls as given.
     auto renderNote = [] (int key, int vel, float mix, float decay, double seconds, float character = 0.0f,
                           float* peak = nullptr) {
         PetrichorEngine e;
@@ -473,124 +509,50 @@ void testThunderRumbleIsAftertouch()
     };
     auto db = [] (double ratio) { return 10.0 * std::log10 (std::max (ratio, 1.0e-30)); };
 
-    // The rumble against the note in 100 ms windows (while the note is within 60 dB of its loudest): the
-    // largest ratio (the window where the rumble comes closest to the note) and the rumble's total energy.
-    constexpr size_t kWin = 4800; // 100 ms
-    struct Closest { double worst, loudestRatio, energy; };
-    auto closest = [] (const std::vector<float>& off, const std::vector<float>& on) {
-        double noteMax = 0.0;
-        for (size_t w = 0; w + kWin <= off.size(); w += kWin)
-            noteMax = std::max (noteMax, energy (off, w, w + kWin));
-        Closest c { 0.0, 0.0, 0.0 };
-        double loudest = 0.0;
-        for (size_t w = 0; w + kWin <= off.size(); w += kWin)
-        {
-            double en = 0.0, er = 0.0;
-            for (size_t i = w; i < w + kWin; ++i)
-            {
-                const double d = (double) on[i] - off[i];
-                en += (double) off[i] * off[i];
-                er += d * d;
-            }
-            c.energy += er;
-            if (en < 1.0e-6 * noteMax)
-                continue;
-            c.worst = std::max (c.worst, er / en);
-            if (er > loudest) { loudest = er; c.loudestRatio = er / en; }
-        }
-        return c;
-    };
-
-    // 1a: every key below middle C, V 40/80/120: the rumble stays >= 20 dB under the note in every window.
-    // 1b: present at A0 and E1 (within 36 dB of the note where it comes closest).
-    // 1c: its level against the note (V 80) falls toward middle C, with thunder's register.
-    const int vels[3] = { 40, 80, 120 };
-    double sweepWorst = 0.0;
-    int sweepWorstKey = 0, sweepWorstVel = 0;
-    const int ladder[7] = { 21, 28, 33, 40, 45, 52, 57 };
-    double ladderDb[7] = {};
-    for (int key = 21; key < 60; ++key)
-        for (int vel : vels)
+    // 1: level: every third key below middle C at V 40/80/120 holds its 300 ms level within 1 dB at the
+    // default mix, within 2 dB at mix 1 with the longest roll.
+    double worstHalf = 0.0, worstFull = 0.0;
+    int worstKey = 0;
+    for (int key = 21; key < 60; key += 3)
+        for (int vel : { 40, 80, 120 })
         {
             const auto off = renderNote (key, vel, 0.0f, 3.5f, 8.0);
-            const auto half = renderNote (key, vel, 0.5f, 3.5f, 8.0);
-            const auto c = closest (off, half);
-            CHECK (db (c.worst) <= -20.0, "key %d V%d: rumble %.1f dB under the note at most", key, vel, -db (c.worst));
-            if (c.worst > sweepWorst) { sweepWorst = c.worst; sweepWorstKey = key; sweepWorstVel = vel; }
-            if (key == 21 || key == 28)
-                CHECK (db (c.worst) >= -36.0, "key %d V%d: rumble present (%.1f dB under the note at its closest)", key, vel, -db (c.worst));
-            for (int k = 0; k < 7; ++k)
-                if (key == ladder[k] && vel == 80) ladderDb[k] = db (c.worst);
+            const double half = worstFrameDb (off, renderNote (key, vel, 0.5f, 3.5f, 8.0));
+            const double full = worstFrameDb (off, renderNote (key, vel, 1.0f, 12.0f, 8.0));
+            CHECK (half <= 1.0 && full <= 2.0, "key %d V%d: level moves %.2f dB (mix 0.5), %.2f dB (mix 1, decay 12)", key, vel, half, full);
+            if (half > worstHalf) { worstHalf = half; worstKey = key; }
+            worstFull = std::max (worstFull, full);
         }
-    bool falling = true;
-    for (int k = 1; k < 7; ++k) falling &= ladderDb[k] < ladderDb[k - 1];
-    CHECK (falling, "rumble against the note falls toward middle C");
-    std::printf ("  keys 21-59 at V 40/80/120: the rumble comes closest to the note at key %d V%d, %.1f dB under it\n",
-                 sweepWorstKey, sweepWorstVel, -db (sweepWorst));
-    std::printf ("  V80, rumble against the note where closest:");
-    for (int k = 0; k < 7; ++k) std::printf (" %d %.1f dB%s", ladder[k], ladderDb[k], k < 6 ? "," : "\n");
+    std::printf ("  keys 21-57 (every third), V 40/80/120: level within %.2f dB at mix 0.5 (worst key %d), %.2f dB at mix 1\n",
+                 worstHalf, worstKey, worstFull);
 
-    // 3, 4, 5 on A0, A1, A2, A3.
-    constexpr size_t kFft = (size_t) 1 << 18; // 5.5 s: bins of 0.18 Hz, finer than 3 % of A0
-    const int lowKeys[4] = { 21, 33, 45, 57 };
-    for (int key : lowKeys)
-        for (int vel : vels)
+    // 2: it adds no sound: below the note's own first partial (0.75 f1) the spectrum does not grow, and the
+    // tone darkens over the first swells: the partials above 8 f1 fall against those up to 3 f1.
+    constexpr size_t kFft = (size_t) 1 << 15;
+    for (int key : { 28, 33 })
+    {
+        const auto off = renderNote (key, 80, 0.0f, 3.5f, 3.0), on = renderNote (key, 80, 0.5f, 3.5f, 3.0);
+        const double f1 = 440.0 * std::pow (2.0, (key - 69) / 12.0);
+        double lowOff = 0.0, lowOn = 0.0, loOff = 0.0, loOn = 0.0, hiOff = 0.0, hiOn = 0.0;
+        for (size_t s0 = (size_t) (0.1 * kFs); s0 + kFft <= (size_t) (1.2 * kFs); s0 += kFft / 4)
         {
-            const auto off = renderNote (key, vel, 0.0f, 3.5f, 8.0);
-            const auto half = renderNote (key, vel, 0.5f, 3.5f, 8.0);
-            const auto full = renderNote (key, vel, 1.0f, 3.5f, 8.0);
-            const auto c = closest (off, half), c1 = closest (off, full);
-            const double worst = c.worst, worstFull = c1.worst, loudestRatio = c.loudestRatio;
-            const double eHalf = c.energy, eFull = c1.energy;
-
-            // 5: mix 1 is 6-16 dB above mix 0.5 and still >= 10 dB under the note.
-            const double step = db (eFull / std::max (eHalf, 1.0e-30));
-            CHECK (step >= 6.0 && step <= 16.0, "key %d V%d: mix 1 is %.1f dB above mix 0.5", key, vel, step);
-            CHECK (db (worstFull) <= -10.0, "key %d V%d: mix 1 at most %.1f dB under the note", key, vel, db (worstFull));
-
-            // 3: the rumble is heard through the string's own modes: >= 90 % of its energy within 3 % of
-            // them. 4: above 300 Hz the third-octave levels do not move (< 1 dB).
-            PianoVoice v;
-            v.prepare (kFs, 1);
-            StrikeSettings st;
-            const EngineParams defaults;
-            st.a4Hz = defaults.tuningA4Hz;
-            st.unisonCents = defaults.unisonCents;
-            st.character = defaults.character;
-            v.strike (key, (float) vel / 127.0f, st);
-            std::vector<float> modes;
-            for (int i = 0; i < v.getNumActiveModes(); ++i)
-                if (v.getModeHz (i) > 0.0f) modes.push_back (v.getModeHz (i));
-            std::vector<float> rumble (off.size());
-            for (size_t i = 0; i < off.size(); ++i) rumble[i] = half[i] - off[i];
-            const auto R = magnitudeSpectrum (rumble, 0, kFft);
-            const auto A = magnitudeSpectrum (off, 0, kFft), B = magnitudeSpectrum (half, 0, kFft);
-            double near = 0.0, total = 0.0;
-            for (size_t k = 1; k < R.size(); ++k)
+            const auto A = magnitudeSpectrum (off, s0, kFft), B = magnitudeSpectrum (on, s0, kFft);
+            for (size_t k = 1; k < A.size(); ++k)
             {
-                const double f = (double) k * kFs / (double) kFft, p = R[k] * R[k];
-                bool onMode = false;
-                for (float m : modes) onMode |= std::abs (f - m) <= 0.03 * m;
-                total += p;
-                near += onMode ? p : 0.0;
+                const double f = (double) k * kFs / (double) kFft, a = A[k] * A[k], b = B[k] * B[k];
+                if (f >= 5.0 && f < 0.75 * f1) { lowOff += a; lowOn += b; }
+                if (f >= 0.75 * f1 && f < 3.25 * f1) { loOff += a; loOn += b; }
+                if (f >= 8.5 * f1 && f < 24.0 * f1) { hiOff += a; hiOn += b; }
             }
-            CHECK (near >= 0.9 * total, "key %d V%d: %.1f %% of the rumble on the string's modes", key, vel, 100.0 * near / total);
-            double bandWorst = 0.0;
-            for (double centre = 315.0; centre < 16000.0; centre *= std::pow (2.0, 1.0 / 3.0))
-            {
-                const size_t lo = (size_t) (centre * std::pow (2.0, -1.0 / 6.0) * (double) kFft / kFs);
-                const size_t hi = (size_t) (centre * std::pow (2.0, 1.0 / 6.0) * (double) kFft / kFs);
-                double ea = 0.0, eb = 0.0;
-                for (size_t k = lo; k < hi && k < A.size(); ++k) { ea += A[k] * A[k]; eb += B[k] * B[k]; }
-                if (ea > 0.0) bandWorst = std::max (bandWorst, std::abs (db (eb / ea)));
-            }
-            CHECK (bandWorst < 1.0, "key %d V%d: third octaves above 300 Hz move %.2f dB", key, vel, bandWorst);
-            std::printf ("  key %d V%3d: rumble >= %.1f dB under the note (loudest window %.1f dB under), "
-                         "mix 1 +%.1f dB (>= %.1f dB under), %.1f %% on modes, bands > 300 Hz %.2f dB\n",
-                         key, vel, -db (worst), -db (loudestRatio), step, -db (worstFull), 100.0 * near / total, bandWorst);
         }
+        const double below = db (lowOn / lowOff), darker = db (hiOn / hiOff) - db (loOn / loOff);
+        CHECK (below < 0.5, "key %d V80: nothing added below the note (%+.2f dB under 0.75 f1)", key, below);
+        CHECK (darker < -0.5 && darker > -6.0, "key %d V80: the upper partials darken %.2f dB against the lower", key, darker);
+        std::printf ("  key %d V80, mix 0.5, 0.1-1.2 s: under 0.75 f1 %+.2f dB; partials > 8 f1 against <= 3 f1 %+.2f dB\n",
+                     key, below, darker);
+    }
 
-    // 2: from middle C up nothing moves, whatever the rumble controls say (also on Piano II).
+    // 3: from middle C up nothing moves, whatever the rumble controls say (also on Piano II).
     const int highKeys[3] = { 60, 72, 96 };
     for (int key : highKeys)
         for (float character : { 0.0f, 1.0f })
@@ -609,15 +571,16 @@ void testThunderRumbleIsAftertouch()
                    key, character, peak, diff);
         }
 
-    // Piano II receives it below C4 too.
+    // Piano II is modulated below C4 too, at the same level.
     {
         const auto off = renderNote (33, 80, 0.0f, 3.5f, 4.0, 1.0f), on = renderNote (33, 80, 0.5f, 3.5f, 4.0, 1.0f);
-        double en = 0.0, er = 0.0;
-        for (size_t i = 0; i < off.size(); ++i) { en += (double) off[i] * off[i]; er += ((double) on[i] - off[i]) * ((double) on[i] - off[i]); }
-        CHECK (db (er / en) < -20.0 && db (er / en) > -50.0, "Piano II key 33: rumble %.1f dB under the note", -db (er / en));
+        double moved = 0.0;
+        for (size_t i = 0; i < off.size(); ++i) moved += std::abs ((double) on[i] - off[i]);
+        const double level = worstFrameDb (off, on);
+        CHECK (moved > 0.0 && level <= 1.0, "Piano II key 33: modulated (%g), level within %.2f dB", moved, level);
     }
 
-    // 5: 20 s of the most extreme rumble on A0 stays finite and inside the master's range.
+    // 4: 20 s of the most extreme rumble on A0 stays finite and inside the master's range.
     for (int vel : { 127, 1 })
     {
         float peak = 0.0f;
@@ -1178,7 +1141,7 @@ void testRainCoupling()
         {
             rain.controlTick (w, s, PianoFollow{}, 32.0f / (float) kFs);
             rain.beginBlock (32);
-            rain.render (l.data() + pos, r.data() + pos, pl.data(), pr.data(), 32);
+            rain.render (l.data() + pos, r.data() + pos, 32);
         }
         grainRate = rain.getGrainRate();
         const auto m = mono (l, r);
@@ -1293,7 +1256,8 @@ void testThunderIsTheHammer()
 void testWindFuse()
 {
     std::printf ("Wind: overlay <-> fuse\n");
-    auto pitchSpread = [] (float fuse) {
+    double firstCents = 0.0;
+    auto pitchSpread = [&firstCents] (float fuse) {
         PianoVoice v;
         v.prepare (kFs, 21);
         StrikeSettings s;
@@ -1318,6 +1282,8 @@ void testWindFuse()
             w.speed = w.meanSpeed * w.gustFactor;
             v.controlTick (w, ws, 0.0f, dt);
             v.render (scratch.data(), 32);
+            if (t == 0)
+                firstCents = 1200.0 * std::log2 ((double) v.getPitchRatio());
             if (t * dt > 1.0f)
             {
                 const double cents = 1200.0 * std::log2 ((double) v.getPitchRatio());
@@ -1332,6 +1298,47 @@ void testWindFuse()
     std::printf ("  pitch deviation (rms cents): overlay %.2f, fused %.2f\n", overlay, fused);
     CHECK (overlay < 0.01, "overlay leaves the note's pitch alone");
     CHECK (fused > 3.0, "fused wind bends the note like an Aeolian tone");
+    CHECK (std::abs (firstCents) < 0.05 * fused, "the bend grows in over the strike (%.3f cents at the first tick)", firstCents);
+
+    // The timbre (band sweep and gust tilt) recolours the note at a held level: 300 ms frames within 1 dB
+    // at the default depth and 2 dB at the strongest, while the spectral centroid moves.
+    auto renderWind = [] (int key, float speed, float timbre, float turbulence) {
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        EngineParams p;
+        p.rainLevel = 0.0f;
+        p.rumbleMix = 0.0f;
+        p.windAir = 0.0f;
+        p.windBlend = 1.0f;
+        p.windPitch = 0.0f;
+        p.windSpeedMs = speed;
+        p.windTimbre = timbre;
+        p.turbulence = turbulence;
+        e.setParams (p);
+        std::vector<float> l, r;
+        render (e, 2.0, l, r);
+        l.clear(); r.clear();
+        render (e, 6.0, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, 80); });
+        return mono (l, r);
+    };
+    for (int key : { 33, 60, 84 })
+    {
+        const auto calm = renderWind (key, 0.0f, 0.4f, 0.35f);
+        const auto byDefault = renderWind (key, 8.0f, 0.4f, 0.35f), strongest = renderWind (key, 30.0f, 1.0f, 1.0f);
+        const double levelDefault = worstFrameDb (calm, byDefault), levelMax = worstFrameDb (calm, strongest);
+        double moved = 0.0;
+        for (size_t s0 = 0; s0 + 8192 <= (size_t) (3.0 * kFs); s0 += 8192)
+        {
+            const double a = centroidHz (magnitudeSpectrum (calm, s0, 8192), kFs, 8192);
+            const double b = centroidHz (magnitudeSpectrum (strongest, s0, 8192), kFs, 8192);
+            moved = std::max (moved, std::abs (b / a - 1.0));
+        }
+        CHECK (levelDefault <= 1.0 && levelMax <= 2.0, "key %d: wind timbre holds the level (%.2f dB default, %.2f dB max)",
+               key, levelDefault, levelMax);
+        CHECK (moved > 0.02, "key %d: wind timbre moves the spectral centroid (%.1f %%)", key, 100.0 * moved);
+        std::printf ("  key %d V80, wind timbre: level within %.2f dB (default), %.2f dB (max); centroid moves up to %.1f %%\n",
+                     key, levelDefault, levelMax, 100.0 * moved);
+    }
 }
 
 void testRainOverlayAndFuse()
@@ -1352,7 +1359,7 @@ void testRainOverlayAndFuse()
         {
             rain.controlTick (w, s, piano, 32.0f / (float) kFs);
             rain.beginBlock (32);
-            rain.render (l.data() + pos, r.data() + pos, pl.data(), pr.data(), 32);
+            rain.render (l.data() + pos, r.data() + pos, 32);
         }
         return energy (l, n / 2, n) + energy (r, n / 2, n);
     };
@@ -1382,7 +1389,72 @@ void testRainOverlayAndFuse()
     CHECK (energy (silentFuse, 0, silentFuse.size()) == 0.0, "fused rain only exists inside the piano");
     CHECK (energy (silentOverlay, 0, silentOverlay.size()) > 1e-4, "overlay rain plays on its own");
 
-    // ...but texturises the notes: more upper-band energy and a rougher envelope than the dry notes.
+    // ...but shimmers inside the notes: each drop kicks the pitch of the partials in its band, which relaxes
+    // in kRainKickSeconds. Nothing is added: no hiss above the notes, the level holds, and the kick depth is
+    // zero without fuse and bounded at the extremes.
+    {
+        RainTexture rain;
+        rain.prepare (kFs, 9);
+        RainSettings rs;
+        rs.baseRateMMh = 25.0f; rs.level = 0.8f; rs.overlay = 0.0f; rs.fuse = 0.0f;
+        WindState w;
+        PianoFollow piano;
+        rain.controlTick (w, rs, piano, 32.0f / (float) kFs);
+        const float none = rain.getFusedKickCents();
+        rs.fuse = 1.0f;
+        rain.controlTick (w, rs, piano, 32.0f / (float) kFs);
+        const float some = rain.getFusedKickCents();
+        rs.baseRateMMh = 150.0f; rs.level = 1.0f; rs.surface = 1.0f; rs.coupling = 1.0f;
+        w.meanSpeed = w.speed = 30.0f; w.gustFactor = 1.0f;
+        float most = 0.0f;
+        for (int t = 0; t < 200; ++t)
+        {
+            rain.controlTick (w, rs, piano, 32.0f / (float) kFs);
+            most = std::max (most, rain.getFusedKickCents());
+        }
+        CHECK (none == 0.0f && some > 0.0f && most <= 20.0f && std::isfinite (most),
+               "kick depth: 0 without fuse, %.2f cents per drop fused, at most %.2f at the extremes", some, most);
+    }
+    {
+        PianoVoice plain, wet;
+        plain.prepare (kFs, 4);
+        wet.prepare (kFs, 4);
+        StrikeSettings st;
+        plain.strike (45, 0.7f, st);
+        wet.strike (45, 0.7f, st);
+        WindState calm;
+        VoiceWindSettings ws;
+        std::vector<float> a (32), b (32);
+        double ea = 0.0, eb = 0.0, kicked = 0.0, inBand = 0.0, outBand = 0.0;
+        bool settled = true;
+        for (int t = 0; t < (int) (2.0 * kFs / 32); ++t)
+        {
+            plain.controlTick (calm, ws, 2.0f, 32.0f / (float) kFs);
+            wet.controlTick (calm, ws, 2.0f, 32.0f / (float) kFs);
+            if (t == 100)
+            {
+                wet.rainDrop (1.0f, 2000.0f); // band-pass Q 0.6 at 600 Hz
+                for (int i = 0; i < wet.getNumActiveModes(); ++i)
+                {
+                    const float c = std::abs (wet.getModeDetuneCents (i)), f = wet.getModeHz (i);
+                    kicked = std::max (kicked, (double) c);
+                    if (f > 400.0f && f < 900.0f) inBand = std::max (inBand, (double) c);
+                    if (f > 5000.0f) outBand = std::max (outBand, (double) c);
+                }
+            }
+            if (t > 100 + (int) (0.6 * kFs / 32))
+                for (int i = 0; i < wet.getNumActiveModes(); ++i) settled &= wet.getModeDetuneCents (i) == 0.0f;
+            plain.render (a.data(), 32);
+            wet.render (b.data(), 32);
+            for (int i = 0; i < 32; ++i) { ea += (double) a[i] * a[i]; eb += (double) b[i] * b[i]; }
+        }
+        std::printf ("  one drop (2 cents, 600 Hz band): in-band modes %.2f cents, above 5 kHz %.3f cents; "
+                     "energy %+.4f dB against the dry voice\n", inBand, outBand, 10.0 * std::log10 (eb / ea));
+        CHECK (inBand > 1.0 && inBand <= 2.0 && outBand < 0.5 * inBand, "a drop kicks the partials in its band");
+        CHECK (settled, "the kick relaxes back to the plain note");
+        CHECK (std::abs (10.0 * std::log10 (eb / ea)) < 0.01, "a drop adds no energy");
+    }
+
     const auto dry = engineRender (1.0f, 0.0f, true);
     const auto fused = engineRender (1.0f, 0.8f, true);
     auto band = [] (const std::vector<float>& x, double lo, double hi) {
@@ -1400,9 +1472,37 @@ void testRainOverlayAndFuse()
         return e;
     };
     const double dryHigh = band (dry, 3000.0, 12000.0), fusedHigh = band (fused, 3000.0, 12000.0);
-    std::printf ("  sustained notes, 3-12 kHz energy: dry %.3e, rain fused %.3e (%.1f dB)\n",
-                 dryHigh, fusedHigh, 10.0 * std::log10 (fusedHigh / dryHigh));
-    CHECK (fusedHigh > 2.0 * dryHigh, "fused rain adds texture inside the notes");
+    double moved = 0.0, total = 0.0;
+    for (size_t i = 0; i < dry.size(); ++i) { moved += ((double) fused[i] - dry[i]) * ((double) fused[i] - dry[i]); total += (double) dry[i] * dry[i]; }
+    const double level = worstFrameDb (dry, fused);
+    std::printf ("  sustained notes: 3-12 kHz %+.2f dB, level within %.2f dB, the shimmer moves the waveform by %.1f dB\n",
+                 10.0 * std::log10 (fusedHigh / dryHigh), level, 10.0 * std::log10 (moved / total));
+    CHECK (std::abs (10.0 * std::log10 (fusedHigh / dryHigh)) < 1.0, "fused rain adds no hiss above the notes");
+    CHECK (level <= 1.0, "fused rain holds the notes' level");
+    CHECK (moved > 1.0e-4 * total, "fused rain moves the notes (shimmer)");
+
+    // The extremes, fused only: finite, inside the master's range, within 2 dB of the dry notes.
+    {
+        auto extreme = [] (float level) {
+            PetrichorEngine e;
+            e.prepare (kFs, 512);
+            EngineParams p = dryParams();
+            p.windSpeedMs = 30.0f; p.turbulence = 1.0f; p.windBlend = 1.0f; p.windPitch = 0.0f; p.windTimbre = 0.0f;
+            p.rainRateMMh = 150.0f; p.rainCoupling = 1.0f; p.rainLevel = level; p.rainSurface = 1.0f; p.rainBlend = 1.0f;
+            p.sustain = 2.0f;
+            e.setParams (p);
+            std::vector<float> l, r;
+            render (e, 6.0, l, r, [&] (size_t pos) { if (pos == 0) { e.noteOn (33, 127); e.noteOn (57, 90); e.noteOn (81, 60); } });
+            float peak = 0.0f;
+            for (size_t i = 0; i < l.size(); ++i)
+                peak = std::isfinite (l[i]) && std::isfinite (r[i]) ? std::max ({ peak, std::abs (l[i]), std::abs (r[i]) }) : INFINITY;
+            return std::make_pair (mono (l, r), peak);
+        };
+        const auto off = extreme (0.0f), on = extreme (1.0f);
+        const double level = worstFrameDb (off.first, on.first);
+        CHECK (std::isfinite (on.second) && on.second <= 1.0f && level <= 2.0,
+               "extreme fused rain: peak %f, level within %.2f dB", on.second, level);
+    }
 }
 
 void testPianoCharacter()
@@ -1963,7 +2063,7 @@ int main()
     testPitchAndInharmonicity();
     testVelocityIsDistance();
     testThunderIsOnlyTheStrike();
-    testThunderRumbleIsAftertouch();
+    testThunderRumbleModulates();
     testPianoIIsSynthesised();
     testPianoBody();
     testRelease();

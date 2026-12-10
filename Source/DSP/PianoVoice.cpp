@@ -98,7 +98,7 @@ void PianoVoice::prepare (double sampleRate, uint32_t seed)
     rng.setSeed (seed);
     voiceSeed = seed;
     strikeCount = 0;
-    rumble = Rumble{};
+    thunder = Thunder{};
     lfo.reset (seed * 2654435761u + 17u);
     // Room for the slowest felt pulse (~60 ms) plus 1 ms jitter, the 40 ms multipath span and a tail.
     maxExcitation = (int) std::ceil (0.06f * fs);
@@ -110,7 +110,6 @@ void PianoVoice::prepare (double sampleRate, uint32_t seed)
     crackForce.assign ((size_t) maxForce, 0.0f);
     crackScratch.assign ((size_t) maxForce, 0.0f);
     model.assign (1, ModelScratch{});
-    rumbleScratch.assign (1, RumbleScratch{});
 
     std::fill (std::begin (re), std::end (re), 0.0f);
     std::fill (std::begin (im), std::end (im), 0.0f);
@@ -119,24 +118,21 @@ void PianoVoice::prepare (double sampleRate, uint32_t seed)
     stepAt = -1;
     active = damping = stealing = modelStrike = false;
     thump = Thump{};
-    windSwell = 1.0f;
-    currentRatio = 1.0f;
-    hissAmp = 0.0f;
+    currentRatio = currentBend = currentGlide = 1.0f;
+    std::fill (std::begin (detune), std::end (detune), 0.0f);
+    std::fill (std::begin (refRe), std::end (refRe), 0.0f);
+    std::fill (std::begin (refIm), std::end (refIm), 0.0f);
+    clusterCount = 0;
+    refPending = 0;
+    refDamp = 1.0f;
+    detuning = false;
+    rainKick = 0.0f;
     energy = level = 0.0f;
 }
 
 void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
 {
     const bool continuing = active && ! stealing;
-
-    // A rumble still running from the previous strike: its energy joins the string's, and this strike
-    // starts its own.
-    if (rumble.on)
-    {
-        if (continuing)
-            endRumble();
-        rumble.on = false;
-    }
     ++strikeCount;
 
     if (! continuing)
@@ -144,13 +140,13 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
         std::fill (std::begin (re), std::end (re), 0.0f);
         std::fill (std::begin (im), std::end (im), 0.0f);
         thump = Thump{};
-        currentRatio = 1.0f;
+        currentRatio = currentBend = currentGlide = 1.0f;
         referenceEnergy = 0.0f;
-        swellGain = swellTarget = 1.0f;
-        swellStep = 0.0f;
         level = 0.0f;
-        hissAmp = 0.0f;
-        windSwell = 1.0f;
+        std::fill (std::begin (detune), std::end (detune), 0.0f);
+        detuning = false;
+        rainKick = 0.0f;
+        windAge = 0.0f;
     }
 
     key = midiKey;
@@ -246,28 +242,33 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
     strikeEnergy = hammerEnergy;
     referenceEnergy = (continuing ? referenceEnergy : 0.0f) + strikeEnergy;
 
+    // The fused storm's open-loop level reference and clusters, and thunder's rumble modulation below
+    // middle C (both need the poles and the output coefficient blocks; neither touches the sound by itself).
+    startReference (continuing);
+    startThunder (s, midiKey);
+
     std::copy (std::begin (zr0), std::end (zr0), std::begin (zr));
     std::copy (std::begin (zi0), std::end (zi0), std::begin (zi));
-    if (std::abs (currentRatio - 1.0f) > 1.0e-7f)
+    if (std::abs (currentRatio - 1.0f) > 1.0e-7f || detuning)
     {
-        const float ratio = currentRatio;
-        currentRatio = 1.0f;
-        applyPitchRatio (ratio);
+        const float bend = currentBend, glide = currentGlide;
+        currentRatio = currentBend = currentGlide = 1.0f;
+        applyPitchRatio (bend, glide);
     }
-    // A re-struck string keeps its wind weighting (same key, same partials): no click.
+
+    // A re-struck string keeps its wind weighting (same key, same partials): no click. Thunder's
+    // new swell train starts from zero.
     if (continuing && previousCentre >= 0.0f)
     {
-        updateWeights (previousCentre, previousEmphasis, previousTilt);
+        updateWeights (previousCentre, previousEmphasis, previousTilt, 0.0f);
     }
     else
     {
         lastCentre = lastEmphasis = -1.0f;
-        lastTilt = 0.0f;
+        lastTilt = lastDarken = 0.0f;
+        gainMid = gainSide = 1.0f;
         updateCoefficients();
     }
-
-    // Thunder's rumble aftertouch below middle C (needs the drives and the output coefficients).
-    startRumble (s, midiKey);
 
     // Tension modulation: loud notes start slightly sharp and settle. II only: the measured grand (I)
     // has its real behaviour in the data.
@@ -379,7 +380,7 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
     const float normAcoustic = 1.0f / std::sqrt (std::max (refAcoustic, 1.0e-9f));
     const float normTine = 1.0f / std::sqrt (std::max (refTine, 1.0e-9f));
 
-    float hissAcc = 0.0f, crackRef = 0.0f;
+    float crackRef = 0.0f;
     float fundamentalAfterSigma = sigma1 * afterDecaySynth;
     int m = 0;
 
@@ -442,10 +443,6 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
             }
         }
 
-        // Rain hiss excites the middle partials (300 Hz .. 2 kHz) most: rain is not a bass sound,
-        // and exciting the top partials made it ring like gravel on glass.
-        const float rainShape = (fn / 300.0f) / std::sqrt (1.0f + (fn / 300.0f) * (fn / 300.0f))
-                              / (1.0f + (fn / 2000.0f) * (fn / 2000.0f));
         const float afterParticipation = (1.0f - c) * afterLevelSynth + c * tineAfterLevel;
         const float crackReference = participation * std::pow (1.0f + (fn / cornerRef) * (fn / cornerRef), -0.5f * orderRef);
         crackRef += crackReference * crackReference;
@@ -479,13 +476,9 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
             sIIr[m] = 0.0f;
             sIIi[m] = j == 0 ? -stereoPair : stereoPair;
 
-            // A drop (or the rain hiss, or the crack) reaches each mode by its shape on the string.
+            // The crack reaches each mode by its shape on the string.
             const float share = participation * (j == 0 ? 1.0f : afterParticipation);
-            partShape[m] = share * absorption;
             crackDrive[m] = share * absorption;
-            // Unit-variance noise then settles each mode at |share x rainShape|, whatever its Q.
-            hissDrive[m] = share * rainShape * std::sqrt (std::max (1.0f - rho * rho, 0.0f));
-            hissAcc += (share * rainShape) * (share * rainShape);
         }
     }
 
@@ -493,7 +486,7 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
     for (int i = m; i < kMaxModes; ++i)
     {
         omega[i] = zr0[i] = zi0[i] = dIIr[i] = dIIi[i] = dIr[i] = dIi[i] = stepRe[i] = stepIm[i] = 0.0f;
-        partShape[i] = crackDrive[i] = hissDrive[i] = modeHz[i] = octaves[i] = weight[i] = re[i] = im[i] = 0.0f;
+        crackDrive[i] = modeHz[i] = octaves[i] = weight[i] = re[i] = im[i] = 0.0f;
         mIr[i] = mIi[i] = sIr[i] = sIi[i] = mIIr[i] = mIIi[i] = sIIr[i] = sIIi[i] = 0.0f;
         noteRe[i] = noteIm[i] = 0.0f;
     }
@@ -505,9 +498,6 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
         crackDrive[i] *= crackNorm;
 
     referenceDecay = 2.0f * fundamentalAfterSigma; // energy decay rate of the slowest mode
-    const float hissNorm = 1.0f / std::sqrt (std::max (hissAcc, 1.0e-9f)); // total steady hiss energy = hissAmp^2
-    for (int i = 0; i < m; ++i)
-        hissDrive[i] *= hissNorm;
 
     std::fill (std::begin (corrRe), std::end (corrRe), 0.0f);
     std::fill (std::begin (corrIm), std::end (corrIm), 0.0f);
@@ -731,7 +721,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
 
     //--------------------------------------------------------------------------
     // 4. Poles, II's drive (target / delivered, as II always had), shares, I's gain.
-    float hissAcc = 0.0f, crackRef = 0.0f;
+    float crackRef = 0.0f;
     int m = 0;
     for (int j = 0; j < total; ++j)
     {
@@ -771,7 +761,6 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         const double wD = 2.0 * 3.14159265358979323846 * fModeD / (double) fs;
         const double rhoD = std::exp (-(double) sigMode / (double) fs);
         const cdouble zExact = std::polar (rhoD, wD);
-        const float rho = (float) rhoD;
         omega[m]   = (float) wD;
         zr0[m]     = (float) zExact.real();
         zi0[m]     = (float) zExact.imag();
@@ -787,7 +776,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         dIIr[m] = ampII * absorption / delivered;
         dIIi[m] = 0.0f;
 
-        // Shares for rain and crack: I's analytic participation of partial p, split over its
+        // Shares for the crack: I's analytic participation of partial p, split over its
         // components by amplitude; II's pickup shape.
         float shareI = 0.0f, shareII = 0.0f;
         if (src >= 0)
@@ -807,12 +796,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         if (pII > 0)
             shareII = tineShapeOf (pII) * (slot == 0 ? 1.0f : tineAfterLevel);
         const float share = (1.0f - c) * shareI + c * shareII;
-        const float rainShape = (fMode / 300.0f) / std::sqrt (1.0f + (fMode / 300.0f) * (fMode / 300.0f))
-                              / (1.0f + (fMode / 2000.0f) * (fMode / 2000.0f));
-        partShape[m] = share * absorption;
         crackDrive[m] = share * absorption;
-        hissDrive[m] = share * rainShape * std::sqrt (std::max (1.0f - rho * rho, 0.0f));
-        hissAcc += (share * rainShape) * (share * rainShape);
         const float crackReference = share * std::pow (1.0f + (fMode / h.cornerRef) * (fMode / h.cornerRef), -0.5f * h.orderRef);
         crackRef += crackReference * crackReference;
 
@@ -829,7 +813,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     for (int i = m; i < kMaxModes; ++i)
     {
         omega[i] = zr0[i] = zi0[i] = dIIr[i] = dIIi[i] = dIr[i] = dIi[i] = stepRe[i] = stepIm[i] = 0.0f;
-        partShape[i] = crackDrive[i] = hissDrive[i] = modeHz[i] = octaves[i] = weight[i] = re[i] = im[i] = 0.0f;
+        crackDrive[i] = modeHz[i] = octaves[i] = weight[i] = re[i] = im[i] = 0.0f;
         mIr[i] = mIi[i] = sIr[i] = sIi[i] = mIIr[i] = mIIi[i] = sIIr[i] = sIIi[i] = 0.0f;
         corrRe[i] = corrIm[i] = noteRe[i] = noteIm[i] = 0.0f;
     }
@@ -925,7 +909,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         sIr[i] = sI.real(); sIi[i] = sI.imag();
         mIIr[i] = mII.real(); mIIi[i] = mII.imag();
         sIIr[i] = sII.real(); sIIi[i] = sII.imag();
-        // The note this strike leaves (for the rumble's level): the target state, and for I alone its
+        // The note this strike leaves (the fused storm's level reference): the target state, and for I alone its
         // revoicing by this strike's pulse (the smooth spectra's ratio; the morph's D already has it).
         cfloat noteState = D;
         if (src >= 0 && std::abs (pII) <= 0.0f)
@@ -943,12 +927,8 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     // energy the synthetic spectra are normalised to, and I's state energy per unit impulse is the model's.
     const float crackNorm = 1.0f / std::sqrt (std::max (crackRef, 1.0e-9f));
     const float crackUnits = std::sqrt (stateEnergyI) / std::max (impulse, 1.0e-3f) + c;
-    const float hissNorm = 1.0f / std::sqrt (std::max (hissAcc, 1.0e-9f));
     for (int i = 0; i < m; ++i)
-    {
         crackDrive[i] *= crackNorm * crackUnits;
-        hissDrive[i] *= hissNorm;
-    }
 
     // Reference envelope decay: the slowest of I's modes within 30 dB of its strongest (geometric morph to II's).
     float slowest = 0.0f;
@@ -1022,486 +1002,266 @@ float PianoVoice::thunderKeyWeight (int midiKey) noexcept
     return std::pow (below, 1.5f);
 }
 
-float PianoVoice::rumbleKeyGain (int midiKey) noexcept
+float PianoVoice::rumbleDepth (int midiKey, float mix, float distanceFraction) noexcept
 {
-    // Nothing from middle C up (renders are bit-identical with the rumble on or off); below, it grows with
-    // thunder's register, w = thunderKeyWeight: strongest at A0, -33 dB at A3, where it is all but gone.
-    return thunderKeyWeight (midiKey);
+    // Nothing from middle C up (renders are bit-identical with the rumble on or off) or at mix 0; below,
+    // it grows with thunder's register w, and distant thunder rumbles relatively more (0.6 + 0.4 d).
+    const float w = thunderKeyWeight (midiKey);
+    const float m = clampf (mix, 0.0f, 1.0f);
+    if (! (w > 0.0f) || ! (m > 0.0f))
+        return 0.0f;
+    return m * (0.6f + 0.4f * clampf (distanceFraction, 0.0f, 1.0f)) * w;
 }
 
 //==============================================================================
-// Thunder's rumble aftertouch: a low-frequency force pressed into the string through the same drives as
-// the hammer, so it is heard only through the string's own modes.
-void PianoVoice::startRumble (const StrikeSettings& s, int midiKey) noexcept
+// Thunder's rumble modulation below middle C: it adds no sound. During each swell m(t) of the swell
+// train the string's pitch sags and its tone darkens toward thunder's rumble spectrum; controlTick()
+// applies both, the darkening renormalised to the open-loop level (updateWeights()).
+//
+// Physics: the rumble's low-frequency pressure load on the soundboard moves the bridge, and the bridge's
+// displacement changes the strings' speaking tension: Mersenne, f ~ sqrt(T), so df/f = dT / 2T, with
+// dT = E A dl / l. A 1-cent sag is dT/T = 1.16e-3, i.e. for a steel string at ~1 GPa working stress
+// (E = 200 GPa: strain 5e-3) a bridge-end displacement of 1.16e-3 x 5e-3 x l = 6 um per metre of speaking
+// length. The board's low-frequency compliance (~1e-6..1e-5 m/N at the bridge) turns a few newtons of net
+// pressure difference into that much: a few cents for the bass strings, the long ones on the most
+// compliant part of the board, in thunder's own register (w). The board's motion also loads the string's
+// termination most at the low partials (the rumble spectrum |HP1 LP2|), which the darkening imitates.
+void PianoVoice::startThunder (const StrikeSettings& s, int midiKey) noexcept
 {
-    auto& R = rumble;
-    R.on = false;
-    R.count = R.tones = R.toneTop = 0;
-    R.endSeconds = 0.0f;
-    const float mix = clampf (s.rumbleLevel, 0.0f, 1.0f);
-    const float keyGain = rumbleKeyGain (midiKey);
-    if (! (mix > 0.0f) || ! (keyGain > 0.0f) || numModes <= 0)
+    auto& T = thunder;
+    T.on = false;
+    T.time = T.current = 0.0f;
+    T.fade = 1.0f;
+    T.endSeconds = 0.0f;
+    const float d = distanceFraction;
+    const float depth = rumbleDepth (midiKey, s.rumbleLevel, d);
+    if (! (depth > 0.0f) || numModes <= 0)
         return; // exactly off: nothing is drawn, nothing runs
 
-    const float d = distanceFraction;
-
     // Its own generator: the voice's seed x the strike count x the key, so no other sequence moves.
-    R.rng.setSeed ((voiceSeed * 0x9E3779B1u) ^ (strikeCount * 0x85EBCA77u) ^ ((uint32_t) midiKey * 0xC2B2AE3Du));
-    const float T = std::max (s.rumbleSeconds, 0.05f) * (0.5f + 0.5f * d); // distant thunder rolls longer
-    R.swells.build (R.rng, T, d);
-    R.endSeconds = R.swells.end();
-    R.endSample = (int) std::ceil (R.endSeconds * fs);
-    R.sample = 0;
-    R.envelope = 0.0f;
+    T.rng.setSeed ((voiceSeed * 0x9E3779B1u) ^ (strikeCount * 0x85EBCA77u) ^ ((uint32_t) midiKey * 0xC2B2AE3Du));
+    const float seconds = std::max (s.rumbleSeconds, 0.05f) * (0.5f + 0.5f * d); // distant thunder rolls longer
+    T.swells.build (T.rng, seconds, d);
+    T.endSeconds = T.swells.end();
+    T.depth = depth;
 
-    // Thunder's rumble spectrum: HP1, a 20 Hz one-pole high-pass, times LP2, a two-pole low-pass (Q 0.7) at
-    // 90 Hz overhead down to 45 Hz far away; its power at a frequency (rad/sample), for a unit-variance input.
-    const float hpA = 1.0f - std::exp (-kTwoPi * 20.0f / fs);
-    float b0, b1, a1, a2;
+    // The darkening's shape: ln(|H_r(f_i)| / |H_r(f1)|), thunder's rumble spectrum (atmos), relative to the
+    // note's fundamental, so partial 1 is the pivot and the upper partials go down.
+    const float reference = std::max (atmos::thunderRumbleMagnitude (fundamentalHz, d), 1.0e-12f);
+    for (int i = 0; i < numModes; ++i)
+        thunderShape[i] = modeHz[i] > 0.0f
+                        ? clampf (std::log (std::max (atmos::thunderRumbleMagnitude (modeHz[i], d), 1.0e-12f) / reference), -20.0f, 2.0f)
+                        : 0.0f;
+    T.on = true;
+}
+
+// The fused storm's level reference: the complex state the strikes leave in each mode (noteRe/Im through
+// the contact's re-contact taps M(z) = sum_k g_k z^(-d_k) a_k / (1 - (1 - a_k) z^-1), open loop; a re-strike
+// adds its own, by superposition), turned by z0^32 every control period in controlTick() (and by the
+// damper), plus the crack's own deposit crackDrive sum_p f_c[p] z0^-p (the crack force is built at the
+// strike, so its deposit is known exactly and adds coherently), and the clusters: modes within 4 Hz of each other (a partial's unison components and the fitted components of
+// one string, which can nearly cancel at the microphones) add coherently. It never reads the live states.
+void PianoVoice::startReference (bool continuing) noexcept
+{
+    if (continuing)
+        flushReference();
+    else
+        refPending = 0, refDamp = 1.0f;
+
+    bool cracked = false;
+    for (int k = 0; k < forceLength && ! cracked; ++k)
+        cracked = crackForce[(size_t) k] != 0.0f;
+
+    // The crack's deposit, Horner in 8 lanes: h = sum_p f_c[p] z^(L-1-p) (clusterRe[0..1] as scratch: the
+    // clusters' sums are recomputed before their next use).
+    float* crackRe = clusterRe[0];
+    float* crackIm = clusterRe[1];
+    if (cracked)
     {
-        const float w0 = kTwoPi * 90.0f * std::exp2 (-d) / fs;
-        const float alpha = std::sin (w0) / (2.0f * 0.7f), cw = std::cos (w0);
-        const float a0 = 1.0f + alpha;
-        b0 = 0.5f * (1.0f - cw) / a0;
-        b1 = (1.0f - cw) / a0;
-        a1 = -2.0f * cw / a0;
-        a2 = (1.0f - alpha) / a0;
+        for (int base = 0; base < numModes; base += kLanes)
+        {
+            alignas (32) float ar[kLanes], ai[kLanes], hr[kLanes] {}, hq[kLanes] {};
+            for (int j = 0; j < kLanes; ++j)
+            {
+                ar[j] = zr0[base + j];
+                ai[j] = zi0[base + j];
+            }
+            for (int p = 0; p < forceLength; ++p)
+            {
+                const float f = crackForce[(size_t) p];
+                for (int j = 0; j < kLanes; ++j)
+                {
+                    const float t = hr[j] * ar[j] - hq[j] * ai[j] + f;
+                    hq[j] = hr[j] * ai[j] + hq[j] * ar[j];
+                    hr[j] = t;
+                }
+            }
+            for (int j = 0; j < kLanes; ++j)
+            {
+                crackRe[base + j] = hr[j];
+                crackIm[base + j] = hq[j];
+            }
+        }
     }
-    auto forcePower = [=] (float w) noexcept
-    {
-        const cfloat e1 = std::polar (1.0f, -w), e2 = e1 * e1;
-        const cfloat hp = (1.0f - hpA) * (1.0f - e1) / (1.0f - (1.0f - hpA) * e1);
-        const cfloat lp = (b0 + b1 * e1 + b0 * e2) / (1.0f + a1 * e1 + a2 * e2);
-        return std::norm (hp) * std::norm (lp);
-    };
 
-    //--------------------------------------------------------------------------
-    // Clusters: the modes in frequency order, a new cluster wherever the gap exceeds 4 Hz.
-    auto& sc = rumbleScratch[0];
+    for (int i = 0; i < kMaxModes; ++i)
+    {
+        if (i >= numModes)
+        {
+            refRe[i] = refIm[i] = refStepRe[i] = refStepIm[i] = 0.0f;
+            continue;
+        }
+        cfloat note (noteRe[i], noteIm[i]);
+        if (tapCount > 0)
+        {
+            const cfloat z (zr0[i], zi0[i]);
+            cfloat taps (0.0f, 0.0f);
+            for (int k = 0; k < tapCount; ++k)
+                taps += tapGain[k] * std::polar (std::pow (std::abs (z), (float) -tapDelay[k]), -omega[i] * (float) tapDelay[k])
+                      * tapCoef[k] / (1.0f - (1.0f - tapCoef[k]) / z);
+            note *= taps;
+        }
+        if (cracked && crackDrive[i] != 0.0f)
+        {
+            // Referred like the note's to the first contact at sample j (the jitter): h / z^(L-1-j).
+            float br = zr0[i], bi = zi0[i], wr = 1.0f, wi = 0.0f;
+            for (int e = std::max (forceLength - 1 - forceOrigin, 0); e > 0; e >>= 1)
+            {
+                if ((e & 1) != 0)
+                {
+                    const float u = wr * br - wi * bi;
+                    wi = wr * bi + wi * br;
+                    wr = u;
+                }
+                const float u = br * br - bi * bi;
+                bi = 2.0f * br * bi;
+                br = u;
+            }
+            if (wr * wr + wi * wi > 1.0e-30f)
+                note += crackDrive[i] * cfloat (crackRe[i], crackIm[i]) / cfloat (wr, wi);
+        }
+        const float nr = std::isfinite (note.real()) ? note.real() : 0.0f, ni = std::isfinite (note.imag()) ? note.imag() : 0.0f;
+        refRe[i] = (continuing ? refRe[i] : 0.0f) + nr;
+        refIm[i] = (continuing ? refIm[i] : 0.0f) + ni;
+        // z0^32: one control period (five complex squarings).
+        float zr = zr0[i], zq = zi0[i];
+        for (int k = 0; k < 5; ++k)
+        {
+            const float r = zr * zr - zq * zq;
+            zq = 2.0f * zr * zq;
+            zr = r;
+        }
+        refStepRe[i] = zr;
+        refStepIm[i] = zq;
+    }
+
+    // Clusters, in frequency order (insertion sort into clusterLead as scratch: no allocation).
     int sorted = 0;
     for (int i = 0; i < numModes; ++i)
-        if (modeHz[i] > 0.0f)
-            sc.order[sorted++] = i;
-    std::sort (sc.order, sc.order + sorted, [this] (int a, int b) { return modeHz[a] < modeHz[b]; });
-    int clusters = 0;
-    for (int o = 0; o < sorted; ++o)
     {
-        if (o > 0 && modeHz[sc.order[o]] - modeHz[sc.order[o - 1]] > 4.0f)
-            ++clusters;
-        sc.cluster[sc.order[o]] = clusters;
-    }
-
-    //--------------------------------------------------------------------------
-    // Driven modes: below 400 Hz (above, the rumble spectrum is more than 26 dB down), drive D = dII + dI
-    // (a force on the string reaches II's modes through dII and I's through the difference drive dI).
-    auto drive = [this] (int i) noexcept { return cfloat (dIIr[i] + dIr[i], dIIi[i] + dIi[i]); };
-    auto monoCoefficient = [this] (int i) noexcept { return cfloat (0.5f * (cLr[i] + cRr[i]), 0.5f * (cLi[i] + cRi[i])); };
-    int n = 0;
-    for (int o = 0; o < sorted; ++o)
-    {
-        const int i = sc.order[o];
-        const float d2 = std::norm (drive (i));
-        if (! (modeHz[i] < 400.0f && d2 > 0.0f && std::isfinite (d2)))
+        if (! (modeHz[i] > 0.0f))
+        {
+            clusterOf[i] = -1;
             continue;
-        sc.score[i] = std::norm (monoCoefficient (i)) * d2 * forcePower (omega[i]);
-        sc.candidates[n++] = i;
-    }
-    if (n == 0)
-        return;
-    {
-        // Modes the rumble would reach 40 dB under its strongest (at resonance, as long as the force could
-        // build them up) are not worth their lanes.
-        auto heard = [&] (int i) noexcept
-        {
-            const float build = std::min (1.0f / std::max (1.0f - std::abs (cfloat (zr0[i], zi0[i])), 1.0e-9f), 0.5f * fs);
-            return sc.score[i] * build * build;
-        };
-        float strongest = 0.0f;
-        for (int j = 0; j < n; ++j)
-            strongest = std::max (strongest, heard (sc.candidates[j]));
-        int kept = 0;
-        for (int j = 0; j < n; ++j)
-            if (heard (sc.candidates[j]) >= 1.0e-4f * strongest)
-                sc.candidates[kept++] = sc.candidates[j];
-        n = kept;
-    }
-    if (n > kMaxRumbleModes)
-    {
-        // Keep the modes the rumble is heard through most.
-        std::nth_element (sc.candidates, sc.candidates + kMaxRumbleModes, sc.candidates + n,
-                          [&sc] (int a, int b) { return sc.score[a] > sc.score[b]; });
-        n = kMaxRumbleModes;
-    }
-    std::sort (sc.candidates, sc.candidates + n, [this] (int a, int b) { return modeHz[a] < modeHz[b]; });
-
-    // One tone per driven cluster: at its modes' centre (weighted by how the rumble is heard through each),
-    // with the rumble spectrum's amplitude there and a random phase.
-    for (int j = 0; j < n;)
-    {
-        const int g = sc.cluster[sc.candidates[j]];
-        float wSum = 0.0f, wFreq = 0.0f;
-        int k = j;
-        for (; k < n && sc.cluster[sc.candidates[k]] == g; ++k)
-        {
-            const float wk = sc.score[sc.candidates[k]] / std::max (forcePower (omega[sc.candidates[k]]), 1.0e-30f);
-            wSum += wk;
-            wFreq += wk * omega[sc.candidates[k]];
         }
-        if (R.tones < kMaxRumbleTones)
+        int k = sorted++;
+        while (k > 0 && modeHz[clusterLead[k - 1]] > modeHz[i])
         {
-            const int t = R.tones++;
-            const float W = wSum > 0.0f ? wFreq / wSum : omega[sc.candidates[j]];
-            const float phi = kTwoPi * R.rng.uniform();
-            R.toneRe[t] = std::cos (phi);
-            R.toneIm[t] = std::sin (phi);
-            R.toneStepRe[t] = std::cos (W);
-            R.toneStepIm[t] = std::sin (W);
-            R.toneAmp[t] = std::sqrt (forcePower (W));
+            clusterLead[k] = clusterLead[k - 1];
+            --k;
         }
-        for (int q = j; q < k; ++q)
-            sc.tone[q] = R.tones - 1; // past the tone budget, the modes share the last tone (never reached below 400 Hz)
-        j = k;
+        clusterLead[k] = i;
     }
-    R.toneTop = ((R.tones + kLanes - 1) / kLanes) * kLanes;
-    for (int t = R.tones; t < R.toneTop; ++t)
-    {
-        R.toneRe[t] = R.toneStepRe[t] = 1.0f;
-        R.toneIm[t] = R.toneStepIm[t] = R.toneAmp[t] = 0.0f;
-    }
-
-    //--------------------------------------------------------------------------
-    // Open-loop level. On a 25 ms grid, predict the rumble's output power per unit A and the note's, both
-    // coherent within a cluster, and take their ratio over every 100 ms window. The rumble: each driven mode's
-    // state steps by z^N and gains D (b/2) m e^(j theta) sum_n z^(N-1-n) e^(j W n) from its cluster's tone (the
-    // resonant half of the cosine). The note: the strike's states (through the contact's taps) turning at
-    // their own poles. A puts the largest window ratio at the target g = -38 + 24 x rumble_mix dB,
-    // + 20 log10(0.6 + 0.4 d) (distant thunder rumbles relatively more), x the key's share. So the rumble stays
-    // that far under the note all the way, without ever reading the string.
-    const int stepSamples = std::max (1, (int) std::lround (0.025f * fs));
-    const float dt = (float) stepSamples / fs;
-    const float N = (float) stepSamples;
-    for (int j = 0; j < n; ++j)
-    {
-        const int i = sc.candidates[j], t = sc.tone[j];
-        const cfloat z (zr0[i], zi0[i]);
-        const float rho = std::abs (z);
-        const cfloat zN = std::polar (std::pow (rho, N), omega[i] * N);
-        const float W = std::atan2 (R.toneStepIm[t], R.toneStepRe[t]);
-        // sum_n z^(N-1-n) e^(j W n) = z^(N-1) (1 - u^N) / (1 - u), u = e^(j W) / z
-        const cfloat u = std::polar (1.0f / rho, W - omega[i]);
-        const cfloat uN = std::polar (std::pow (1.0f / rho, N), (W - omega[i]) * N);
-        const cfloat series = std::abs (1.0f - u) > 1.0e-6f ? (1.0f - uN) / (1.0f - u) : cfloat (N, 0.0f);
-        const cfloat zN1 = std::polar (std::pow (rho, N - 1.0f), omega[i] * (N - 1.0f));
-        const cfloat gain = drive (i) * (0.5f * R.toneAmp[t]) * zN1 * series;
-        sc.sRe[j] = sc.sIm[j] = 0.0f;
-        sc.qRe[j] = zN.real(); sc.qIm[j] = zN.imag();
-        sc.kRe[j] = gain.real(); sc.kIm[j] = gain.imag();
-        const cfloat c = monoCoefficient (i);
-        sc.cRe[j] = c.real(); sc.cIm[j] = c.imag();
-    }
-
-    // The crack's noise adds to every mode by its shape: expected |deposit|^2 = crackDrive^2 sum f_c^2.
-    float crackEnergy = 0.0f;
-    for (int k = 0; k < forceLength; ++k)
-        crackEnergy += crackForce[(size_t) k] * crackForce[(size_t) k];
-
-    float startPower = 0.0f;
+    int order[kMaxModes];
+    std::copy (clusterLead, clusterLead + sorted, order);
+    clusterCount = 0;
+    float strongest = 0.0f;
     for (int o = 0; o < sorted; ++o)
     {
-        const int i = sc.order[o];
-        // The contact's taps M(z) = sum_k g_k z^(-d_k) a_k / (1 - (1 - a_k) z^-1) (the re-contacts' comb).
-        const cfloat z (zr0[i], zi0[i]);
-        cfloat taps (0.0f, 0.0f);
-        for (int k = 0; k < tapCount; ++k)
-            taps += tapGain[k] * std::polar (std::pow (std::abs (z), (float) -tapDelay[k]), -omega[i] * (float) tapDelay[k])
-                  * tapCoef[k] / (1.0f - (1.0f - tapCoef[k]) / z);
-        const cfloat a = monoCoefficient (i) * cfloat (noteRe[i], noteIm[i]) * (tapCount > 0 ? taps : cfloat (1.0f, 0.0f));
-        const cfloat e = std::polar (std::pow (std::abs (z), N), omega[i] * N);
-        sc.aRe[o] = a.real(); sc.aIm[o] = a.imag();
-        sc.eRe[o] = e.real(); sc.eIm[o] = e.imag();
-        sc.crackP[o] = 0.5f * std::norm (monoCoefficient (i)) * crackDrive[i] * crackDrive[i] * crackEnergy;
-        sc.crackQ[o] = std::norm (e);
-        startPower += 0.5f * std::norm (a) + sc.crackP[o];
+        const int i = order[o];
+        const float e = refRe[i] * refRe[i] + refIm[i] * refIm[i];
+        if (o == 0 || modeHz[i] - modeHz[order[o - 1]] > 4.0f)
+        {
+            clusterLead[clusterCount++] = i; // the cluster's strongest mode stands for its weight
+            strongest = e;
+        }
+        else if (e > strongest)
+        {
+            clusterLead[clusterCount - 1] = i;
+            strongest = e;
+        }
+        clusterOf[i] = clusterCount - 1;
     }
+    for (int i = 0; i < kMaxModes; ++i)
+        clusterOmega[i] = (i < numModes && clusterOf[i] >= 0) ? omega[clusterLead[clusterOf[i]]] : omega[i];
+    clusterAge = 1 << 20; // recompute before the next use
+}
 
-    auto envelope = [&R] (float t) noexcept { return t < R.endSeconds ? std::min (R.swells.value (t), 1.2f) : 0.0f; };
-    float phaseRe[kMaxRumbleTones], phaseIm[kMaxRumbleTones], advanceRe[kMaxRumbleTones], advanceIm[kMaxRumbleTones];
-    for (int t = 0; t < R.tones; ++t)
-    {
-        phaseRe[t] = R.toneRe[t];
-        phaseIm[t] = R.toneIm[t];
-        const cfloat adv = std::polar (1.0f, std::atan2 (R.toneStepIm[t], R.toneStepRe[t]) * N);
-        advanceRe[t] = adv.real();
-        advanceIm[t] = adv.imag();
-    }
-    // While the force runs (and 0.5 s on): 25 ms steps and ratios of 100 ms window means. Then, with no
-    // more deposits and only slow beats left, 100 ms steps until the note is 60 dB down (its low partials
-    // outlive the rest, so the ratio can still grow after the force ends). Note modes 80 dB down are dropped
-    // as they go (they only decay, and can no longer matter).
-    constexpr int kWindow = 4;
-    float windowNote[kWindow] {}, windowRumble[kWindow] {};
-    float worst = 0.0f, mEnd = envelope (0.0f), time = 0.0f;
-    bool coarse = false; // past the force: no deposits, 100 ms steps
-    int live = sorted;
-    for (int step = 0; step < 1000 && time < 40.0f; ++step)
-    {
-        if (! coarse && time >= R.endSeconds + 0.5f)
-        {
-            coarse = true;
-            auto fourth = [] (float& re, float& im) noexcept
-            {
-                for (int k = 0; k < 2; ++k)
-                {
-                    const float r = re * re - im * im;
-                    im = 2.0f * re * im;
-                    re = r;
-                }
-            };
-            for (int j = 0; j < n; ++j)
-                fourth (sc.qRe[j], sc.qIm[j]);
-            for (int o = 0; o < live; ++o)
-            {
-                fourth (sc.eRe[o], sc.eIm[o]);
-                sc.crackQ[o] *= sc.crackQ[o];
-                sc.crackQ[o] *= sc.crackQ[o];
-            }
-        }
-        float m = 0.0f;
-        if (! coarse)
-        {
-            const float mStart = mEnd;
-            mEnd = envelope (time + dt);
-            m = (mStart + 4.0f * envelope (time + 0.5f * dt) + mEnd) * (1.0f / 6.0f);
-        }
-        // Both lists are in frequency order, so each cluster's coherent sum closes where the next begins.
-        float rumblePower = 0.0f, gr = 0.0f, gi = 0.0f;
-        int current = -1;
-        for (int j = 0; j < n; ++j)
-        {
-            const int t = sc.tone[j];
-            const float pr = m * phaseRe[t], pi = m * phaseIm[t];
-            const float kr = sc.kRe[j] * pr - sc.kIm[j] * pi, ki = sc.kRe[j] * pi + sc.kIm[j] * pr;
-            const float sr = sc.sRe[j] * sc.qRe[j] - sc.sIm[j] * sc.qIm[j] + kr;
-            const float si = sc.sRe[j] * sc.qIm[j] + sc.sIm[j] * sc.qRe[j] + ki;
-            sc.sRe[j] = sr;
-            sc.sIm[j] = si;
-            const int g = sc.cluster[sc.candidates[j]];
-            if (g != current)
-            {
-                rumblePower += 0.5f * (gr * gr + gi * gi);
-                gr = gi = 0.0f;
-                current = g;
-            }
-            gr += sc.cRe[j] * sr - sc.cIm[j] * si;
-            gi += sc.cRe[j] * si + sc.cIm[j] * sr;
-        }
-        rumblePower += 0.5f * (gr * gr + gi * gi);
-        if (! coarse)
-            for (int t = 0; t < R.tones; ++t)
-            {
-                const float pr = phaseRe[t] * advanceRe[t] - phaseIm[t] * advanceIm[t];
-                phaseIm[t] = phaseRe[t] * advanceIm[t] + phaseIm[t] * advanceRe[t];
-                phaseRe[t] = pr;
-            }
-
-        float notePower = 0.0f;
-        gr = gi = 0.0f;
-        current = -1;
-        int kept = 0;
-        for (int o = 0; o < live; ++o)
-        {
-            const float ar = sc.aRe[o] * sc.eRe[o] - sc.aIm[o] * sc.eIm[o];
-            const float ai = sc.aRe[o] * sc.eIm[o] + sc.aIm[o] * sc.eRe[o];
-            const float cp = sc.crackP[o] * sc.crackQ[o];
-            if (0.5f * (ar * ar + ai * ai) + cp < 1.0e-8f * startPower)
-                continue; // drop it (kept in order, so the clusters stay contiguous)
-            if (kept != o)
-            {
-                sc.eRe[kept] = sc.eRe[o]; sc.eIm[kept] = sc.eIm[o];
-                sc.crackQ[kept] = sc.crackQ[o];
-                sc.order[kept] = sc.order[o];
-            }
-            sc.aRe[kept] = ar;
-            sc.aIm[kept] = ai;
-            sc.crackP[kept] = cp;
-            ++kept;
-            notePower += cp; // the crack's share adds as power
-            const int g = sc.cluster[sc.order[o]];
-            if (g != current)
-            {
-                notePower += 0.5f * (gr * gr + gi * gi);
-                gr = gi = 0.0f;
-                current = g;
-            }
-            gr += ar;
-            gi += ai;
-        }
-        notePower += 0.5f * (gr * gr + gi * gi);
-        live = kept;
-
-        float sumNote = notePower, sumRumble = rumblePower;
-        if (! coarse)
-        {
-            windowNote[step % kWindow] = notePower;
-            windowRumble[step % kWindow] = rumblePower;
-            sumNote = sumRumble = 0.0f;
-            for (int w = 0; w < kWindow; ++w)
-            {
-                sumNote += windowNote[w] * (1.0f / kWindow);
-                sumRumble += windowRumble[w] * (1.0f / kWindow);
-            }
-        }
-        time += coarse ? 4.0f * dt : dt;
-        if (sumNote > 1.0e-6f * startPower)
-            worst = std::max (worst, sumRumble / sumNote);
-        else if (coarse)
-            break; // the note has gone 60 dB down: what remains is inaudible either way
-    }
-    if (! (worst > 0.0f) || ! std::isfinite (worst))
+// Each cluster's predicted output power at weight 1, of the mid (L + R) / 2 and of the side (L - R) / 2:
+// |sum m_i s_ref|^2 and |sum d_i s_ref|^2, m = (cL0 + cR0) / 2 and d = (cL0 - cR0) / 2 from the unweighted output
+// coefficients (L^2 + R^2 = 2 (mid^2 + side^2), so holding both holds the mono sum and the channels).
+// The control periods the reference has not been turned by yet: refStep^k (binary powers) x the damper's
+// decay over them, applied only when the reference is read.
+void PianoVoice::flushReference() noexcept
+{
+    if (refPending <= 0)
         return;
-
-    const float target = dbToGain (-38.0f + 24.0f * mix) * (0.6f + 0.4f * d) * keyGain;
-    R.amp = target / std::sqrt (worst);
-
-    //--------------------------------------------------------------------------
-    // The bank: driven modes in lane groups (idle lanes have no drive), states from zero.
-    const int padded = ((n + kLanes - 1) / kLanes) * kLanes;
-    int top = 0;
-    for (int j = 0; j < padded; ++j)
+    const int k = refPending;
+    const float damp = refDamp;
+    refPending = 0;
+    refDamp = 1.0f;
+    for (int i = 0; i < numModes; ++i)
     {
-        const int i = sc.candidates[j < n ? j : 0];
-        const cfloat D = j < n ? drive (i) : cfloat (0.0f, 0.0f);
-        R.index[j] = i;
-        R.dr[j] = D.real();
-        R.di[j] = D.imag();
-        R.re[j] = R.im[j] = 0.0f;
-        top = std::max (top, i + 1);
+        float br = refStepRe[i], bi = refStepIm[i], pr = 1.0f, pi = 0.0f;
+        for (int e = k; e > 0; e >>= 1)
+        {
+            if ((e & 1) != 0)
+            {
+                const float u = pr * br - pi * bi;
+                pi = pr * bi + pi * br;
+                pr = u;
+            }
+            const float u = br * br - bi * bi;
+            bi = 2.0f * br * bi;
+            br = u;
+        }
+        const float r = (refRe[i] * pr - refIm[i] * pi) * damp;
+        refIm[i] = (refRe[i] * pi + refIm[i] * pr) * damp;
+        refRe[i] = r;
     }
-    R.count = n;
-    R.lastCount = n;
-    R.top = ((top + kLanes - 1) / kLanes) * kLanes;
-    R.on = R.endSample > 0;
 }
 
-void PianoVoice::renderRumble (int n) noexcept
+void PianoVoice::updateClusterPower() noexcept
 {
-    auto& R = rumble;
-
-    // The force for this chunk: A m(t) sum_g b_g cos(W_g t + phi_g), m linear across the chunk. The tones
-    // turn in lane groups like the modes (idle lanes have b = 0).
-    alignas (32) float tonesOut[kChunk][kLanes];
-    for (int t = 0; t < n; ++t)
-        for (int j = 0; j < kLanes; ++j)
-            tonesOut[t][j] = 0.0f;
-    for (int base = 0; base < R.toneTop; base += kLanes)
+    flushReference();
+    const float W = stereoWidth, pl = panL, pr = panR;
+    const float pm = 0.5f * (pl + pr), pd = 0.5f * (pl - pr);
+    for (int c = 0; c < clusterCount; ++c)
+        clusterRe[0][c] = clusterRe[1][c] = clusterRe[2][c] = clusterRe[3][c] = 0.0f;
+    for (int i = 0; i < numModes; ++i)
     {
-        alignas (32) float pr[kLanes], pi[kLanes], sr[kLanes], si[kLanes], b[kLanes];
-        for (int j = 0; j < kLanes; ++j)
-        {
-            pr[j] = R.toneRe[base + j];     pi[j] = R.toneIm[base + j];
-            sr[j] = R.toneStepRe[base + j]; si[j] = R.toneStepIm[base + j];
-            b[j] = R.toneAmp[base + j];
-        }
-        for (int t = 0; t < n; ++t)
-        {
-            float* out = tonesOut[t];
-            for (int j = 0; j < kLanes; ++j)
-            {
-                out[j] += b[j] * pr[j];
-                const float nr = pr[j] * sr[j] - pi[j] * si[j];
-                pi[j] = pr[j] * si[j] + pi[j] * sr[j];
-                pr[j] = nr;
-            }
-        }
-        for (int j = 0; j < kLanes; ++j)
-        {
-            // keep the oscillators on the unit circle
-            const float k = 1.5f - 0.5f * (pr[j] * pr[j] + pi[j] * pi[j]);
-            R.toneRe[base + j] = pr[j] * k;
-            R.toneIm[base + j] = pi[j] * k;
-        }
+        const int c = clusterOf[i];
+        if (c < 0)
+            continue;
+        const float mr = mIr[i] + pm * mIIr[i], mi = mIi[i] + pm * mIIi[i];
+        const float dr = W * sIr[i] + pd * mIIr[i] + W * sIIr[i], di = W * sIi[i] + pd * mIIi[i] + W * sIIi[i];
+        const float sr = refRe[i], si = refIm[i];
+        clusterRe[0][c] += mr * sr - mi * si;
+        clusterRe[1][c] += mr * si + mi * sr;
+        clusterRe[2][c] += dr * sr - di * si;
+        clusterRe[3][c] += dr * si + di * sr;
     }
-    const float m0 = R.envelope;
-    const float m1 = R.sample + n < R.endSample ? std::min (R.swells.value ((float) (R.sample + n) / fs), 1.2f) : 0.0f;
-    const float mStep = (m1 - m0) / (float) n;
-    float m = m0;
-    for (int t = 0; t < n; ++t)
+    for (int c = 0; c < clusterCount; ++c)
     {
-        float sum = 0.0f;
-        for (int j = 0; j < kLanes; ++j)
-            sum += tonesOut[t][j];
-        m += mStep;
-        chunkRumble[t] = R.amp * m * sum;
+        const float m = clusterRe[0][c] * clusterRe[0][c] + clusterRe[1][c] * clusterRe[1][c];
+        const float d = clusterRe[2][c] * clusterRe[2][c] + clusterRe[3][c] * clusterRe[3][c];
+        clusterPower[c] = std::isfinite (m) ? m : 0.0f;
+        clusterSide[c] = std::isfinite (d) ? d : 0.0f;
     }
-    R.envelope = m1;
-
-    // The driven modes' rumble states, on the main bank's current poles and output coefficients. Each lane
-    // carries its state per unit drive, s' <- z s' + f (the mode's rumble state is D s'), so the drive moves
-    // into the output coefficients c D and the recursion is the main bank's plus one add.
-    const float fn = (float) n;
-    for (int base = 0; base < R.count; base += kLanes)
-    {
-        alignas (32) float r[kLanes], q[kLanes], ar[kLanes], ai[kLanes];
-        alignas (32) float lr[kLanes], li[kLanes], rr[kLanes], ri[kLanes];
-        for (int j = 0; j < kLanes; ++j)
-        {
-            const int i = R.index[base + j];
-            const float dr = R.dr[base + j], di = R.di[base + j];
-            r[j] = R.re[base + j]; q[j] = R.im[base + j];
-            ar[j] = zr[i];  ai[j] = zi[i];
-            lr[j] = cLr[i] * dr - cLi[i] * di; li[j] = cLr[i] * di + cLi[i] * dr;
-            rr[j] = cRr[i] * dr - cRi[i] * di; ri[j] = cRr[i] * di + cRi[i] * dr;
-        }
-        for (int t = 0; t < n; ++t)
-        {
-            const float f = chunkRumble[t];
-            float* aL = accL[t];
-            float* aR = accR[t];
-            for (int j = 0; j < kLanes; ++j)
-            {
-                const float nr = r[j] * ar[j] - q[j] * ai[j] + f;
-                const float nq = r[j] * ai[j] + q[j] * ar[j];
-                r[j] = nr;
-                q[j] = nq;
-                aL[j] += lr[j] * nr - li[j] * nq;
-                aR[j] += rr[j] * nr - ri[j] * nq;
-            }
-        }
-        for (int j = 0; j < kLanes; ++j)
-        {
-            float x = r[j], y = q[j];
-            if (poleCorrection)
-            {
-                // The same pull onto the exact pole as the main bank (see renderChunk).
-                const int i = R.index[base + j];
-                const float er = fn * corrRe[i], ei = fn * corrIm[i];
-                x = r[j] + (r[j] * er - q[j] * ei);
-                y = q[j] + (r[j] * ei + q[j] * er);
-            }
-            R.re[base + j] = x;
-            R.im[base + j] = y;
-        }
-    }
-
-    R.sample += n;
-    if (R.sample >= R.endSample)
-        endRumble();
+    clusterAge = 0;
 }
 
-void PianoVoice::endRumble() noexcept
-{
-    // The force has stopped: what it put into the driven modes joins their main states (superposition).
-    auto& R = rumble;
-    if (R.on)
-        for (int j = 0; j < R.count; ++j)
-        {
-            const int i = R.index[j];
-            re[i] += R.dr[j] * R.re[j] - R.di[j] * R.im[j];
-            im[i] += R.dr[j] * R.im[j] + R.di[j] * R.re[j];
-        }
-    R.on = false;
-}
-
+//==============================================================================
 void PianoVoice::buildForce (const StrikeSettings& s, const HammerSetup& h, bool withMeasured)
 {
     const float d = distanceFraction;
@@ -1609,6 +1369,7 @@ void PianoVoice::buildForce (const StrikeSettings& s, const HammerSetup& h, bool
             forceDiff[jitter + i] = force[jitter + i] - darken.process (i < measuredLength ? measured[i] : 0.0f);
     }
     stepAt = withMeasured ? jitter : -1;
+    forceOrigin = jitter;
     forcePos = 0;
     thump.delay = jitter;
 }
@@ -1621,11 +1382,6 @@ void PianoVoice::startDamper() noexcept
     released = true;
     if (key >= kFirstUndampedKey)
         return;
-
-    // The key is up: the rumble's aftertouch on the hammer stops, and what it put into the string
-    // modes is damped with them (it can never outlast the note).
-    if (rumble.on)
-        endRumble();
 
     // Felt dampers. The damper adds a decay rate to every string mode (its pole moves inward); nothing else
     // of the voice is faded. II (and the analytic fallback): one rate, quick in the treble, slower on the heavy
@@ -1694,10 +1450,12 @@ void PianoVoice::kill() noexcept
     forceLength = forcePos = 0;
     stepAt = -1;
     active = damping = released = stealing = false;
-    rumble.on = false;
+    thunder.on = false;
     thump = Thump{};
-    currentRatio = 1.0f;
-    hissAmp = referenceEnergy = 0.0f;
+    currentRatio = currentBend = currentGlide = 1.0f;
+    referenceEnergy = 0.0f;
+    std::fill (std::begin (detune), std::end (detune), 0.0f);
+    detuning = false;
     energy = level = 0.0f;
 }
 
@@ -1710,15 +1468,25 @@ void PianoVoice::beginSteal() noexcept
 }
 
 //==============================================================================
-void PianoVoice::applyPitchRatio (float ratio) noexcept
+void PianoVoice::applyPitchRatio (float bend, float glide) noexcept
 {
-    ratio = clampf (ratio, 0.97f, 1.03f);
+    // The total ratio bend x glide, clamped to +-3 %. glide (II's tension glide) scales every mode, as a
+    // tension change does. The storm's bend (wind, thunder's sag) and fused rain's detune move each cluster
+    // (a partial's unison and fitted components) as a whole, by its centre frequency x (bend (1 + detune)
+    // - 1): the pitch moves, but the strings' beating (a Hz or so between unison components) keeps its
+    // rate and pattern, so the bend never shows up as a level change. Without a bend or detune this is
+    // exactly the plain ratio, as it always was.
+    const float ratio = clampf (bend * glide, 0.97f, 1.03f);
     const float dr = ratio - 1.0f;
+    const bool storm = bend != 1.0f || detuning;
+    const float g = clampf (glide, 0.97f, 1.03f);
+    const float b = ratio / g;
+    const float dg = g - 1.0f;
 
     for (int i = 0; i < numModes; ++i)
     {
-        // Rotate the base pole by theta = omega * (ratio - 1); |theta| is small, so a short series is exact enough.
-        const float th = omega[i] * dr;
+        // Rotate the base pole by theta; |theta| is small, so a short series is exact enough.
+        const float th = storm ? omega[i] * dg + clusterOmega[i] * g * (b * (1.0f + detune[i]) - 1.0f) : omega[i] * dr;
         const float t2 = th * th;
         const float c = 1.0f - t2 * (0.5f - t2 * (1.0f / 24.0f));
         const float sn = th * (1.0f - t2 * ((1.0f / 6.0f) - t2 * (1.0f / 120.0f)));
@@ -1726,13 +1494,16 @@ void PianoVoice::applyPitchRatio (float ratio) noexcept
         zi[i] = zr0[i] * sn + zi0[i] * c;
     }
     currentRatio = ratio;
+    currentBend = bend;
+    currentGlide = glide;
 }
 
-void PianoVoice::updateWeights (float centreHz, float emphasis, float tilt) noexcept
+void PianoVoice::updateWeights (float centreHz, float emphasis, float tilt, float darken) noexcept
 {
     constexpr float q = 1.6f;
     const float makeup = 1.0f / (1.0f + 0.3f * emphasis);
     const float centre = std::max (centreHz, 1.0f);
+    const bool thunderOn = darken > 0.0f && thunder.on;
 
     for (int i = 0; i < numModes; ++i)
     {
@@ -1742,12 +1513,44 @@ void PianoVoice::updateWeights (float centreHz, float emphasis, float tilt) noex
             continue;
         }
         const float brightness = tilt == 0.0f ? 1.0f : std::exp2 (tilt * octaves[i]);
-        const float w = (1.0f + emphasis * bandPassMagnitude (modeHz[i], centre, q)) * makeup * brightness;
+        float w = (1.0f + emphasis * bandPassMagnitude (modeHz[i], centre, q)) * makeup * brightness;
+        if (thunderOn)
+            w *= std::exp (darken * thunderShape[i]); // toward thunder's rumble spectrum
         weight[i] = w;
+    }
+
+    // Character, not level: the recolouring keeps the open-loop predicted output power (startReference()),
+    // each cluster at its strongest mode's weight, so the note's level holds while its spectrum moves.
+    // Nothing to keep when nothing moves (the weights and both gains are then exactly 1, as they always were).
+    // The mid and the side are held apart: clusters differ in how much of their sound is side (the recorded
+    // stereo), so one gain on L and R would hold the channels' power but let the mono sum move (by up to 3 dB
+    // under fast gusts, A2); the price is a stereo width that breathes slightly with the recolouring.
+    gainMid = gainSide = 1.0f;
+    if (emphasis != 0.0f || tilt != 0.0f || thunderOn)
+    {
+        if (clusterAge >= 8) // the reference moves slowly: every 8 control periods (~5 ms) is plenty
+            updateClusterPower();
+        float midBefore = 0.0f, midAfter = 0.0f, sideBefore = 0.0f, sideAfter = 0.0f;
+        for (int c = 0; c < clusterCount; ++c)
+        {
+            const float w2 = weight[clusterLead[c]] * weight[clusterLead[c]];
+            midBefore += clusterPower[c];
+            midAfter += clusterPower[c] * w2;
+            sideBefore += clusterSide[c];
+            sideAfter += clusterSide[c] * w2;
+        }
+        const float gm = (midAfter > 1.0e-30f && midBefore > 1.0e-30f) ? std::sqrt (midBefore / midAfter) : 1.0f;
+        const float gs = (sideAfter > 1.0e-30f && sideBefore > 1.0e-30f) ? std::sqrt (sideBefore / sideAfter) : gm;
+        if (std::isfinite (gm) && std::isfinite (gs))
+        {
+            gainMid = gm;
+            gainSide = clampf (gs, 0.5f * gm, 2.0f * gm); // the width moves by at most 6 dB
+        }
     }
     lastCentre = centreHz;
     lastEmphasis = emphasis;
     lastTilt = tilt;
+    lastDarken = thunderOn ? darken : 0.0f;
     updateCoefficients();
 }
 
@@ -1756,6 +1559,23 @@ void PianoVoice::updateCoefficients() noexcept
     // cL = w (mI + W sI + pl mII + W sII), cR = w (mI - W sI + pr mII - W sII): I's measured mid and side
     // (side x W / 0.7), II's mono Im(s) with the key pan and its prompt-minus-aftersound side.
     const float W = stereoWidth, pl = panL, pr = panR;
+    if (gainMid != 1.0f || gainSide != 1.0f)
+    {
+        // Recoloured: cL = w (gm mid + gs side), cR = w (gm mid - gs side), with mid = mI + (pl + pr)/2 mII and
+        // side = W sI + (pl - pr)/2 mII + W sII (the same coefficients as below when gm = gs = 1).
+        const float pm = 0.5f * (pl + pr), pd = 0.5f * (pl - pr), gm = gainMid, gs = gainSide;
+        for (int i = 0; i < kMaxModes; ++i)
+        {
+            const float w = weight[i];
+            const float mr = gm * (mIr[i] + pm * mIIr[i]), mi = gm * (mIi[i] + pm * mIIi[i]);
+            const float dr = gs * (W * sIr[i] + pd * mIIr[i] + W * sIIr[i]), di = gs * (W * sIi[i] + pd * mIIi[i] + W * sIIi[i]);
+            cLr[i] = w * (mr + dr);
+            cLi[i] = w * (mi + di);
+            cRr[i] = w * (mr - dr);
+            cRi[i] = w * (mi - di);
+        }
+        return;
+    }
     for (int i = 0; i < kMaxModes; ++i)
     {
         const float w = weight[i];
@@ -1778,8 +1598,7 @@ void PianoVoice::setStereoWidth (float width) noexcept
 
 void PianoVoice::trimSilentModes() noexcept
 {
-    // While the rumble runs, the modes it drives stay (their rumble states are added back at its end).
-    const int keep = std::max (kLanes, rumble.on ? rumble.top : 0);
+    const int keep = kLanes;
     while (numModes > keep)
     {
         float peak = 0.0f;
@@ -1795,38 +1614,34 @@ void PianoVoice::trimSilentModes() noexcept
     }
 }
 
-void PianoVoice::rainDrop (float amount, float impactCentreHz) noexcept
+void PianoVoice::rainDrop (float strength, float impactCentreHz) noexcept
 {
-    if (! active || stealing || amount <= 0.0f)
+    if (! active || stealing || ! (rainKick > 0.0f) || strength == 0.0f || ! std::isfinite (strength))
         return;
 
-    // The drop's impact spectrum, imprinted on the string. A drop is a soft impactor on a wound
-    // string, so it taps the warm partials around a third of its free-field centre (~1 kHz) rather
-    // than pinging the top ones. Each drop adds amount^2 of the strike's reference energy, so the
-    // texture follows the note without feeding on itself.
+    // A drop is a soft impactor on a wound string: it disturbs the warm partials around a third of its
+    // free-field impact centre (~1 kHz) most, Q 0.6. Instead of exciting them (which added energy and made
+    // the note swell), it detunes them for a moment: a kick of strength x rainKick cents at the band's
+    // centre, less away from it, decaying with kRainKickSeconds (controlTick()). The sign is the drop's
+    // (+ sharp, - flat). Pole rotation only: the level is untouched.
     const float centre = std::max (0.3f * impactCentreHz, 100.0f);
-    float shapeEnergy = 0.0f;
+    const float kick = clampf (strength * rainKick, -50.0f, 50.0f) / kCentsPerFraction;
     for (int i = 0; i < numModes; ++i)
     {
-        const float hz = std::max (modeHz[i], 1.0f);
-        const float g = partShape[i] * bandPassMagnitude (hz, centre, 0.6f) / (1.0f + (hz / 2500.0f) * (hz / 2500.0f));
-        hitShape[i] = g;
-        shapeEnergy += g * g;
+        const float g = modeHz[i] > 0.0f ? bandPassMagnitude (modeHz[i], centre, 0.6f) : 0.0f;
+        detune[i] = clampf (detune[i] + kick * g, -0.02f, 0.02f);
     }
-    if (shapeEnergy <= 1.0e-20f)
-        return;
-
-    const float a = amount * std::sqrt (referenceEnergy / shapeEnergy);
-    for (int i = 0; i < numModes; ++i)
-        re[i] += a * hitShape[i];
+    detuning = true;
 }
 
-void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws, float rainHiss, float dt) noexcept
+void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws, float rainKickCents, float dt) noexcept
 {
     if (! active)
         return;
 
     timeSinceStrike += dt;
+    windAge += dt;
+    rainKick = std::isfinite (rainKickCents) ? clampf (rainKickCents, 0.0f, 20.0f) : 0.0f;
     const float fuse = clampf (ws.fuse, 0.0f, 1.0f);
 
     //==========================================================================
@@ -1844,10 +1659,62 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
     const float pitchDepth = fuse * clampf (ws.pitch, 0.0f, 1.0f) * 0.06f * clampf (wind.meanSpeed / 8.0f, 0.0f, 2.0f);
     const float glide = 1.0f + glideDepth * std::exp (-timeSinceStrike / 0.07f);
 
-    const float ratio = std::exp (pitchDepth * lnLocal) * glide;
+    //==========================================================================
+    // Thunder's rumble modulation: during each swell the pitch sags kRumbleSagCents x D m(t) cents and the
+    // tone darkens with exponent kRumbleDarken x D m(t). The damper fades it out (~50 ms), the swell train's
+    // end stops it.
+    float sag = 1.0f, darken = 0.0f;
+    if (thunder.on)
+    {
+        thunder.time += dt;
+        if (damping)
+            thunder.fade *= std::exp (-dt / 0.05f);
+        if (thunder.time >= thunder.endSeconds || thunder.fade < 1.0e-3f)
+        {
+            thunder.on = false;
+            thunder.current = 0.0f;
+        }
+        else
+        {
+            thunder.current = thunder.depth * std::min (thunder.swells.value (thunder.time), 1.2f) * thunder.fade;
+            sag = std::exp2 (-kRumbleSagCents * thunder.current * (1.0f / 1200.0f));
+            darken = kRumbleDarken * thunder.current;
+        }
+    }
 
-    if (std::abs (ratio - currentRatio) > 1.0e-7f)
-        applyPitchRatio (ratio);
+    // The wind's bend grows in over the first strike (a smoothstep over kWindPitchOnset; a re-strike keeps
+    // it): the measured strike modes of the shared body (class K) are not bent, and a string bent away from
+    // them during the attack loses their phase relation, which moves the attack's level (-1.1 dB in the first
+    // 300 ms at A6 by default; +1.5 dB in the first 100 ms at C6 in a full gale with an exponential onset).
+    // The smoothstep keeps the phase the bend accumulates there small (it grows as t^3).
+    const float u = std::min (windAge / kWindPitchOnset, 1.0f);
+    const float onset = u * u * (3.0f - 2.0f * u);
+    const float bend = std::exp (pitchDepth * lnLocal * onset) * sag;
+    const float ratio = bend * glide;
+
+    //==========================================================================
+    // Fused rain: every mode's detune kick relaxes with kRainKickSeconds; the poles follow every tick
+    // while any is left, and once all are gone they return exactly to the common ratio.
+    bool repitch = false;
+    if (detuning)
+    {
+        const float k = std::exp (-dt / kRainKickSeconds);
+        float largest = 0.0f;
+        for (int i = 0; i < numModes; ++i)
+        {
+            detune[i] *= k;
+            largest = std::max (largest, std::abs (detune[i]));
+        }
+        repitch = true;
+        if (largest < 1.0e-7f) // 0.0002 cents
+        {
+            std::fill (std::begin (detune), std::end (detune), 0.0f);
+            detuning = false;
+        }
+    }
+
+    if (repitch || std::abs (ratio - currentRatio) > 1.0e-7f)
+        applyPitchRatio (bend, glide);
 
     //==========================================================================
     // Wind timbre: gusts brighten, lulls darken, and a gentle resonant band-pass sweeps the partials.
@@ -1858,53 +1725,61 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
     const float emphasis = timbre * 1.4f * std::min (strength, 1.0f) * (0.6f + 0.4f * wind.gustFactor);
     const float tilt = clampf (fuse * timbre * 1.5f * lnLocal, -0.6f, 0.6f);
 
-    if (lastCentre < 0.0f || std::abs (centre - lastCentre) > 0.004f * lastCentre
-        || std::abs (emphasis - lastEmphasis) > 0.01f || std::abs (tilt - lastTilt) > 0.005f)
-        updateWeights (centre, emphasis, tilt);
+    // The open-loop level reference turns at each mode's base pole (and decays with the damper's): counted
+    // here, applied when it is read (flushReference()). The engine's control period is 32 samples; another
+    // dt (tests) re-derives the step and applies it at once.
+    {
+        const float steps = dt * fs * (1.0f / 32.0f);
+        const float damp = damping ? std::pow (dampCoef, dt * fs) : 1.0f;
+        if (std::abs (steps - 1.0f) < 1.0e-4f)
+        {
+            ++refPending;
+            refDamp *= damp;
+        }
+        else
+        {
+            flushReference();
+            for (int i = 0; i < numModes; ++i)
+            {
+                const float a0 = refStepRe[i], b0 = refStepIm[i];
+                const float mag = std::pow (std::max (a0 * a0 + b0 * b0, 1.0e-30f), 0.5f * steps);
+                const float ang = std::atan2 (b0, a0) * steps;
+                const float a = mag * std::cos (ang), b = mag * std::sin (ang);
+                const float r = (refRe[i] * a - refIm[i] * b) * damp;
+                refIm[i] = (refRe[i] * b + refIm[i] * a) * damp;
+                refRe[i] = r;
+            }
+        }
+        ++clusterAge;
+    }
 
-    windSwell = 1.0f + 0.15f * timbre * std::min (strength, 1.0f) * clampf (sweep, -1.5f, 1.5f);
-    swellTarget = windSwell;
-    swellStep = (swellTarget - swellGain) / std::max (1.0f, dt * fs);
+    // Recolour when something moved, and every 16 ticks (~11 ms) while anything is recoloured, so the
+    // level normalisation follows the decaying reference.
+    const bool recoloured = emphasis != 0.0f || tilt != 0.0f || lastDarken > 0.0f || darken > 0.0f;
+    weightAge = recoloured ? weightAge + 1 : 0;
+    if (lastCentre < 0.0f || std::abs (centre - lastCentre) > 0.004f * lastCentre
+        || std::abs (emphasis - lastEmphasis) > 0.01f || std::abs (tilt - lastTilt) > 0.005f
+        || std::abs (darken - lastDarken) > 0.002f || (darken == 0.0f && lastDarken > 0.0f)
+        || (recoloured && weightAge >= 16))
+    {
+        updateWeights (centre, emphasis, tilt, darken);
+        weightAge = 0;
+    }
 
     //==========================================================================
     // Bookkeeping: energy for stealing and rain, trimming of decayed partials, end of life.
     float e = 0.0f;
     for (int i = 0; i < numModes; ++i)
         e += re[i] * re[i] + im[i] * im[i];
-    if (rumble.on)
-    {
-        // The driven modes' total state is main + rumble (superposition).
-        for (int j = 0; j < rumble.count; ++j)
-        {
-            const int i = rumble.index[j];
-            const float r = re[i] + rumble.dr[j] * rumble.re[j] - rumble.di[j] * rumble.im[j];
-            const float q = im[i] + rumble.dr[j] * rumble.im[j] + rumble.di[j] * rumble.re[j];
-            e += (r * r + q * q) - (re[i] * re[i] + im[i] * im[i]);
-        }
-        e = std::max (e, 0.0f);
-    }
     energy = e;
     if (forcePos < forceLength)
         energy = std::max (energy, strikeEnergy); // not yet delivered: don't look stealable
 
-    // Reference envelope for the fused rain: decays at the string's slowest rate and with the damper.
+    // Open-loop reference envelope: decays at the string's slowest rate and with the damper.
     const bool contactOver = forcePos >= forceLength;
     referenceEnergy *= std::exp (-referenceDecay * dt);
     if (damping)
         referenceEnergy *= std::pow (dampCoef, 2.0f * dt * fs);
-
-    // Fused rain hiss: random-amplitude impulses once per control period are white noise to the
-    // modes (scaled so the per-sample variance matches), settling each mode at hissAmp x hissDrive.
-    hissAmp = clampf (rainHiss, 0.0f, 0.6f) * std::sqrt (referenceEnergy);
-    if (hissAmp > 1.0e-7f)
-    {
-        const float scale = hissAmp * std::sqrt (std::max (1.0f, dt * fs));
-        float lanes[kLanes];
-        for (auto& l : lanes)
-            l = rng.bipolar() * 1.7320508f * scale;
-        for (int i = 0; i < numModes; ++i)
-            re[i] += lanes[i & (kLanes - 1)] * hissDrive[i];
-    }
 
     const float a = std::exp (-dt / 0.05f);
     level = a * level + (1.0f - a) * std::sqrt (energy) * outputGain * 4.0f;
@@ -1912,7 +1787,7 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
     if (contactOver)
         trimSilentModes();
 
-    if (contactOver && ! thump.active && ! rumble.on && energy < 1.0e-10f)
+    if (contactOver && ! thump.active && energy < 1.0e-10f)
         active = false;
 }
 
@@ -2082,10 +1957,6 @@ void PianoVoice::renderChunk (float* left, float* right, int n) noexcept
         }
     }
 
-    // Thunder's rumble aftertouch, through the driven modes only (adds into the same accumulators).
-    if (rumble.on)
-        renderRumble (n);
-
     for (int t = 0; t < n; ++t)
     {
         const float* aL = accL[t];
@@ -2093,11 +1964,8 @@ void PianoVoice::renderChunk (float* left, float* right, int n) noexcept
         float yL = ((aL[0] + aL[2]) + (aL[4] + aL[6])) + ((aL[1] + aL[3]) + (aL[5] + aL[7]));
         float yR = ((aR[0] + aR[2]) + (aR[4] + aR[6])) + ((aR[1] + aR[3]) + (aR[5] + aR[7]));
 
-        if ((swellStep > 0.0f && swellGain < swellTarget) || (swellStep < 0.0f && swellGain > swellTarget))
-            swellGain += swellStep;
-
         attackGain += (1.0f - attackGain) * attackCoef;
-        const float g = swellGain * attackGain;
+        const float g = attackGain;
         yL *= g;
         yR *= g;
 
@@ -2120,14 +1988,14 @@ void PianoVoice::renderChunk (float* left, float* right, int n) noexcept
                 std::fill (right + t, right + n, 0.0f);
                 active = false;
                 stealing = false;
-                rumble.on = false;
+                thunder.on = false;
                 std::fill (std::begin (re), std::end (re), 0.0f);
                 std::fill (std::begin (im), std::end (im), 0.0f);
                 thump = Thump{};
                 forceLength = forcePos = 0;
                 stepAt = -1;
-                hissAmp = referenceEnergy = energy = 0.0f;
-                return;
+                referenceEnergy = energy = 0.0f;
+                return; // (the rain's detune is cleared by the next fresh strike)
             }
             yL *= stealGain;
             yR *= stealGain;
