@@ -99,6 +99,9 @@ public:
     /** Which of Piano I's shared classes play: the body bank (G) and the strike modes (K). Both by default;
         tests and tools (PetrichorRender's PETRICHOR_BODY / PETRICHOR_STRIKE) switch them off to isolate the strings. */
     void setModelClasses (bool playBody, bool playStrike) noexcept { body.setClasses (playBody, playStrike); }
+    /** Whether Piano I's release noise and sustain-pedal sound play (both by default; PetrichorRender's
+        PETRICHOR_RELEASE / PETRICHOR_PEDAL switch them off, e.g. to isolate the damper). */
+    void setModelNoises (bool release, bool pedal) noexcept { body.setNoises (release, pedal); }
     const PianoBody& getBody() const noexcept { return body; }
 
 private:
@@ -112,8 +115,22 @@ private:
         uint64_t startOrder = 0;
     };
 
+    /** Piano I's release noise per key, armed at each strike with its level at the strike (the SFZ plays a key's
+        rel region at every release, whether or not the note still sounds): the release plays it from the voice
+        while the voice is active, else from here, with rt_decay for the time since the strike. */
+    struct KeyRelease
+    {
+        BodyRelease release;
+        uint64_t strikeClock = 0;
+        bool armed = false, held = false;
+    };
+
     void controlTick (float dt) noexcept;
     void landDrops() noexcept;
+    /** The key is up and the pedal too: the damper lands (once per strike) and Piano I's release noise plays. */
+    void releaseVoice (VoiceSlot& slot) noexcept;
+    /** A released key's noise when no voice played it (its voice fell silent or was stolen): once per strike. */
+    void playKeyRelease (int key) noexcept;
     void renderBlock (float* left, float* right, int numSamples) noexcept;
     StrikeSettings makeStrikeSettings() const noexcept;
     int findVoiceForKey (int key) const noexcept;
@@ -130,6 +147,9 @@ private:
     // Piano I's body bank and strike modes, shared by every voice (fed at each strike).
     PianoBody body;
     void strikeVoice (PianoVoice& v, int key, float velocity01, const StrikeSettings& s) noexcept;
+    Rng pedalRng;   // which of the pedal recordings' variants plays (seeded: renders are deterministic)
+    std::array<KeyRelease, 128> keyRelease {};
+    uint64_t clock = 0;   // samples rendered since prepare()
 
     SympatheticResonance sympathetic;
     std::vector<float> voiceLeft, voiceRight, bodyLeft, bodyRight, pianoMono, pianoLeft, pianoRight;

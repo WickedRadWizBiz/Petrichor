@@ -1,5 +1,6 @@
 #pragma once
 
+#include <complex>
 #include <cstdint>
 #include <vector>
 #include "DspCore.h"
@@ -30,6 +31,17 @@ struct BodyStrike
     float  tapGain[kMaxTaps] {}, tapCoef[kMaxTaps] {};
 };
 
+/** What a Piano I release hands to the body (PianoVoice::getBodyRelease()): the key's release noise at the
+    level of the SFZ's rule for rel<n> (volume, velocity tracking, rt_decay over the note's age), x (1 - c) x
+    Piano I's global gain. Time 0 is the next sample the engine renders. */
+struct BodyRelease
+{
+    bool  valid = false;
+    int   key = 0;
+    float gain = 0.0f;                // recording units -> output, the SFZ's rule included
+    float absorbingDistance = 0.0f;   // m: every mode's amplitude is weighted by exp(-alpha(f) x)
+};
+
 /**
     Piano I's body (plan 2.7): the parts of the measured sound that are not the struck strings, shared by
     every voice, so their cost is paid once and not per voice.
@@ -48,6 +60,14 @@ struct BodyStrike
     its first sample is computed analytically, as the reference renderer does); each re-contact gets its own
     delayed copy. When the pool is full the quietest slots are recycled.
 
+    CLASS R, the release (plan 2.6): a key's release noise (PianoModel's RELS) is atoms on the class G poles
+    plus a few local modes. An atom adds its amplitude to its pole's state at its own start (the shared bank:
+    nothing more to render). An atom with an extra decay e fades faster than its pole: it is played as its own
+    mode in the class K pool, on the pole's frequency at the pole's decay + e (an exact exponential; sharing the
+    pole would mean modulating the shared state). Local modes go into the pool too, and so does the sustain
+    pedal's own sound (PEDL). Up to kMaxReleases releases inject at once (the oldest is cut when a new one needs
+    its slot).
+
     Output: the bank's side is scaled by stereo_width / 0.7 (0.7, the default, is as recorded; 0 is mono).
     Real-time safe after prepare(): no allocation, no locks; everything here is noexcept.
 */
@@ -58,16 +78,30 @@ public:
     static constexpr int kChunk = 32;          // samples per inner block (the engine's control period)
     static constexpr int kPoolSlots = 1024;    // class K transient pool
     static constexpr int kMaxPending = 512;    // class G injections waiting for their sample (strike x tap)
+    static constexpr int kMaxReleases = 32;    // class R release-noise events in flight
 
     void prepare (double sampleRate);
     void clear() noexcept;
 
     /** Which classes play (tests and tools; both by default). */
     void setClasses (bool global, bool strike) noexcept { playGlobal = global; playStrike = strike; }
+    /** Whether the release noise and the pedal's sound play (tests and tools; both by default). */
+    void setNoises (bool release, bool pedal) noexcept { playRelease = release; playPedal = pedal; }
     void setStereoWidth (float width) noexcept;
 
     /** A Piano I strike (ignored when !s.valid). Its sample 0 is the next sample render() produces. */
     void strike (const BodyStrike& s) noexcept;
+
+    /** A key's release noise (ignored when !r.valid, when the blob has none or the noise is switched off). */
+    void release (const BodyRelease& r) noexcept;
+
+    /** The sustain pedal's sound: PEDL table `table` (PianoModel::pedalKind / pedalVariant) at `gain`
+        (recording units -> output, the SFZ's volume included). Its time 0 is the next rendered sample. */
+    void pedal (int table, float gain) noexcept;
+
+    /** The pedal is lifted: the modes of the pedal-down sound still ringing (the strings it freed) are damped
+        like a key's string (PianoModel::damperRate of the key nearest each mode). */
+    void liftPedal() noexcept;
 
     /** Renders numSamples of the body, overwriting left and right. */
     void render (float* left, float* right, int numSamples) noexcept;
@@ -75,10 +109,11 @@ public:
     /** Bookkeeping once per control period: trims the silent end of the bank and frees silent strike modes. */
     void controlTick() noexcept;
 
-    bool isIdle() const noexcept { return activeGroups == 0 && pendingCount == 0 && poolCount == 0; }
+    bool isIdle() const noexcept { return activeGroups == 0 && pendingCount == 0 && poolCount == 0 && releaseCount == 0; }
     int  getActiveGlobalPoles() const noexcept { return activeGroups * kLanes; }
     int  getGlobalPoles() const noexcept { return numPoles; }
     int  getActiveStrikeModes() const noexcept { return poolCount; }
+    int  getActiveReleases() const noexcept { return releaseCount; }
 
 private:
     struct Pending
@@ -88,7 +123,29 @@ private:
         BodyStrike s;
     };
 
+    // Class R: one release in flight, injecting its atoms (those without an extra decay) into the bank at their
+    // starts (the key's atoms are in start order).
+    struct Release
+    {
+        bool    on = false;
+        int     key = 0;
+        int64_t start = 0;                     // absolute sample of the release's time 0
+        int64_t next = 0;                      // absolute sample of its next atom's start
+        int     atom = 0, atoms = 0;           // next atom, the key's atom count
+        float   gain = 0.0f, distance = 0.0f;
+    };
+
     void renderChunk (float* left, float* right, int n) noexcept;
+    int64_t nextEvent() const noexcept;
+    void runReleases (int64_t at) noexcept;
+    void stepRelease (int slot) noexcept;
+    /** Moves a release's cursor past the atoms that do not go to the bank, and sets its next event (or ends it). */
+    void seekRelease (Release& e) noexcept;
+    /** Stages one mode for the pool (sigma 1/s, omega rad/s; its value at its first sample; start in samples). */
+    void stage (int& count, double sigma, double omega, std::complex<float> l, std::complex<float> r, int start,
+                unsigned char tag = 0) noexcept;
+    /** Moves `count` staged modes into the pool, recycling its quietest slots when it is full. */
+    void admitStaged (int count) noexcept;
     void renderGlobal (int from, int to) noexcept;
     void renderPool (int n) noexcept;
     void inject (const Pending& e) noexcept;
@@ -97,7 +154,7 @@ private:
 
     double fs = 48000.0;
     int64_t now = 0;                           // absolute sample of the next rendered sample
-    bool playGlobal = true, playStrike = true;
+    bool playGlobal = true, playStrike = true, playRelease = true, playPedal = true;
     float width = 1.0f;                        // stereo_width / 0.7
 
     // Class G (structure of arrays, slowest pole first, padded to whole lane groups).
@@ -115,17 +172,26 @@ private:
     int poolCount = 0;
     std::vector<float> kZr, kZi, kCr, kCi, kLr, kLi, kRr, kRi, kInjLr, kInjLi, kInjRr, kInjRi;
     std::vector<int> kStart;                   // samples from the next chunk to the first sample; -1 once started
+    std::vector<unsigned char> kTag;           // kTagPedalDown: the pedal-down sound's mode (damped by liftPedal())
+    static constexpr unsigned char kTagPedalDown = 1;
     // Staging for one strike's modes (x taps) and the recycling scratch.
     struct Staged
     {
         float zr, zi, cr, ci, lr, li, rr, ri;
         int start;
         float energy;
+        unsigned char tag;
     };
     std::vector<Staged> staged;
     std::vector<float> rankEnergy;
     std::vector<int> rankIndex;
     std::vector<unsigned char> dropped;
+
+    // Class R (allocated in prepare): the bank slot of each GLOB pole (-1: not played), the release slots and the
+    // start grid (samples per RELS start step).
+    std::vector<int> slotOfPole;
+    Release releases[kMaxReleases];
+    int releaseCount = 0, releaseStepSamples = 256;
 
     alignas (32) float accL[kChunk][kLanes] {};
     alignas (32) float accR[kChunk][kLanes] {};

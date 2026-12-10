@@ -60,8 +60,9 @@ public:
         lastRt60 = -1.0f;
     }
 
-    /** amount 0..1 (overall resonance), pedalDown frees every string. Control rate. */
-    void setState (float amount01, bool pedalDown, float dt) noexcept
+    /** amount 0..1 (overall resonance), pedalDown frees every string; pedalUpShare is the level with the pedal
+        up relative to down (the undamped strings' share). Control rate. */
+    void setState (float amount01, bool pedalDown, float dt, float pedalUpShare = 0.25f) noexcept
     {
         amount = clampf (amount01, 0.0f, 1.0f);
         const float target = pedalDown ? 1.0f : 0.0f;
@@ -75,7 +76,7 @@ public:
             for (auto& s : strings)
                 s.feedback = std::pow (10.0f, -3.0f * s.delay / (fs * rt60));
         }
-        outputGain = amount * lerpf (0.25f, 1.0f, pedalAmount) * 0.2f;
+        outputGain = amount * lerpf (pedalUpShare, 1.0f, pedalAmount) * 0.2f;
     }
 
     /** Adds the resonance of `mono` (the dry piano) into left / right. */

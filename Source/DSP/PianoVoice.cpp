@@ -9,7 +9,11 @@ namespace
 {
     constexpr int kLowestKey  = 21;  // A0
     constexpr int kHighestKey = 108; // C8
-    constexpr int kFirstUndampedKey = 90; // F#6 and up have no dampers (B11 confirms it from the release recordings)
+    /** F#6 and up have no dampers. From the recordings (Tools/hybrid/resynth/release.py): the release noise of
+        rel70 (key 90) already rings at its own fundamental before the noise starts, which no lower rel does; the
+        fundamental's line in the tails of keys 90-94 stands 9-24 dB over its neighbours' (89 and below: within
+        5 dB); and the harm* (damped release) zones end at 88. The blob's RELS carries the same key; a test checks it. */
+    constexpr int kFirstUndampedKey = 90;
 
     /** Piano I's one global gain, from the model's recording units (the Salamander WAV scale) to the output.
         The model's amplitudes are absolute, so the key balance and velocity curve are the recorded piano's;
@@ -289,7 +293,7 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
     attackCoef = attackSeconds > 0.0f ? 1.0f - std::exp (-1.0f / (attackSeconds * fs)) : 1.0f;
     if (! continuing)
         attackGain = attackSeconds > 0.0f ? 0.0f : 1.0f;
-    damping = false;
+    damping = released = false;
     stealing = false;
     stealGain = 1.0f;
     dampCoef = 1.0f;
@@ -1373,21 +1377,69 @@ void PianoVoice::buildForce (const StrikeSettings& s, const HammerSetup& h, bool
 //==============================================================================
 void PianoVoice::startDamper() noexcept
 {
-    if (! active || damping || key >= kFirstUndampedKey)
+    if (! active || released)
+        return;
+    released = true;
+    if (key >= kFirstUndampedKey)
         return;
 
-    // Felt dampers: quick in the treble, slower on the heavy bass strings. The damper adds a decay rate
-    // to every string mode (its pole moves inward); nothing else of the voice is faded.
+    // Felt dampers. The damper adds a decay rate to every string mode (its pole moves inward); nothing else
+    // of the voice is faded. II (and the analytic fallback): one rate, quick in the treble, slower on the heavy
+    // bass strings. I: the rates measured from the Salamander's damped releases (harm*), one for the string
+    // modes below and one above PianoModel's split (1 kHz); the I <-> II morph blends the two rates by c.
     const float t60 = 0.6f * std::pow (0.2f, (float) (std::clamp (key, kLowestKey, kFirstUndampedKey) - kLowestKey) / 68.0f);
-    dampCoef = std::exp (-6.91f / (t60 * fs));
-    for (int i = 0; i < numModes; ++i)
+    const float coefII = std::exp (-6.91f / (t60 * fs));
+    const auto& pm = PianoModel::instance();
+    const bool measured = modelStrike && pm.hasRelease();
+    if (! measured)
     {
-        zr[i] *= dampCoef;
-        zi[i] *= dampCoef;
-        zr0[i] *= dampCoef;
-        zi0[i] *= dampCoef;
+        dampCoef = coefII;
+        for (int i = 0; i < numModes; ++i)
+        {
+            zr[i] *= dampCoef;
+            zi[i] *= dampCoef;
+            zr0[i] *= dampCoef;
+            zi0[i] *= dampCoef;
+        }
+    }
+    else
+    {
+        const float rateII = 6.91f / t60, c = clampf (character, 0.0f, 1.0f);
+        float slowest = rateII;
+        for (int i = 0; i < numModes; ++i)
+        {
+            const float rateI = pm.damperRate (key, modeHz[i]);
+            const float rate = rateI >= 0.0f ? (1.0f - c) * rateI + c * rateII : rateII;
+            const float g = std::exp (-rate / fs);
+            zr[i] *= g;
+            zi[i] *= g;
+            zr0[i] *= g;
+            zi0[i] *= g;
+            slowest = std::min (slowest, rate);
+        }
+        dampCoef = std::exp (-slowest / fs);   // the open-loop reference energy fades at the slowest added rate
     }
     damping = true;
+}
+
+BodyRelease PianoVoice::getBodyRelease() const noexcept
+{
+    BodyRelease r;
+    const auto& pm = PianoModel::instance();
+    if (! active || ! modelStrike || ! bodyStrike.valid || ! pm.hasRelease())
+        return r;
+    // The SFZ's rel<n> regions: volume, amp_veltrack against the notes' own (Piano I plays the notes at the
+    // recorded level, i.e. without the notes' velocity tracking: the ratio keeps the SFZ's balance), and
+    // rt_decay, dB per second of the note's age.
+    const auto rule = pm.releaseRule();
+    const float v = clampf (bodyStrike.velocity / 127.0f, 0.0f, 1.0f);
+    const float soft = 1.0f - v * v;
+    const float track = (1.0f - rule.releaseVeltrack * soft) / std::max (1.0f - rule.noteVeltrack * soft, 1.0e-3f);
+    r.valid = true;
+    r.key = key;
+    r.gain = bodyStrike.gain * track * dbToGain (rule.volumeDb - rule.ageDbPerSecond * timeSinceStrike);
+    r.absorbingDistance = bodyStrike.absorbingDistance;
+    return r;
 }
 
 void PianoVoice::kill() noexcept
@@ -1397,7 +1449,7 @@ void PianoVoice::kill() noexcept
     numModes = 0;
     forceLength = forcePos = 0;
     stepAt = -1;
-    active = damping = stealing = false;
+    active = damping = released = stealing = false;
     thunder.on = false;
     thump = Thump{};
     currentRatio = currentBend = currentGlide = 1.0f;

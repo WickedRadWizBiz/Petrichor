@@ -256,6 +256,48 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   keep the storm check.
 - Started: Sonnet 5.5 high critic on the analysis code (read-only); B12 (Sonnet 5.5 medium, own worktree from febae81).
 
+- Critic (Sonnet 5.5 high, read-only) on the analysis code: 7 findings (plan item B19). Director confirmed the worst
+  in the engine: soft A1 v1-v26 ~20 dB louder than v30 (peaks clip), A7 v14-v26 and v102-v112 8-20 dB hot, F#6 v14
+  +10 dB; present since the round-1 model (web build versions 2-4), not in the old engine. Gate scores layers
+  4/8/12/16 only, so it never saw them. B19 (Opus 5.5 high, own worktree from ea2b126) started; B12 told to leave the
+  velocity blend rule to B19 and add an all-anchor velocity scan script.
+
+- B12 (Sonnet 5.5 medium, own worktree). Off-anchor keys: partials vs the SFZ-resampled reference A#0 0.38, C#2 0.38,
+  G3 0.39, C#4 0.33, A#4 0.35, B6 0.78 dB (limit 2.0; third-octave 0.99-7.35, no worse than the anchors', room noise);
+  K untransposed measured better than transposed (first 50 ms 1.39 vs 1.91 dB): stays. Velocity test as specified
+  fails on the current tree (8 failures; 6.02 dB at V1->2 from the plan's own taper; K-G rotation swings +-7 dB per
+  step); not committed; moved to B19 with the scan tool, the strict test and the spec change below layer 1 (follow
+  the SFZ's amp_veltrack 73 % relative to the layer-1 centre). Verdict: checks 1 and 3 pass; check 2 transferred.
+  Merged the two tools (e319ad0).
+
+- B19 question (velocity test feasibility): the recordings themselves force steps above the strict test's 1.5 dB band
+  limit. A0 L3->4 (V36->40) moves one band 7.4 dB over 4 steps (>= 1.86 dB per step). C4 L5->6 moves one band
+  7.4 dB over 3 steps (>= 2.47 dB per step). C4's level falls 0.15 / 0.40 dB at L14->15->16. The B6r2 model at
+  its centres forces 1.78 dB (key 21) and 1.90 dB (key 60). Director decision: the limits are relative to the
+  forced minimum, computed in the test from the engine's own layer-centre renders, with no recordings in the tests.
+  Band step <= max(1.5, forced + 0.5) dB. Level is monotone in the direction the centres move, and a decrease is
+  allowed only where the centres decrease (<= centre fall + 0.1 dB). Level steps <= 1 dB, exact centres and the
+  below-layer-1 SFZ rule are unchanged. Self-check: the test must fail on the B6r2 blob and pass on the fixed one.
+
+- B11 round 2 (Opus 5.5 high, own worktree). Merged main at febae81, refit the release against model_final, and
+  held every table to 2 % of its recording (the audit now fails over it). Release decays are exact (each atom with
+  extra decay is its own mode; sidebands -71 to -77 dB). Per-key release noise (KeyRelease) plays at the key's
+  release even after its note died or its voice was stolen, as the SFZ does. Director, independently: clean build,
+  0 warnings; 1572 checks, 0 failures; audit PASS (largest share key 108 1.99 %, pedalU1 2.00 %); R1 2.75 dB (worst
+  key 45 3.33), R2 2.93 dB (limit 3.0), R3 15.3 dB (information, B18); k1v 0.72 / 1.06 dB; held notes bit-identical
+  to main (Piano I and II, 32 renders); Piano II bit-identical through releases, pedal, re-strikes and resonance
+  (own harness: main's --events ignores pedal lines, so the builder's renderer comparison was not like for like).
+  A re-strike after release matches a fresh strike's level in both builds. Decisions: keep the 2 % cap (pedal-up
+  148 / 118 modes, R2 passes), accept R1 2.75 dB, accept KeyRelease. Carried: C7's note fades faster than the
+  recording (6.1 dB at 1 s, 14 dB at 3 s) to B19/B13; --calibrate 0 spread -45.5 to -24.8 dB to B13. Merged
+  (958b8e3). B19 to merge main; if its refit changes G, re-splice RELS/PEDL (pole indices) and re-run R1/R2.
+
+- B18 (Opus 5.5 high, own worktree from fcbb825) started. Plan item written: the reference is the SFZ's release
+  protocol (the note's 1 s ampeg_release, or 4-5 s from key 89, plus rel<n> plus harm* by rule), not harmL alone.
+  Model: harm* as modal tables in a HARM blob section under the 2 % rule, injected through KeyRelease; the damper
+  rates are re-measured if they double-count harm. Pass: R3 mean <= 3.0 dB, worst <= 4.5 dB. Runs beside B19 at one
+  heavy job.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
