@@ -1615,6 +1615,316 @@ void testStabilityAndSilence()
 }
 
 //==============================================================================
+// Piano I's release (plan 2.6, B11): the measured dampers, the release noise and the pedal's sound.
+
+/** RMS level (dB) of the mid signal over [from, from + length) samples. */
+double levelDb (const std::vector<float>& l, const std::vector<float>& r, size_t from, size_t length)
+{
+    double e = 0.0;
+    for (size_t i = from; i < std::min (from + length, l.size()); ++i)
+    {
+        const double m = 0.5 * ((double) l[i] + (double) r[i]);
+        e += m * m;
+    }
+    return 10.0 * std::log10 (e / (double) length + 1e-30);
+}
+
+void testRelease()
+{
+    std::printf ("Piano I's release: dampers, release noise, pedal\n");
+    const auto& pm = PianoModel::instance();
+    CHECK (pm.hasRelease(), "the blob holds the release (RELS)");
+    if (! pm.hasRelease())
+        return;
+    CHECK (pm.firstUndampedKey() == 90, "the data's first undamped key is F#6 (%d), as the voice assumes", pm.firstUndampedKey());
+    bool ratesOk = true;
+    float lo = 1e9f, hi = 0.0f;
+    for (int key = 21; key <= 108; ++key)
+        for (float hz : { 200.0f, 3000.0f })
+        {
+            const float rate = pm.damperRate (key, hz);
+            ratesOk &= key < 90 ? (rate > 1.0f && rate < 40.0f) : rate == 0.0f;
+            if (key < 90) { lo = std::min (lo, rate); hi = std::max (hi, rate); }
+        }
+    CHECK (ratesOk, "damper rates: 1..40 /s below F#6 (%.1f..%.1f), none from there up", lo, hi);
+    CHECK (pm.damperRate (20, 200.0f) < 0.0f && pm.damperRate (109, 200.0f) < 0.0f, "no rates outside the keyboard");
+    int atoms = 0;
+    for (int key = 21; key <= 108; ++key)
+        atoms += pm.releaseAtomCount (key) > 0 ? 1 : 0;
+    CHECK (atoms == 88 && pm.maxReleaseAtoms() <= 120 && pm.maxReleaseLocals() <= 16,
+           "release noise for 88 keys (%d), at most 120 atoms (%d, the 2 %% budget) and 16 local modes (%d) each", atoms, pm.maxReleaseAtoms(),
+           pm.maxReleaseLocals());
+    int downs = 0, ups = 0;
+    for (int t = 0; t < pm.pedalTables(); ++t)
+    {
+        downs += pm.pedalKind (t) == PianoModel::kPedalDown ? 1 : 0;
+        ups += pm.pedalKind (t) == PianoModel::kPedalUp ? 1 : 0;
+        CHECK (pm.pedalModeCount (t) > 0 && pm.pedalModeCount (t) <= 256, "pedal table %d: %d modes", t, pm.pedalModeCount (t));
+    }
+    CHECK (downs == 2 && ups == 2, "two pedal-down and two pedal-up recordings (%d, %d)", downs, ups);
+
+    EngineParams p = dryParams();
+    p.resonance = 0.0f;                                    // the free strings would ring with the pedal's sound
+    const size_t off = (size_t) kFs;                       // the release after 1 s (a block boundary of render())
+    auto play = [&] (int key, int velocity, bool release, bool noise, bool classes, float character, std::vector<float>& l,
+                     std::vector<float>& r, double seconds = 2.0)
+    {
+        PetrichorEngine e;
+        EngineParams q = p;
+        q.character = character;
+        e.setParams (q);
+        e.prepare (kFs, 512);
+        e.setParams (q);
+        e.setModelClasses (classes, classes);
+        e.setModelNoises (noise, noise);
+        render (e, seconds, l, r, [&] (size_t pos) {
+            if (pos == 0) e.noteOn (key, velocity);
+            if (release && pos == off) e.noteOff (key);
+        });
+    };
+
+    // R4: a damped key falls >= 20 dB within its fitted time 20 / (8.69 x rate); the strings alone (the body rings on).
+    for (int key : { 33, 60, 84 })
+    {
+        std::vector<float> l, r;
+        play (key, 100, true, false, false, 0.0f, l, r);
+        const float rate = std::min (pm.damperRate (key, 200.0f), pm.damperRate (key, 3000.0f));
+        const double t20 = 20.0 / (8.686 * (double) rate);
+        const size_t w = (size_t) (0.05 * kFs);
+        const double before = levelDb (l, r, off - w, w), after = levelDb (l, r, off + (size_t) (t20 * kFs), w);
+        CHECK (before - after >= 20.0, "key %d: the damper takes %.1f dB off in its fitted %.2f s", key, before - after, t20);
+        std::printf ("  damped key %d: %.1f dB off in its fitted %.3f s\n", key, before - after, t20);
+    }
+    // R4: an undamped key (C7) loses < 1 dB in the 100 ms after its release against the held note (Piano I, all of it).
+    for (bool noise : { false, true })
+    {
+        std::vector<float> lh, rh, lr, rr;
+        play (96, 100, false, noise, true, 0.0f, lh, rh);
+        play (96, 100, true, noise, true, 0.0f, lr, rr);
+        const size_t w = (size_t) (0.1 * kFs);
+        const double loss = levelDb (lh, rh, off, w) - levelDb (lr, rr, off, w);
+        CHECK (loss < 1.0, "key 96 (undamped, release noise %s): %.2f dB lost in the 100 ms after the release", noise ? "on" : "off", loss);
+        std::printf ("  undamped key 96, release noise %s: %+.2f dB lost in the 100 ms after the release\n", noise ? "on" : "off", loss);
+    }
+
+    // The release noise is its atoms' and local modes' own exponentials from their starts, an atom with an extra decay
+    // ringing at its pole's decay + the extra (no staircase, which would put sidebands at +-375 Hz around its pole):
+    // PianoBody alone against a double-precision synthesis from the model.
+    for (int key : { 60, 96 })
+    {
+        PianoBody body;
+        body.prepare (kFs);
+        body.setStereoWidth (0.7f);                             // the recorded image: the channels pass as they are
+        BodyRelease rel;
+        rel.valid = true;
+        rel.key = key;
+        rel.gain = 0.25f;
+        body.release (rel);
+        const size_t n = (size_t) (0.5 * kFs);
+        std::vector<float> bl (n), br (n);
+        for (size_t pos = 0; pos < n; pos += 32)
+        {
+            body.render (bl.data() + pos, br.data() + pos, (int) std::min<size_t> (32, n - pos));
+            body.controlTick();
+        }
+        std::vector<double> yl (n, 0.0), yr (n, 0.0);
+        const size_t stepSamples = (size_t) std::llround (pm.releaseStep() * kFs);
+        auto add = [&] (double sigma, double hz, std::complex<float> aL, std::complex<float> aR, int startSteps)
+        {
+            if (! (hz < 0.49 * kFs))
+                return;
+            const std::complex<double> rot = std::exp (std::complex<double> (-sigma / kFs, 2.0 * M_PI * hz / kFs));
+            std::complex<double> zl (aL.real(), aL.imag()), zr (aR.real(), aR.imag());
+            for (size_t i = (size_t) startSteps * stepSamples; i < n; ++i)
+            {
+                yl[i] += 0.25 * zl.real();
+                yr[i] += 0.25 * zr.real();
+                zl *= rot;
+                zr *= rot;
+            }
+        };
+        int extra = 0;
+        for (int i = 0; i < pm.releaseAtomCount (key); ++i)
+        {
+            const auto a = pm.releaseAtom (key, i);
+            if (pm.bodyKind (a.pole) == PianoModel::kBodyNoiseFloor)
+                continue;
+            extra += a.extra > 0.0f ? 1 : 0;
+            add ((double) pm.bodyDecay (a.pole) + (double) a.extra, (double) pm.bodyFreq (a.pole), a.amp[0], a.amp[1], a.startSteps);
+        }
+        for (int i = 0; i < pm.releaseLocalCount (key); ++i)
+        {
+            const auto m = pm.releaseLocal (key, i);
+            add ((double) m.decay, (double) m.freq, m.amp[0], m.amp[1], m.startSteps);
+        }
+        double e = 0, d = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            e += yl[i] * yl[i] + yr[i] * yr[i];
+            d += (bl[i] - yl[i]) * (bl[i] - yl[i]) + (br[i] - yr[i]) * (br[i] - yr[i]);
+        }
+        const double nullDb = 10.0 * std::log10 (d / std::max (e, 1e-30));
+        CHECK (e > 0.0 && nullDb < -55.0, "key %d: the release noise is its atoms' smooth exponentials (null %.1f dB)", key, nullDb);
+        std::printf ("  key %d: release noise (%d atoms, %d with an extra decay, %d local modes) vs its exponentials: null %.1f dB\n",
+                     key, pm.releaseAtomCount (key), extra, pm.releaseLocalCount (key), nullDb);
+    }
+
+    // The release noise in the engine is the body's at the SFZ's level: 10^((-37 - 2 age) / 20) x track(v) x I's gain.
+    for (int velocity : { 127, 64 })
+    {
+        std::vector<float> l1, r1, l0, r0;
+        play (60, velocity, true, true, true, 0.0f, l1, r1, 1.6);
+        play (60, velocity, true, false, true, 0.0f, l0, r0, 1.6);
+        PianoBody body;
+        body.prepare (kFs);
+        body.setStereoWidth (p.stereoWidth);
+        BodyRelease rel;
+        rel.valid = true;
+        rel.key = 60;
+        rel.gain = 1.0f;
+        body.release (rel);
+        const size_t n = l1.size() - off;
+        std::vector<float> bl (n), br (n);
+        for (size_t pos = 0; pos < n; pos += 32)
+        {
+            body.render (bl.data() + pos, br.data() + pos, (int) std::min<size_t> (32, n - pos));
+            body.controlTick();
+        }
+        const auto rule = pm.releaseRule();
+        const double v = velocity / 127.0, soft = 1.0 - v * v;
+        const double age = (double) off / kFs;
+        const double g = std::pow (10.0, ((double) rule.volumeDb - (double) rule.ageDbPerSecond * age + (double) PianoVoice::modelGainDb()
+                                          + (double) p.pianoLevelDb) / 20.0)
+                         * (1.0 - rule.releaseVeltrack * soft) / (1.0 - rule.noteVeltrack * soft);
+        double e = 0, d = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const double x = (double) l1[off + i] - (double) l0[off + i], y = g * (double) bl[i];
+            e += x * x;
+            d += (x - y) * (x - y);
+        }
+        const double nullDb = 10.0 * std::log10 (d / std::max (e, 1e-30));
+        CHECK (e > 0.0 && nullDb < -30.0, "V%d: the release noise is the body's at the SFZ's level (null %.1f dB)", velocity, nullDb);
+        std::printf ("  V%d: release noise vs the body at the SFZ level: null %.1f dB\n", velocity, nullDb);
+        std::vector<float> l2, r2, l3, r3;
+        play (60, velocity, false, true, true, 0.0f, l2, r2, 1.6);
+        play (60, velocity, false, false, true, 0.0f, l3, r3, 1.6);
+        CHECK (l2 == l3 && r2 == r3, "V%d: no release, no noise", velocity);
+    }
+    {   // A key whose note has fallen silent still makes its release noise (the SFZ plays rel<n> at every release):
+        // A7 at V 60 held 3 s, its voice idle before the note-off; the noise is the body's at the rule's level for
+        // that age, once.
+        const int key = 105, velocity = 60;
+        const size_t at = (size_t) (3.0 * kFs);             // a block boundary of render()
+        int activeBefore = -1;
+        auto run = [&] (bool noise, std::vector<float>& l, std::vector<float>& r)
+        {
+            PetrichorEngine e;
+            e.setParams (p);
+            e.prepare (kFs, 512);
+            e.setParams (p);
+            e.setModelNoises (noise, noise);
+            render (e, 3.5, l, r, [&] (size_t pos) {
+                if (pos == 0) e.noteOn (key, velocity);
+                if (pos == at)
+                {
+                    activeBefore = e.getTelemetry().activeVoices;
+                    e.noteOff (key);
+                    e.noteOff (key);                        // a second note-off plays nothing more
+                }
+            });
+        };
+        std::vector<float> l1, r1, l0, r0;
+        run (true, l1, r1);
+        run (false, l0, r0);
+        PianoBody body;
+        body.prepare (kFs);
+        body.setStereoWidth (p.stereoWidth);
+        BodyRelease rel;
+        rel.valid = true;
+        rel.key = key;
+        rel.gain = 1.0f;
+        body.release (rel);
+        const size_t n = l1.size() - at;
+        std::vector<float> bl (n), br (n);
+        for (size_t pos = 0; pos < n; pos += 32)
+        {
+            body.render (bl.data() + pos, br.data() + pos, (int) std::min<size_t> (32, n - pos));
+            body.controlTick();
+        }
+        const auto rule = pm.releaseRule();
+        const double v = velocity / 127.0, soft = 1.0 - v * v;
+        const double g = std::pow (10.0, ((double) rule.volumeDb - (double) rule.ageDbPerSecond * 3.0 + (double) PianoVoice::modelGainDb()
+                                          + (double) p.pianoLevelDb) / 20.0)
+                         * (1.0 - rule.releaseVeltrack * soft) / (1.0 - rule.noteVeltrack * soft);
+        double e = 0, d = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const double x = (double) l1[at + i] - (double) l0[at + i], y = g * (double) bl[i];
+            e += x * x;
+            d += (x - y) * (x - y);
+        }
+        const double nullDb = 10.0 * std::log10 (d / std::max (e, 1e-30));
+        CHECK (activeBefore == 0 && e > 0.0 && nullDb < -30.0,
+               "a silent key's release still plays its noise at the SFZ's level (voices before %d, null %.1f dB)", activeBefore, nullDb);
+        std::printf ("  key %d V%d held 3 s, voice idle (%d active): release noise vs the body at the SFZ level: null %.1f dB\n",
+                     key, velocity, activeBefore, nullDb);
+    }
+    {   // Piano II: no release noise, no pedal sound; the body stays idle.
+        PetrichorEngine e;
+        EngineParams q = p;
+        q.character = 1.0f;
+        e.setParams (q);
+        e.prepare (kFs, 512);
+        std::vector<float> l, r;
+        render (e, 0.5, l, r, [&] (size_t pos) {
+            if (pos == 0) { e.noteOn (60, 100); e.setSustainPedal (true); }
+            if (pos == 12800) { e.setSustainPedal (false); e.noteOff (60); }
+        });
+        CHECK (e.getBody().isIdle(), "Piano II: the body stays idle at the release and on the pedal");
+    }
+    {   // The pedal alone: one of the two recordings of each kind, at its volume x I's gain; deterministic.
+        auto pedalRun = [&] (std::vector<float>& l, std::vector<float>& r)
+        {
+            PetrichorEngine e;
+            e.setParams (p);
+            e.prepare (kFs, 512);
+            e.setParams (p);
+            render (e, 1.0, l, r, [&] (size_t pos) { if (pos == 0) e.setSustainPedal (true); });
+        };
+        std::vector<float> l, r, l2, r2;
+        pedalRun (l, r);
+        pedalRun (l2, r2);
+        CHECK (l == l2 && r == r2 && energy (l, 0, l.size()) > 0.0, "the pedal sounds, the same in every run");
+        double best = 0.0;
+        for (int t = 0; t < pm.pedalTables(); ++t)
+        {
+            if (pm.pedalKind (t) != PianoModel::kPedalDown)
+                continue;
+            PianoBody body;
+            body.prepare (kFs);
+            body.setStereoWidth (p.stereoWidth);
+            body.pedal (t, (float) std::pow (10.0, (PianoVoice::modelGainDb() + pm.pedalVolumeDb (t) + p.pianoLevelDb) / 20.0));
+            std::vector<float> bl (l.size()), br (l.size());
+            for (size_t pos = 0; pos < l.size(); pos += 32)
+            {
+                body.render (bl.data() + pos, br.data() + pos, (int) std::min<size_t> (32, l.size() - pos));
+                body.controlTick();
+            }
+            double e = 0, d = 0;
+            for (size_t i = 0; i < l.size(); ++i)
+            {
+                e += (double) l[i] * l[i];
+                d += ((double) l[i] - bl[i]) * ((double) l[i] - bl[i]);
+            }
+            best = std::min (best, 10.0 * std::log10 (d / std::max (e, 1e-30)));
+        }
+        CHECK (best < -40.0, "pedal down plays a pedalD recording's modes at the SFZ's -20 dB (null %.1f dB)", best);
+        std::printf ("  pedal down vs a pedalD table: null %.1f dB\n", best);
+    }
+}
+
+//==============================================================================
 // PianoModel (blob version 2): decoded values against Python's decoder, corrupt blobs, zone and layer helpers.
 
 std::vector<std::uint8_t> embeddedModelBytes()
@@ -1714,6 +2024,17 @@ void testPianoModelCorrupt()
             }
         int d = 0;
         sink += pm.nearestAnchor (60, d);
+        for (int key = -1; key < 130; key += 3)
+        {
+            sink += pm.damperRate (key, 500.0f) + pm.damperRate (key, 5000.0f);
+            for (int i = -1; i < pm.releaseAtomCount (key) + 1; i += 37)
+                sink += std::abs (pm.releaseAtom (key, i).amp[0]) + pm.releaseAtom (key, i).extra;
+            for (int i = -1; i < pm.releaseLocalCount (key) + 1; ++i)
+                sink += std::abs (pm.releaseLocal (key, i).amp[1]) + pm.releaseLocal (key, i).freq;
+        }
+        for (int t = -1; t < pm.pedalTables() + 1; ++t)
+            for (int i = -1; i < pm.pedalModeCount (t) + 1; i += 11)
+                sink += std::abs (pm.pedalMode (t, i).amp[0]) + pm.pedalMode (t, i).decay + pm.pedalVolumeDb (t);
         return std::isfinite (sink);
     };
     CHECK (probe (ok), "probe on the good model");
@@ -1865,6 +2186,7 @@ int main()
     testThunderRumbleModulates();
     testPianoIIsSynthesised();
     testPianoBody();
+    testRelease();
     testStrouhalLfoRate();
     testRainCoupling();
     testThunderIsTheHammer();

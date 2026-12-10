@@ -87,6 +87,8 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
     creditText.clear();
     glob = Glob{};
     strk = Strk{};
+    rels = Rels{};
+    pedl = Pedl{};
     if (src == nullptr || size == 0)
         return;
     bytes.assign (src, src + size);
@@ -98,6 +100,8 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
         creditText.clear();
         glob = Glob{};
         strk = Strk{};
+        rels = Rels{};
+        pedl = Pedl{};
     }
 }
 
@@ -112,8 +116,8 @@ bool PianoModel::parse() noexcept
     if ((std::size_t) top.u32() != size)
         return false;
 
-    enum { HEAD, KEYS, STRG, GLOB, STRK, META, kTags };
-    static const char* const names[kTags] = { "HEAD", "KEYS", "STRG", "GLOB", "STRK", "META" };
+    enum { HEAD, KEYS, STRG, GLOB, STRK, RELS, PEDL, META, kTags };
+    static const char* const names[kTags] = { "HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "META" };
     Span spans[kTags];
     while (top.pos < size)
     {
@@ -131,7 +135,7 @@ bool PianoModel::parse() noexcept
                     return false;                       // duplicate section
                 spans[t] = { d + top.pos, len, true };
             }
-        top.skip (len);                                  // unknown tags (RELS, PEDL, ...) are skipped
+        top.skip (len);                                  // unknown tags are skipped
     }
     if (! (spans[HEAD].present && spans[KEYS].present && spans[STRG].present))
         return false;
@@ -210,6 +214,14 @@ bool PianoModel::parse() noexcept
             if (a.strikeModes > 0)
                 return false;                           // KEYS counts strike modes the file does not hold
     }
+
+    // RELS and PEDL (optional; RELS names GLOB poles, so it is read after GLOB)
+    rels = Rels{};
+    pedl = Pedl{};
+    if (spans[RELS].present && ! parseRels (spans[RELS].p, spans[RELS].n, (std::size_t) (spans[RELS].p - d)))
+        return false;
+    if (spans[PEDL].present && ! parsePedl (spans[PEDL].p, spans[PEDL].n, (std::size_t) (spans[PEDL].p - d)))
+        return false;
 
     // META: the credit string (optional content, but when present it must be inside the section)
     if (spans[META].present)
@@ -620,6 +632,221 @@ std::complex<float> PianoModel::strikeAmplitudeAt (int a, int i, const StrikeBle
     if (b.count == 2)
         out += strikeAmplitude (a, i, b.index[1], ch) * b.weight[1];
     return out;
+}
+
+//==============================================================================
+bool PianoModel::parseRels (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept
+{
+    // blob.py RELS: u32 K; if K > 0: u8 first, u8 first undamped, u8 E, u8 0, f32 split, volume, release veltrack,
+    // note veltrack, age dB/s, start step (s), f32 extras [E]; K x 16-byte key records (the last u16 is the source
+    // recording's length in ms, for audit_blob); the atoms (12 bytes) and local modes (18 bytes) of every key in key
+    // order.
+    Reader r { p, n };
+    const std::uint32_t K = r.u32();
+    if (! r.ok)
+        return false;
+    if (K == 0)
+        return n == 4;
+    Rels x;
+    x.keys = (int) K;
+    x.firstKey = (int) r.u8();
+    x.firstUndamped = (int) r.u8();
+    x.extras = (int) r.u8();
+    r.u8();
+    x.split = r.f32();
+    x.rule.volumeDb = r.f32();
+    x.rule.releaseVeltrack = r.f32();
+    x.rule.noteVeltrack = r.f32();
+    x.rule.ageDbPerSecond = r.f32();
+    x.step = (double) r.f32();
+    if (! r.ok || K > (std::uint32_t) kMaxRelKeys || x.firstKey + x.keys > kMaxRelKeys || x.extras > kMaxExtras
+        || x.firstUndamped < x.firstKey || ! (x.split > 0.0f && x.split < 1.0e5f)
+        || ! (std::isfinite (x.rule.volumeDb) && std::abs (x.rule.volumeDb) < 200.0f)
+        || ! (x.rule.releaseVeltrack >= 0.0f && x.rule.releaseVeltrack < 1.0f)
+        || ! (x.rule.noteVeltrack >= 0.0f && x.rule.noteVeltrack < 1.0f)
+        || ! (x.rule.ageDbPerSecond >= 0.0f && x.rule.ageDbPerSecond < 1000.0f)
+        || ! (x.step > 0.0 && x.step < 1.0))
+        return false;
+    for (int e = 0; e < x.extras; ++e)
+    {
+        x.extra[e] = r.f32();
+        if (! (x.extra[e] > 0.0f && x.extra[e] < 1.0e5f))
+            return false;
+    }
+    std::size_t atoms = 0, locals = 0;
+    for (int k = 0; k < x.keys; ++k)
+    {
+        x.damp[k][0] = r.f32();
+        x.damp[k][1] = r.f32();
+        const std::uint32_t na = r.u32(), nl = r.u16();
+        r.u16();
+        if (! r.ok || na > kMaxModesPerAnchor || nl > kMaxModesPerAnchor
+            || ! (x.damp[k][0] >= 0.0f && x.damp[k][0] < 1.0e4f) || ! (x.damp[k][1] >= 0.0f && x.damp[k][1] < 1.0e4f))
+            return false;
+        x.atoms[k] = (int) na;
+        x.locals[k] = (int) nl;
+        atoms += na;
+        locals += nl;
+    }
+    if (r.pos + atoms * kRelAtomRecord + locals * kRelModeRecord != n)
+        return false;
+    std::size_t pos = at + r.pos;
+    for (int k = 0; k < x.keys; ++k)
+    {
+        x.atomAt[k] = pos;
+        int lastStart = 0;
+        for (int i = 0; i < x.atoms[k]; ++i, pos += kRelAtomRecord)
+        {
+            // PianoBody walks a key's atoms in start order.
+            const int pole = (int) bytes[pos] | ((int) bytes[pos + 1] << 8), start = (int) bytes[pos + 2];
+            if (pole >= glob.poles || (int) bytes[pos + 3] > x.extras || start < lastStart)
+                return false;
+            lastStart = start;
+        }
+    }
+    for (int k = 0; k < x.keys; ++k)
+    {
+        x.localAt[k] = pos;
+        for (int i = 0; i < x.locals[k]; ++i, pos += kRelModeRecord)
+        {
+            const float f = readF32 (pos), s = readF32 (pos + 4);
+            if (! (std::isfinite (f) && f > 0.0f && f < 1.0e5f && std::isfinite (s) && s >= 0.0f && s < 1.0e5f))
+                return false;
+        }
+    }
+    rels = x;
+    return true;
+}
+
+bool PianoModel::parsePedl (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept
+{
+    // blob.py PEDL: u32 T; if T > 0: f32 start step (s), T x (u8 kind, u8 variant, u16 modes, f32 volume dB, f32 source
+    // seconds, for audit_blob), then every table's modes (18 bytes, RELS's local-mode record) in table order.
+    Reader r { p, n };
+    const std::uint32_t T = r.u32();
+    if (! r.ok)
+        return false;
+    if (T == 0)
+        return n == 4;
+    Pedl x;
+    x.tables = (int) T;
+    x.step = (double) r.f32();
+    if (! r.ok || T > (std::uint32_t) kMaxPedalTables || ! (x.step > 0.0 && x.step < 1.0))
+        return false;
+    std::size_t total = 0;
+    for (int t = 0; t < x.tables; ++t)
+    {
+        x.kind[t] = (int) r.u8();
+        x.variant[t] = (int) r.u8();
+        x.modes[t] = (int) r.u16();
+        x.volumeDb[t] = r.f32();
+        const float seconds = r.f32();
+        if (! r.ok || (x.kind[t] != kPedalDown && x.kind[t] != kPedalUp) || (std::size_t) x.modes[t] > kMaxModesPerAnchor
+            || ! (std::isfinite (x.volumeDb[t]) && std::abs (x.volumeDb[t]) < 200.0f) || ! (seconds >= 0.0f && seconds < 1.0e4f))
+            return false;
+        total += (std::size_t) x.modes[t];
+    }
+    if (r.pos + total * kRelModeRecord != n)
+        return false;
+    std::size_t pos = at + r.pos;
+    for (int t = 0; t < x.tables; ++t)
+    {
+        x.modeAt[t] = pos;
+        for (int i = 0; i < x.modes[t]; ++i, pos += kRelModeRecord)
+        {
+            const float f = readF32 (pos), s = readF32 (pos + 4);
+            if (! (std::isfinite (f) && f > 0.0f && f < 1.0e5f && std::isfinite (s) && s >= 0.0f && s < 1.0e5f))
+                return false;
+        }
+    }
+    pedl = x;
+    return true;
+}
+
+std::complex<float> PianoModel::ampAt (std::size_t at) const noexcept
+{
+    const std::int16_t q = readI16 (at);
+    if (q == kSilent)
+        return { 0.0f, 0.0f };
+    const double mag = std::pow (10.0, (double) q * (double) magStepDb / 20.0);
+    const double ph = (double) readI16 (at + 2) * kPi / 32768.0;
+    return { (float) (mag * std::cos (ph)), (float) (mag * std::sin (ph)) };
+}
+
+PianoModel::ReleaseMode PianoModel::modeRecord (std::size_t at) const noexcept
+{
+    ReleaseMode m;
+    m.freq = readF32 (at);
+    m.decay = readF32 (at + 4);
+    m.startSteps = (int) bytes[at + 8] | ((int) bytes[at + 9] << 8);
+    m.amp[0] = ampAt (at + 10);
+    m.amp[1] = ampAt (at + 14);
+    return m;
+}
+
+float PianoModel::damperRate (int key, float hz) const noexcept
+{
+    if (! relKeyOk (key))
+        return -1.0f;
+    return rels.damp[key - rels.firstKey][hz < rels.split ? 0 : 1];
+}
+
+PianoModel::ReleaseRule PianoModel::releaseRule() const noexcept
+{
+    return hasRelease() ? rels.rule : ReleaseRule{};
+}
+
+PianoModel::ReleaseAtom PianoModel::releaseAtom (int key, int i) const noexcept
+{
+    ReleaseAtom a;
+    if (! relKeyOk (key) || i < 0 || i >= rels.atoms[key - rels.firstKey])
+        return a;
+    const std::size_t at = rels.atomAt[key - rels.firstKey] + (std::size_t) i * kRelAtomRecord;
+    a.pole = (int) bytes[at] | ((int) bytes[at + 1] << 8);
+    a.startSteps = (int) bytes[at + 2];
+    const int e = (int) bytes[at + 3];
+    a.extra = e > 0 ? rels.extra[e - 1] : 0.0f;
+    a.amp[0] = ampAt (at + 4);
+    a.amp[1] = ampAt (at + 8);
+    return a;
+}
+
+PianoModel::ReleaseMode PianoModel::releaseLocal (int key, int i) const noexcept
+{
+    if (! relKeyOk (key) || i < 0 || i >= rels.locals[key - rels.firstKey])
+        return {};
+    return modeRecord (rels.localAt[key - rels.firstKey] + (std::size_t) i * kRelModeRecord);
+}
+
+PianoModel::ReleaseMode PianoModel::pedalMode (int t, int i) const noexcept
+{
+    if (! pedlOk (t) || i < 0 || i >= pedl.modes[t])
+        return {};
+    return modeRecord (pedl.modeAt[t] + (std::size_t) i * kRelModeRecord);
+}
+
+int PianoModel::maxReleaseAtoms() const noexcept
+{
+    int m = 0;
+    for (int k = 0; hasRelease() && k < rels.keys; ++k)
+        m = std::max (m, rels.atoms[k]);
+    return m;
+}
+
+int PianoModel::maxReleaseLocals() const noexcept
+{
+    int m = 0;
+    for (int k = 0; hasRelease() && k < rels.keys; ++k)
+        m = std::max (m, rels.locals[k]);
+    return m;
+}
+
+int PianoModel::maxPedalModes() const noexcept
+{
+    int m = 0;
+    for (int t = 0; t < pedalTables(); ++t)
+        m = std::max (m, pedl.modes[t]);
+    return m;
 }
 
 int PianoModel::maxStrikeModes() const noexcept

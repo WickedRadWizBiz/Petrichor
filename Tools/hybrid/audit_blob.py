@@ -9,12 +9,17 @@ Lists every section with its size and record count, and FAILS when
      is missing;
   2. any section looks like a time series. The rule: every section is a table of parameter records whose counts are
      bounded by the plan's budgets (modes per key: strings <= 512, strike <= 128; global poles <= 2048; release
-     and pedal entries <= 4096), the payload length must equal exactly what its records account for (STRG and GLOB
-     are accounted record by record; no free
+     keys and pedal tables <= 4096; release atoms per key <= 512 and local modes <= 16; pedal modes <= 256 per table),
+     the payload length must equal exactly what its records account for (STRG, GLOB, STRK, RELS and PEDL are
+     accounted record by record; no free
      byte or sample arrays), and no per-key array may be longer than a mode table can be (512 entries). A waveform
      excerpt of even 0.05 s (2400 samples at 48 kHz) cannot pass: it exceeds every count above and has no record
      to belong to. In addition the total byte count per anchor x layer must stay under 2 % of the samples of
-     the recording it was derived from (parameters per note vs samples per note below);
+     the recording it was derived from (parameters per note vs samples per note below), and so must every release
+     key's table (RELS: its 16-byte key record, 12 bytes per atom and 18 per local mode, against the length of its
+     rel<n> recording, which the key record stores in ms) and every pedal table (PEDL: its 12-byte header and 18 bytes
+     per mode, against its pedalD/U recording's seconds, stored in the header), all as 16-bit stereo at 48 kHz. A
+     table that names no source length while holding records fails as well;
   3. the blob exceeds 4 MB (the budget; target 3 MB).
 """
 
@@ -28,8 +33,13 @@ sys.path.insert(0, os.path.join(HERE, "resynth"))
 import blob as B  # noqa: E402
 
 LIMIT_BYTES = 4 * 1024 * 1024
-BUDGET = dict(strings=512, strike=128, global_poles=2048, other=4096)
+BUDGET = dict(strings=512, strike=128, global_poles=2048, other=4096, local=16, pedal={0: 256, 1: 256})
 FS = 48000
+SOURCE_LIMIT = 0.02                     # a table's bytes against its recording's, 16-bit stereo
+
+
+def source_bytes(seconds):
+    return seconds * FS * 2 * 2
 
 
 def main():
@@ -106,6 +116,61 @@ def main():
                 fails.append(f"STRK: KEYS strike counts add to {sum(kcounts)}, the section says {cnt}")
             if max(kcounts) > BUDGET["strike"]:
                 fails.append(f"STRK: an anchor holds {max(kcounts)} modes, above the {BUDGET['strike']} limit")
+        if t == "RELS" and cnt > 0:
+            try:
+                r = B.decode_rels(sec[t])                   # raises unless the length is exactly its records
+            except (ValueError, struct.error) as e:
+                fails.append(f"RELS: {e}")
+                continue
+            atoms = [len(k["atoms"]) for k in r["keys"]]
+            local = [len(k["local"]) for k in r["keys"]]
+            print(f"  RELS: {cnt} keys from {r['first_key']}, first undamped {r['first_undamped']}, damper "
+                  f"{min(k['damp_lo'] for k in r['keys'][:r['first_undamped'] - r['first_key']]):.1f}"
+                  f"-{max(k['damp_lo'] for k in r['keys']):.1f} /s; release atoms per key max {max(atoms)} "
+                  f"(total {sum(atoms)}), local modes per key max {max(local)}")
+            if cnt > 128 or max(atoms) > BUDGET["strings"] or max(local) > BUDGET["local"]:
+                fails.append(f"RELS: a key holds more than {BUDGET['strings']} atoms or {BUDGET['local']} local modes")
+            worst = (0.0, None)
+            for i, k in enumerate(r["keys"]):
+                key = r["first_key"] + i
+                kb = B.RELS_KEY_RECORD + len(k["atoms"]) * B.RELS_ATOM_RECORD + len(k["local"]) * B.RELS_LOCAL_RECORD
+                if not k["atoms"] and not k["local"]:
+                    continue
+                if k["source_ms"] <= 0:
+                    fails.append(f"RELS key {key}: {kb} bytes of release noise name no source recording length")
+                    continue
+                ratio = kb / source_bytes(k["source_ms"] / 1000.0)
+                worst = max(worst, (ratio, (key, kb, k["source_ms"])))
+                if ratio > SOURCE_LIMIT:
+                    fails.append(f"RELS key {key}: its table is {kb} bytes, {ratio:.2%} of its {k['source_ms']} ms "
+                                 f"recording's {int(source_bytes(k['source_ms'] / 1000.0))} (limit 2 %)")
+            if worst[1] is not None:
+                key, kb, ms = worst[1]
+                print(f"  RELS: largest share of a source: key {key}, {kb} bytes against its {ms} ms release "
+                      f"recording's {int(source_bytes(ms / 1000.0))} (16-bit stereo): {worst[0]:.2%} (limit 2 %)")
+        if t == "PEDL" and cnt > 0:
+            try:
+                pd = B.decode_pedl(sec[t])
+            except (ValueError, struct.error) as e:
+                fails.append(f"PEDL: {e}")
+                continue
+            sizes = [(tb["kind"], len(tb["modes"])) for tb in pd["tables"]]
+            if cnt > 8 or any(n > BUDGET["pedal"][k] for k, n in sizes if k in BUDGET["pedal"]) \
+                    or any(k not in BUDGET["pedal"] for k, _n in sizes):
+                fails.append("PEDL: a table exceeds its mode budget (256) or has an unknown kind")
+            for i, tb in enumerate(pd["tables"]):
+                tbytes = B.PEDL_TABLE_RECORD + len(tb["modes"]) * B.RELS_LOCAL_RECORD
+                name = "pedal" + ("D" if tb["kind"] == 0 else "U") + str(tb["variant"])
+                if tb["seconds"] <= 0:
+                    print(f"  PEDL {name}: {len(tb['modes'])} modes, {tbytes} bytes, no source length")
+                    if tb["modes"]:
+                        fails.append(f"PEDL table {i} ({name}): {tbytes} bytes name no source recording length")
+                    continue
+                ratio = tbytes / source_bytes(tb["seconds"])
+                print(f"  PEDL {name}: {len(tb['modes'])} modes, {tbytes} bytes against its {tb['seconds']:.3f} s "
+                      f"recording's {int(source_bytes(tb['seconds']))}: {ratio:.2%} (limit 2 %)")
+                if ratio > SOURCE_LIMIT:
+                    fails.append(f"PEDL table {i} ({name}): {ratio:.2%} of its recording's bytes (limit 2 %)")
     # META: source seconds
     m = sec["META"]
     nc = struct.unpack_from("<I", m, 0)[0]
