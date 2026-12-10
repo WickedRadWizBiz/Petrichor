@@ -130,6 +130,10 @@ DEFAULTS = dict(
     gain_hiss=True,         # band gains: the objective compares model + the recording's measured stationary hiss
                             # (room.hiss_levels; not rendered) with the recording, in every gated cell
     hiss_margin_db=6.0,
+    gain_excess=True,       # B6 r2: band gains also see the cells the gate does not score: where the model (+ hiss)
+                            # rises above the gate's own visibility threshold (50 dB under the recording's frame
+                            # maximum, 10 dB over the band floor) and above the recording, the excess counts (one-sided,
+                            # weighted like a gated cell of its window); a band nothing constrains keeps gain 1
     min_decay=0.05,         # 1/s: bounds of a pole's decay
     max_decay=2000.0,
 )
@@ -679,11 +683,20 @@ def room_and_cap(poles, notes, samples, models, opts, info, jobs, log):
     return take(poles, order)
 
 
-def run(notes, samples, model_dir, opts, jobs=4, log=print):
-    """The whole class G analysis over `notes` (normally all 30 anchors). Returns (poles, per-anchor results, info)."""
+def run(notes, samples, model_dir, opts, jobs=4, log=print, poles_cache=None):
+    """The whole class G analysis over `notes` (normally all 30 anchors). Returns (poles, per-anchor results, info).
+    poles_cache: an npz path; when it exists the pole set (steps 1-4) is read from it, else it is written there
+    (build_model keys the file by the code and options the pole selection depends on)."""
     import time
     t0 = time.time()
     info = {}
+    if poles_cache and os.path.exists(poles_cache):
+        import json
+        z = np.load(poles_cache, allow_pickle=False)
+        poles = {k: z[k] for k in ("decay", "freq", "band", "origin")}
+        info = json.loads(str(z["info"]))
+        log(f"pole set from {poles_cache}: {len(poles['freq'])} poles ({int(counted(poles, opts).sum())} counted)")
+        return final_amplitudes(notes, samples, model_dir, opts, poles, info, jobs, log, t0)
     # 1. pooled covariances (ESPRIT layers): over every anchor, and per register (opts["registers"]: key bounds)
     bounds = list(opts.get("registers", ()))
     groups = len(bounds) + 1 if bounds else 0
@@ -766,7 +779,18 @@ def run(notes, samples, model_dir, opts, jobs=4, log=print):
         keep[drop] = False
         poles = take(poles, np.nonzero(keep)[0])
     info["seeds_kept"] = int(((poles["origin"] == 1) & counted(poles, opts)).sum())
-    # 5. final amplitudes on every layer
+    if poles_cache:
+        import json
+        os.makedirs(os.path.dirname(poles_cache), exist_ok=True)
+        tmp = poles_cache + ".tmp.npz"
+        np.savez_compressed(tmp, info=np.array(json.dumps(info)), **poles)
+        os.replace(tmp, poles_cache)
+    return final_amplitudes(notes, samples, model_dir, opts, poles, info, jobs, log, t0)
+
+
+def final_amplitudes(notes, samples, model_dir, opts, poles, info, jobs, log, t0):
+    """Step 5: final amplitudes and band gains of every anchor on the pole set."""
+    import time
     results = {}
     with _pool(jobs) as pool:
         for note, res in pool.imap_unordered(job_final, [(n, samples, model_dir, opts, poles) for n in notes]):
@@ -834,9 +858,11 @@ def finalize(poles, results, models, opts, form="rank1"):
             return np.stack([floor_amplitudes(lv[ch], ff) * np.exp(1j * ph[ch]) for ch in range(2)])
         ffree, frank = floor_amp(r["floor_free"]), floor_amp(r["floor_rank1"])
         amp = np.concatenate([Afree, np.broadcast_to(ffree[None], (mdl.LAYERS, 2, len(ff)))], axis=2)[:, :, order]
+        amp_ls = np.concatenate([A, np.zeros((mdl.LAYERS, 2, len(ff)), complex)], axis=2)[:, :, order]
         ref = np.concatenate([A[ri], frank], axis=1)[:, order]
-        # the rank-1 form's reference row replaces the free table's reference layer only in amp_ref
-        out[note] = dict(amp=amp, amp_ref=ref, gain_db=gr_db,
+        # the rank-1 form's reference row replaces the free table's reference layer only in amp_ref; amp_ls (analysis
+        # only, not in the blob) keeps the plain LS amplitudes so the joint stage refits gains on them (no compounding)
+        out[note] = dict(amp=amp, amp_ls=amp_ls, amp_ref=ref, gain_db=gr_db,
                          floor_db=np.where(r["floor_rank1"] > 0, 10 * np.log10(np.maximum(r["floor_rank1"], 1e-30)), -300.0),
                          err_free=np.asarray(r["err_free"]), err_rank1=np.asarray(r["err_rank1"]),
                          rel_err=np.asarray(r["rel_err"]))
@@ -890,6 +916,7 @@ class GateFrames:
         self.n = n
         pre = int(0.003 * FS)
         self.R, self.mask, self.wt, self.recs, self.offs = [], [], [], [], []
+        self.T, self.wx = [], []                                                # excess term (gain_excess)
         self.ZS = []
         s = km.strings
         hiss = None
@@ -909,7 +936,7 @@ class GateFrames:
             y = mdl.synth(s["freq"], s["decay"], s["amp"][l - 1], n, t_start=d, t0=off - d)
             if strike:                                                          # class K in the fixed part (B6)
                 y = y + mdl.render_strike(km, rio.layer_centre_velocity(l), n, off - d)
-            Rl, Ml, Wl, ZSl = [], [], [], []
+            Rl, Ml, Wl, ZSl, Tl, WXl = [], [], [], [], [], []
             for ch in range(2):
                 _, F = gate_band_levels(full[:, ch])
                 gfloor = np.percentile(F, 5, axis=1)
@@ -920,14 +947,22 @@ class GateFrames:
                     h = hiss[l - 1, ch]
                     m &= R >= np.where(np.isfinite(h), h, -1e9)[:, None] + opts["hiss_margin_db"]
                 w = np.zeros(R.shape)
+                wx = np.zeros(R.shape)
+                gate_m = (R > R.max(axis=0, keepdims=True) - 50) & (R > gfloor[:, None] + 10)
                 wins = ((0.0, opts["gain_t0"]),) if opts.get("gain_attack", False) else ()
                 for t0, t1 in wins + ((opts["gain_t0"], 1.0), (1.0, 1e9)):
                     sel = (t >= t0) & (t < t1)
                     cnt = (m[:, sel]).sum()
                     if cnt:
                         w[:, sel] = m[:, sel] / cnt
+                    if opts.get("gain_excess", False):
+                        # cells the gate does not score, weighted as one gated cell of the window (at least one per
+                        # frame when the window has none)
+                        wx[:, sel] = (~gate_m[:, sel]) / max(int(cnt), int(sel.sum()))
+                # the level the model must not exceed in an unscored cell: the recording, or the gate's threshold
+                T = np.maximum(R, np.maximum(R.max(axis=0, keepdims=True) - 50, gfloor[:, None] + 10))
                 _, zs = _stft_bands(y[:, ch])
-                Rl.append(R), Ml.append(m), Wl.append(w), ZSl.append(zs)
+                Rl.append(R), Ml.append(m), Wl.append(w), ZSl.append(zs), Tl.append(T), WXl.append(wx)
             self.t = t
             if hiss is not None and opts.get("gain_hiss", False):
                 h = hiss[l - 1]
@@ -935,6 +970,7 @@ class GateFrames:
             else:
                 self.H.append(np.zeros((2, NB)))
             self.R.append(Rl), self.mask.append(Ml), self.wt.append(Wl), self.ZS.append(ZSl)
+            self.T.append(Tl), self.wx.append(WXl)
             self.offs.append(off)
         self.onset = np.asarray(km.onset)
 
@@ -972,10 +1008,21 @@ class GateFrames:
         return out
 
 
-def _objective(P0, P1, P2, F, R, w, g):
-    """sum w |10 log10(P0 + g P1 + g^2 P2 + F) - R| for every gain in g (G,) -> (G,)."""
+def _objective(P0, P1, P2, F, R, w, g, T=None, wx=None):
+    """sum w |10 log10(P0 + g P1 + g^2 P2 + F) - R| for every gain in g (G,) -> (G,); with T and wx also
+    sum wx max(0, 10 log10(...) - T) (the excess in the cells the gate does not score)."""
     P = P0[None] + g[:, None] * P1[None] + (g ** 2)[:, None] * P2[None] + F
-    return np.sum(w[None] * np.abs(10 * np.log10(np.maximum(P, 1e-14)) - R[None]), axis=-1)
+    M = 10 * np.log10(np.maximum(P, 1e-14))
+    out = np.sum(w[None] * np.abs(M - R[None]), axis=-1)
+    if T is not None and wx is not None and wx.any():
+        out = out + np.sum(wx[None] * np.maximum(M - T[None], 0.0), axis=-1)
+    return out
+
+
+def _pick(obj, grid_db):
+    """Index of the best gain; ties (a flat objective: nothing constrains the band) go to the gain nearest 0 dB."""
+    best = np.flatnonzero(obj <= obj.min() + 1e-12 * max(1.0, abs(obj.min())))
+    return int(best[np.argmin(np.abs(grid_db[best]))])
 
 
 def fit_gate_gains(gf, terms, floor_init, opts):
@@ -987,18 +1034,20 @@ def fit_gate_gains(gf, terms, floor_init, opts):
     gains = np.ones((L, NB))
     F = np.array(floor_init, float)                                            # (2, NB) linear power
     fgrid = 10 ** (np.arange(-12.0, 12.01, 0.5) / 10)
+    excess = opts.get("gain_excess", False) and bool(getattr(gf, "wx", None))
     for _ in range(opts["gain_iterations"]):
         for li in range(L):
             for b in range(NB):
-                if not any(gf.wt[li][ch][b].any() for ch in range(2)):
+                if not excess and not any(gf.wt[li][ch][b].any() for ch in range(2)):
                     gains[li, b] = np.nan
                     continue
                 obj = np.zeros(len(g_lin))
                 for ch in range(2):
                     P0, P1, P2 = terms[li][ch]
                     obj += _objective(P0[b], P1[b], P2[b], F[ch, b] + gf.H[li][ch, b], gf.R[li][ch][b],
-                                      gf.wt[li][ch][b], g_lin)
-                gains[li, b] = g_lin[int(np.argmin(obj))]
+                                      gf.wt[li][ch][b], g_lin,
+                                      gf.T[li][ch][b] if excess else None, gf.wx[li][ch][b] if excess else None)
+                gains[li, b] = g_lin[_pick(obj, GAIN_GRID_DB)] if excess else g_lin[int(np.argmin(obj))]
         for ch in range(2):
             for b in range(NB):
                 if F[ch, b] <= 0:
@@ -1042,15 +1091,31 @@ def joint_gains(samples, note, km, glob, opts):
         gdb = _fill_gains(gains, level, int(glob["ref_layer"]) - 1)
         return dict(gain_db=gdb), (e0, gate_error(gf, terms, 10 ** (gdb / 20), F0))
     amp = np.array(km.body["amp"])
-    terms = [gf.body_terms(li, poles, amp[l - 1][:, sel]) for li, l in enumerate(layers)]
-    e0 = gate_error(gf, terms, np.ones((len(layers), NB)), F0)
+    pb = np.asarray(glob["band"]).astype(int)
+    if "amp_ls" in km.body:
+        # B6 r2: the gains are refitted on the plain LS amplitudes (absolute, bounded by the gain grid), not multiplied
+        # onto the previous pass's (the compounding put up to +40 dB into bands the gate does not score)
+        base = np.asarray(km.body["amp_ls"])
+        terms = [gf.body_terms(li, poles, base[l - 1][:, sel]) for li, l in enumerate(layers)]
+        cur = np.ones((len(layers), NB))
+        for li, l in enumerate(layers):
+            for b in range(NB):
+                i = np.nonzero(sel & (pb == b) & (np.abs(base[l - 1]).max(axis=0) > 0))[0]
+                if len(i):
+                    j = i[np.argmax(np.abs(base[l - 1][:, i]).max(axis=0))]
+                    ch = int(np.argmax(np.abs(base[l - 1][:, j])))
+                    cur[li, b] = abs(amp[l - 1][ch, j]) / abs(base[l - 1][ch, j])
+        e0 = gate_error(gf, terms, cur, F0)
+    else:
+        base = amp
+        terms = [gf.body_terms(li, poles, amp[l - 1][:, sel]) for li, l in enumerate(layers)]
+        e0 = gate_error(gf, terms, np.ones((len(layers), NB)), F0)
     gains, _ = fit_gate_gains(gf, terms, F0, opts)
     gains = np.where(np.isfinite(gains), gains, 1.0)                           # no gated cell: unchanged
     e1 = gate_error(gf, terms, gains, F0)
-    pb = np.asarray(glob["band"]).astype(int)
     for li, l in enumerate(layers):
         g = np.where(sel, gains[li][np.clip(pb, 0, NB - 1)], 1.0)
-        amp[l - 1] = amp[l - 1] * g[None, :]
+        amp[l - 1] = base[l - 1] * g[None, :]
     return dict(amp=amp), (e0, e1)
 
 
@@ -1062,5 +1127,8 @@ def gate_error(gf, terms, gains, F):
             P0, P1, P2 = terms[li][ch]
             g = np.nan_to_num(gains[li], nan=1.0)[:, None]
             P = P0 + g * P1 + g * g * P2 + (F[ch] + gf.H[li][ch])[:, None]
-            tot += float(np.sum(gf.wt[li][ch] * np.abs(10 * np.log10(np.maximum(P, 1e-14)) - gf.R[li][ch])))
+            M = 10 * np.log10(np.maximum(P, 1e-14))
+            tot += float(np.sum(gf.wt[li][ch] * np.abs(M - gf.R[li][ch])))
+            if getattr(gf, "wx", None):
+                tot += float(np.sum(gf.wx[li][ch] * np.maximum(M - gf.T[li][ch], 0.0)))
     return tot / max(1, 2 * len(gf.layers))
