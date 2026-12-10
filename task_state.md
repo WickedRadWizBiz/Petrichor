@@ -33,5 +33,9 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   -> P1 planner (Haiku 5.5) writes plans/u1-round2.md, then builder round 2 at the same tier (fewer blockers).
 - Committed 05f4325 (audit, research round 1, compare tool, --note render, UI round 1) per the stop hook.
 
+- R1 round 2: pass (minors only: undamped strings near F#6 per region.txt ampeg_release; re-measure with sympathetic combs on;
+  small quote/number fixes). Done; minors handed to the planner as notes. Literature gaps (JNDs, stereo, piano noise model)
+  remain because the session network blocks arxiv/doi/pubmed/aes/dafx — environment limit, not re-run.
+
 ## Next action
 - R1 round 2 after the P2 scope; U1 verdict; prototype numbers; then P4 plan (Fable).
