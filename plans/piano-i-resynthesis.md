@@ -161,6 +161,47 @@ each mode stores its delay. Treble keys have few string modes, so their unused s
   harm* (fits per file, applied by the SFZ's velocity split at 45). For Piano I the combs' pedal-up share becomes 0:
   that bloom is already in the measured body, and keeping it would count it twice.
 
+[director, B11 round 2] The last bullet misread the data: the SFZ plays harm* (Data/str_res.txt, master_label "Release
+string resonances", `trigger=release`, harmL from velocity 45, harmS below) at note release. They are the release
+string resonance, not a pedal-down resonance. The residual damper stage and the undamped strings' sympathetic tail that
+they call for become item B18 (after B11's merge); R3 is information only until then.
+
+[builder B11] As built (rounds 1 and 2).
+- Dampers: two added rates per key (string modes below / above 1 kHz) measured from harmL/S: each partial's first
+  20 dB of fall minus its own decay, a weighted median per key, smoothed over the 3-key zones (5.4-12.5 /s below
+  1 kHz, 2.5-9.3 /s above, A0 to F6). The first undamped key is 90 (F#6), from the data: rel70 (key 90) rings at its
+  own fundamental before its noise begins, which no lower key's does; that line stands 9-24 dB over its neighbours'
+  in the tails of keys 90-94 (89 and below: within 5 dB); the harm recordings stop at 88. Check R4 passes.
+- Release noise: per key at most N_GLOBAL atoms on the G poles (a start on the 256-sample grid; from 500 Hz up an
+  optional extra decay of 25 or 60 /s) plus 16 local modes, fitted on the gate's band energies (bandfit.py). An atom
+  with an extra decay is its own pool mode at the pole's frequency with decay pole + extra, an exact exponential; the
+  others join their pole's state at their start. (Round 1 applied the extra decay as a staircase on the shared pole
+  every 128 samples: amplitude modulation at 375 Hz, sidebands -30 to -39 dB under the atom's line; removed.)
+  The budget is the audit's 2 % rule per key: the table (16 + 12 atoms + 18 locals bytes) within 2 % of its rel<n>
+  recording as 16-bit stereo, so N_GLOBAL = 120 (102 for key 96, 105 for key 101, whose recordings are shorter);
+  RELS stores each key's source length in ms and audit_blob fails any table above 2 %. Level: the SFZ's rule
+  (volume -37 dB, amp_veltrack 82 against the notes' 73, rt_decay 2 dB/s of note age).
+- The release noise belongs to the key, not to the voice (PetrichorEngine::KeyRelease, armed at each strike with the
+  voice's BodyRelease and the engine's sample clock): a key whose note has gone idle or whose voice was stolen still
+  plays its noise at note-off (or at the pedal's lift), at the age since its strike. Round 1 lost it (key 105 V 60 held
+  3 s: silent).
+- Pedal: pedalD1/2 at 256 modes, pedalU1/2 capped by the same 2 % rule (148 and 118 modes for their 0.70 and 0.56 s);
+  the PEDL header stores each table's source seconds. The combs' pedal-up share for Piano I is 0 (as above).
+- Checks (compare_release.py; round 2 numbers in section 3, B11): R1 release noise, R2 pedal, R4 dampers (tests).
+- R3 diagnostics, the input for B18 (scripts in research/b18-harm/, renders to $B18_TMP): against harmL A0-A5, the
+  damped note (V 100, held 2 s) is 15.2 dB off, level-aligned (A0 16.3, A1 14.9, A2 17.8, A3 14.0, A4 14.5, A5 13.6;
+  round 2, after the merge with B17 and the B6 round-2 model: 15.3, A0 15.9, A1 14.7, A2 18.2, A3 13.8, A4 14.6, A5 14.7).
+  A residual damper stage (each mode falls at the damper's rate to -D dB, then keeps its own decay; r3_resid.py) reaches
+  11.5 dB at best (D = 35 dB). Scanning the unknown hold time and velocity (V 60/100/127, hold 0.15-2 s; r3_scan.py)
+  reaches 13.4 dB (A3) and 13.8 dB (A1). The cause (harm_vs_note.py, harm_spec.py, harm_env.py): at the damper's
+  landing the harm recordings' partial balance differs from the recorded held note's by 10-25 dB per partial (A1:
+  partial 6 the strongest, not 2; A4: partials 2 and 3 are 17 and 26 dB under f1), which no damper acting for 30 ms
+  produces; a long plateau follows, holding the undamped treble strings ringing in sympathy (A4's 4th partial, A6,
+  still at -3 dB after 1 s) and an undamped residual of the bass partials; the recordings' editing fade-out drags the
+  metric's 5th-percentile floor down, so hiss in the plateau is scored (r3_cells.py). The SFZ plays harmL from
+  velocity 45 at volume -4 dB, amp_veltrack 90-94 and rt_decay 6-9 dB/s per register group, harmS below 45 at 0 dB
+  (amp_veltrack 90-95, rt_decay 7), and harmV3 (amp_veltrack 96, rt_decay 2) in its own group.
+
 ### 2.7 Engine
 
 - `PianoHybrid` becomes `PianoModel` (Source/DSP/PianoModel.h/.cpp, Data/piano_model.bin). No `residual()`, no mu-law.
@@ -453,6 +494,20 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   12 keys; pedal noise against pedalD/U <= 3 dB; pedal-down resonance against harm* <= 3 dB over 6 keys. Tests: an
   undamped key (per the data) loses < 1 dB in the 100 ms after note-off compared with held; a damped key falls by
   >= 20 dB within its fitted time; no recorded-audio section in the blob (audit_blob).
+- [builder B11, round 2] Results (merged with febae81: B17 and the B6 round-2 model). R1 release noise 2.75 dB mean over
+  12 keys, worst 3.33 (key 45); round 1 was 1.85 / 2.13 at 512 atoms, the 2 % budget (120 atoms) costs 0.9 dB. R2 pedal
+  2.93 dB (D1 3.14, D2 2.99, U1 2.67, U2 2.91; round 1 3.30 at 96 up modes; 256 up modes would give U1 1.95, U2 1.87,
+  mean 2.49, but at 3.4 % / 4.3 % of their recordings). R3 information only (B18): 15.3 dB. R4 (tests): keys 33 / 60 /
+  84 fall 28.1 / 37.1 / 30.8 dB in their fitted time; key 96 loses 0.00 dB without its noise. Release level against
+  the SFZ's rel region (keys 21, 60, 96, 105 at V 60 / 124, held 0.5 / 3 s, the noise alone, first 200 ms): +0.14 to
+  +0.77 dB. Key 96's rise after its release in R4 (V 100 held 1 s: +15.5 dB in round 1, +11.6 now)
+  is right in the SFZ's terms plus a quiet note: the SFZ itself puts the rel noise 5.3 dB over C7v13 there (8.5 after
+  3 s), and Piano I's C7 note is 6.1 dB under C7v13 after 1 s (14 dB after 3 s; equal at 0.5 s), 5.3 + 6.1 = 11.4, a
+  note-decay gap for B6/B12, not B11. Key 105's
+  level_gain +6.75 dB is the median per-frame max-band difference: rel85's strongest band late on is a 62-79 Hz thump
+  the 120-atom fit under-fits (broadband RMS within 0.6 dB). Sidebands of the old staircase: gone (worst -71.4 dB at
+  key 96, -76.5 at key 60, against the blob's own atoms at +-375 / 750 Hz). audit_blob PASS, largest RELS share 1.99 %
+  (key 108), PEDL U1 2.00 %, U2 1.99 %. Storm check (k1v): 0.72 / 1.06 dB (main: 0.81 / 0.98).
 
 **B12 Off-anchor keys and velocity continuity.** Sonnet. Depends: B9.
 - Goal: verify 2.5; fix what the checks find.
