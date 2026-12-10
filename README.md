@@ -2,7 +2,7 @@
 
 Petrichor Piano is a modal piano played inside a storm. Each key is a string built from a bank of modal resonators: for Piano I, a real grand (the Salamander Grand Piano, a Yamaha C5) analysed partial by partial and resynthesised; for Piano II, a Rhodes-style tine. The storm is made of the same physics:
 
-- **Thunder is the hammer strike.** How hard you play sets how far away the lightning is. A fortissimo is one bright contact overhead; a pianissimo reaches the string muffled by the air, with the hammer's soft re-contacts. There is no separate thunder sound and nothing rolls through the note afterwards: you hear it through the string. Thunder Rumble and Rumble Decay are reserved for a rumble aftertouch on the hammer and do nothing yet.
+- **Thunder is the hammer strike, with a rumble aftertouch in the low strings.** How hard you play sets how far away the lightning is. A fortissimo is one bright contact overhead; a pianissimo reaches the string muffled by the air, with the hammer's soft re-contacts. Below middle C the thunder's rumble then keeps pressing on the string for a few seconds: a low-frequency force, heard only through the string's own low partials and kept well under the note (26 to 30 dB by default; Rumble, Rumble Decay). There is no separate thunder sound: you hear it all through the string.
 - **Wind** either blows beside the piano (*overlay*: roar and whistling wires) or *fuses* into the notes, bending each note's pitch and timbre the way gusts bend a whistle's pitch, with each key moving at its own Strouhal tempo.
 - **Rain** either falls beside the piano as a granular texture that listens to your playing and to the wind (*overlay*), or *fuses* into the sound: drops land on the ringing strings and the patter textures each note from inside.
 
@@ -21,7 +21,7 @@ Wind and Rain each have an **Overlay ↔ Fuse** slider. The blend is equal-power
 | **Wind** | The wind is its own sound beside the piano: a roar that follows dynamic pressure ($\propto U^2$) and three wires whistling at $f = St\,U/D$ (`wind_air`). The notes are untouched. | The wind lives inside the notes: each note's pitch follows the local wind like an Aeolian tone ($f \propto U$), gusts tilt its brightness and sweep a resonance through its partials (`wind_pitch`, `wind_timbre`). |
 | **Rain** | A texturiser-style layer beside the piano: Marshall-Palmer grains driven by the wind's gusts *and* by the piano: louder playing brings denser, louder drops whose tone leans toward the piano's (`rain_follow`). | A texture modulation inside the piano sound: drops land on the ringing strings and sound in the chord's own partials, a rain hiss excites the strings' modes, and the drop patter modulates the tone grain by grain. Silent when nothing is sounding. |
 | **Piano I ↔ II** | I: a real grand, resynthesised: the Salamander Yamaha C5's measured partials, decays, beats and hammer noise, with sympathetic string resonance | II: a Rhodes-style tine piano: harmonic partials with a round fundamental, a bell ping at the attack, pickup "bark" when struck hard, a soft tip and no crack |
-| **Thunder** | (no slider: always fused) | The strike is the lightning: velocity is distance, and the crack and the air absorption happen in the hammer-string contact. Thunder shapes only the strike (crack, re-contacts, absorption). |
+| **Thunder** | (no slider: always fused) | The strike is the lightning: velocity is distance, and the crack and the air absorption happen in the hammer-string contact. Below middle C the rumble then presses on the string as an aftertouch (Rumble, Rumble Decay), heard only through its own low partials. |
 
 ---
 
@@ -314,9 +314,21 @@ Absorption is applied **exactly, partial by partial**: every mode's drive is wei
 - **Sound:** in the tests ($x_\mathrm{max}$ = 1500 m, `air_absorption` 0.4, `crack_level` 1), the spectral centroid of the first 43 ms of C4 falls from about 2.8 kHz at $V$ = 127 to 0.47 kHz at $V$ = 80 and 0.44 kHz at $V$ = 30.
 - **The residual:** Piano I's measured attack noise is darkened the same way in the time domain, by two one-poles at `atmos::absorptionCascadeCutoff()`, the cutoff of an $N$-pole cascade matched to the Gaussian, $f_c = 1\ \mathrm{kHz}\sqrt{N/(2\alpha_{1k}x)}$ with $N$ = 2.
 
-#### Rumble aftertouch (reserved)
+#### Rumble aftertouch
 
-Thunder is only the strike: the crack, the re-contacts and the per-partial absorption above. An earlier "roll" (a moving low-pass, a few cents of pitch sag, a loudness makeup and a body-noise rumble below middle C) has been removed. `rumble_mix` and `rumble_decay` are kept, and are inert until the rumble aftertouch lands: a low-frequency force on the hammer that drives the string's own modes, kept subtle. `PianoVoice::thunderKeyWeight()` ($w(k) = \mathrm{clamp}((60-k)/39, 0, 1)^{1.5}$) and the swell generator (`PianoVoice::SwellTrain`) are kept for it. The tests check that renders are bit-identical whatever the two controls say and that the pitch never sags.
+$$
+f_r(t) = A\, m(t) \sum_g b_g \cos(W_g t + \phi_g), \qquad b_g = \bigl\lvert H_\mathrm{HP1}(W_g)\, H_\mathrm{LP2}(W_g) \bigr\rvert
+$$
+
+After the strike, below middle C, thunder's rumble keeps pressing on the string like an aftertouch on the hammer (`PianoVoice::startRumble()`, `renderRumble()`). There is still no separate sound: the force reaches the string through the hammer's own drives and is heard only through its modes.
+
+- **Spectrum:** thunder's rumble, a 20 Hz one-pole high-pass times a two-pole low-pass (Q 0.7) at $90 \cdot 2^{-d}$ Hz (90 Hz overhead, 45 Hz far away). A string answers a force only at its own modes, so the force is one tone per partial below 400 Hz (a cluster of modes closer than 4 Hz), at the partial's centre $W_g$, with the spectrum's amplitude $b_g$ there and a random phase $\phi_g$. White noise would put the same spectrum there, but leave a random amount in each partial (the level scattered by about 16 dB from strike to strike); the tones put it there deterministically (about ±2 dB). The phases come from the rumble's own generator, seeded by the voice seed, the strike count and the key, so no other random sequence moves.
+- **Swells:** $m(t) = \min(r(t), 1.2)$ with $r(t) = \sum_k a_k \frac{u}{\tau_k} e^{1 - u/\tau_k}$, $u = t - t_k$: 2 to 4 swells over $T = $ `rumble_decay` $\cdot\,(0.5 + 0.5d)$ (`PianoVoice::SwellTrain`; distant thunder rolls longer). The force stops when every swell is 8 widths past its start, or at the damper (note-off without the pedal); what it has put into the string then decays with it.
+- **Through the string only:** each mode receives $D f_r$ with the hammer's drive $D = d_\mathrm{II} + d_\mathrm{I}$ (Piano I's difference drive), so Piano I and II both take it. Only modes below 400 Hz within 40 dB of the most strongly driven one take part. By superposition they run as a small bank beside the main one (states from zero, on the main bank's poles and output coefficients, so wind pitch and the damper apply), which is added into the main states when the force ends: the extra CPU is only for those modes, only while the rumble lasts.
+- **Level, open loop:** at the strike the voice predicts, on a 25 ms grid, the rumble's output power per unit $A$ and the note's (the strike's mode states through the re-contact taps, plus the crack's expected power; coherent within a partial, so the beats count), and sets $A$ so that the largest ratio over 100 ms windows is
+  $$g = -38 + 24\,\mathrm{rumble\_mix} + 20\log_{10}(0.6 + 0.4d) + 20\log_{10}\rho(k)\ \ \mathrm{dB}, \qquad \rho(k) = 0.75 + 0.25\,w(k)$$
+  with $w(k) = \mathrm{clamp}((60-k)/39, 0, 1)^{1.5}$ (`PianoVoice::thunderKeyWeight()`) and $\rho = 0$ from middle C up (`rumbleKeyGain()`). The full $w$ would put A3's rumble some 60 dB under its note, so $\rho$ only leans toward A0 (−2.4 dB at A3). Mix 0.5 is 26 dB under the note for the most distant strike (30.4 dB overhead), mix 1 is 14 dB (18.4 dB) under it, and mix 0 is exactly off. Nothing reads the string's live state.
+- **Measured** (default settings, weather off; rumble = render − render at mix 0, identical seeds): on A0, A1, A2 and A3 at $V$ = 40, 80 and 120 the rumble stays 27–33 dB under the note in every 100 ms window; mix 1 is 12.0 dB above mix 0.5 and still at least 14.9 dB under the note; all of its energy lies within 3 % of the string's modes; third-octave levels above 300 Hz move by less than 0.3 dB; the pitch is unchanged. From middle C up, and everywhere at mix 0, renders are bit-identical whatever the two controls say. The strike's level prediction costs up to about 0.3 ms at A0.
 
 ### The piano (beyond the spec)
 
@@ -425,7 +437,7 @@ A harder strike compresses the felt for less time, so it sounds brighter. The pu
 |------|----------------|
 | Hammer = lightning impulse $\delta(t)$ | The hammer *is* the lightning: a gamma felt pulse plus the crack $A e^{-t/\tau} n(t)$, convolved with soft re-contacts, drives the string; only the strike's own noise (measured for I) is heard directly |
 | Transient through a distance-dependent low-pass | Exact $e^{-\alpha(f_n) x}$ weighting of every partial's excitation |
-| Multi-tap delay or convolution $h(t)$; decay and wet mix vs. velocity | In the contact: up to 5 soft re-contacts for distant strikes. The rumble aftertouch that will follow it is reserved (inert for now) |
+| Multi-tap delay or convolution $h(t)$; decay and wet mix vs. velocity | In the contact: up to 5 soft re-contacts for distant strikes; then, below middle C, the rumble aftertouch, a low-frequency force on the string for `rumble_decay` × (0.5 + 0.5d) s, heard through its modes |
 | fBm spatial gust field | Temporal −5/3 noise (fBm with H = 1/3), with independent realisations per voice and per tap instead of a spatial field |
 | Kolmogorov −5/3 LFO | Pole/zero cascade, time-warped so the Strouhal corner moves without changing the spectrum's shape |
 | Strouhal LFO from the note | $L = c/f_0$ (the note's wavelength); $U$ is the instantaneous gusting speed |
@@ -475,8 +487,8 @@ All 27 parameters are defined in `Source/Plugin/Parameters.h`, which is the sing
 | `storm_distance` | Storm Distance | 50 – 4000 m | 600 | 800 | $x_\mathrm{max}$: the distance of a velocity-1 strike. Velocity 127 is always overhead. |
 | `crack_level` | Crack | 0 – 1 | 0.3 | | The strike's edge: amplitude $A$ of the crack in the hammer's force (heard through the string), the hammer's re-contacts ($\mu = 0.67\,d \cdot$ value) and II's soundboard knock. |
 | `air_absorption` | Air Absorption | 0 – 1 | 0.35 | | Fraction $a$ of the strike distance applied to every partial's excitation as $e^{-\alpha(f_n)xa}$. |
-| `rumble_mix` | Rumble | 0 – 1 | 0.5 | | Level of the rumble aftertouch on the hammer. Reserved: inert until it lands. |
-| `rumble_decay` | Rumble Decay | 0.5 – 12 s | 3.5 | 4.0 | How long the rumble aftertouch lasts. Reserved: inert until it lands. The plug-in reports a tail of 30 s plus this value. |
+| `rumble_mix` | Rumble | 0 – 1 | 0.5 | | Level of the rumble aftertouch below middle C: −38 + 24 × value + 20 log₁₀(0.6 + 0.4 d) dB under the note (−26 to −30 dB at 0.5, −14 to −18 dB at 1, 0 = off), heard only through the string's low partials. |
+| `rumble_decay` | Rumble Decay | 0.5 – 12 s | 3.5 | 4.0 | Time scale $T$ of the rumble aftertouch's 2–4 swells, × (0.5 + 0.5 d): distant strikes roll longer. The plug-in reports a tail of 30 s plus this value. |
 | `wind_speed` | Wind Speed | 0 – 30 m/s | 8.0 | 8.0 | Mean wind $\bar U$, which glides with a 0.35 s time constant. |
 | `turbulence` | Turbulence | 0 – 1 | 0.35 | | Turbulence intensity $I = \sigma_u/\bar U = 0.6 \times$ value. |
 | `gust_length` | Gust Length | 2 – 100 m | 12 | 15 | Integral length scale $L_u$. The gust corner is $\bar U/(8.41 L_u)$, so longer means slower gusts. |
@@ -565,7 +577,7 @@ The test suite (`Tests/EngineTests.cpp`) has no framework dependency. It runs 66
 - the Kolmogorov slope and variance,
 - A4 pitch and C2's measured, stretched partials,
 - the velocity → distance → brightness chain,
-- thunder is only the strike: the rumble controls are inert (bit-identical renders on keys A0 to C5) and the pitch never sags,
+- thunder's strike never sags the pitch, and its rumble aftertouch stays 20–36 dB under the note on A0 to A3, lies on the string's own modes, leaves the bands above 300 Hz alone, is 6–16 dB louder at mix 1, stays finite at the extremes and changes nothing from middle C up (bit-identical renders),
 - Piano I against the recording: partial levels, the double decay, the strike's noise between the partials,
 - a treble LFO faster than the bass,
 - gust-coupled rain density and brightness,
