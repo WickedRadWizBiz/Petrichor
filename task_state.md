@@ -54,5 +54,14 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   0.5 / 3.5 / 12 on keys 21-72; pitch independent of rumble, no sag). Calibrate unchanged (builder's before/after).
   Note: the builder ran git stash/pop mid-run; B1's files survived (checked).
 
+- B1 round 1 (Sonnet 5.5 medium): done. Director verified: the refactored gate's output is byte-identical to the
+  pre-refactor gate (cmp, resonance 0.5, build-baseline); score_all on the 8 gate keys reproduces the gate means exactly.
+  Numbers: gate res 0 = 15.91 / 7.10 / 4.7 (audit reproduced); res 0.5 = 15.66 / 7.13 / 4.7; score_all 30x4 = 22.1 /
+  7.9 / 6.9; floor 1 (recording noise) 0.21 / 0.04 dB; floor 2 (ideal noise model) 5.00 / 8.59 dB -> Fact 1 holds.
+  The gate runs in about 10 s.
+- Critic policy for the analysis items (director decision): B3-B6 checks are scripted (Python gate, final authority);
+  one Sonnet 5.5 high critic reviews the analysis code after B6 (correctness, "no recorded audio" rule) instead of a
+  model judge each round; the Opus 5.5 high second opinion runs at B16.
+
 ## Next action
-- B1 still running; then B3 (Opus 5.5 high).
+- B3 (Opus 5.5 high): strings analysis A0-D#5 and the reference renderer.

@@ -7,7 +7,8 @@ compare_to_recordings.py), on the gate's 8 keys x layers 4, 8, 12, 16, with no r
 
 Floor 1 ("floor noise"): recording versus the same recording plus an independent Gaussian noise whose
 third-octave band levels match the recording's own noise floor (per channel, the 5th-percentile band levels the
-gate uses; the noise is scaled per band so its own 5th-percentile band level equals that floor). This is the
+gate uses; the noise is scaled per band so its own median band level equals that floor: a Gaussian noise's 5th percentile
+sits several dB under its typical level, which would make the added noise too loud). This is the
 disagreement the gate would show for a perfect model of the piano, because the recording's room noise is a
 different realisation.
 
@@ -56,13 +57,15 @@ def shape_noise(white, gains_db):
 
 
 def floor_noise(rng, n, floor_db):
-    """Noise whose 5th-percentile band levels (gate definition) equal floor_db (one value per band)."""
+    """Noise whose median band levels (gate band_levels units) equal floor_db (one value per band): the recording's floor is
+    a slowly varying room-noise level, whereas the 5th percentile of a Gaussian noise sits well below its typical level."""
     white = rng.standard_normal(n)
-    gains = np.zeros(len(floor_db))
-    for _ in range(3):
+    empty = floor_db <= -139  # bands with no STFT bin in them (the gate's 1e-14 clip): no noise there, so none leaks into a neighbour
+    gains = np.where(empty, -300.0, 0.0)
+    for _ in range(4):
         x = shape_noise(white, gains)
         _, F = gate.band_levels(x)
-        gains += floor_db - np.percentile(F, 5, axis=1)
+        gains = np.where(empty, -300.0, gains + floor_db - np.median(F, axis=1))
     return shape_noise(white, gains)
 
 
