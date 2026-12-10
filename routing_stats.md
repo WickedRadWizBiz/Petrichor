@@ -16,3 +16,4 @@
 | B9 engine body (G) + strike pool (K) | code, large, script | Opus 5.5 high | Opus 5.5 high | 1 | director clean-built and re-ran null, tests, gate, correlation, web; found and fixed the gate render offset |
 | B17 storm fuse: character, not level | code, large, script | Opus 5.5 high | Opus 5.5 high | 2 | director independent K1 harness caught the mono-sum miss; round 2 fixed it at the cause |
 | B6 round 2 strike onset + G junk | code, large, script | Opus 5.5 high | Opus 5.5 high | 2 | director ran blob, null, engine gate; A7 carried |
+| Critic: analysis code review | review, large, read-only | Sonnet 5.5 high | Sonnet 5.5 high | 1 | found soft-layer blow-ups the gate cannot see; director confirmed in the engine |

@@ -256,6 +256,12 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   keep the storm check.
 - Started: Sonnet 5.5 high critic on the analysis code (read-only); B12 (Sonnet 5.5 medium, own worktree from febae81).
 
+- Critic (Sonnet 5.5 high, read-only) on the analysis code: 7 findings (plan item B19). Director confirmed the worst
+  in the engine: soft A1 v1-v26 ~20 dB louder than v30 (peaks clip), A7 v14-v26 and v102-v112 8-20 dB hot, F#6 v14
+  +10 dB; present since the round-1 model (web build versions 2-4), not in the old engine. Gate scores layers
+  4/8/12/16 only, so it never saw them. B19 (Opus 5.5 high, own worktree from ea2b126) started; B12 told to leave the
+  velocity blend rule to B19 and add an all-anchor velocity scan script.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
