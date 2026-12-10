@@ -3,25 +3,36 @@ Class S (string partials) analysis for one anchor key, plan section 2.2.
 
     from resynth import io, strings
     audio = io.load_key(io.DEFAULT_SAMPLES, "C4")
-    res = strings.analyse(audio)          # dict of arrays, see model.StringModes
+    res = strings.analyse(audio)                     # per-partial fits
+    modes, onsets, info = strings.assemble(res, audio, budget=320)   # -> model.KeyModel.strings, .onset
 
 Steps per anchor:
  1. Partial frequencies from the loud layers' (v10-v16, both channels) long-window spectrum, guided by
-    f_n = n f0 sqrt(1 + B n^2) with (f0, B) refitted on the peaks found.
- 2. Tracks: each partial is extracted by frequency-domain band selection (raised-cosine edges) and decimated, half
-    bandwidth h = min(0.45 x spacing, max(40 Hz, 6 x estimated decay rate)). The same band operator is applied to each
-    candidate mode in closed form (the DFT of a truncated damped exponential), so amplitudes are fitted against the
-    exact band-limited image of a mode: no bias from the band edges, the onset smear or the record end.
- 3. Poles: ESPRIT on the stacked tracks of layers v6-v16 x 2 channels (each RMS-normalised), in two segments, early
-    [20 ms, T_a] and late [T_a, T_floor] (T_floor: the track is still 6 dB above its floor); a further component is kept
-    only if it cuts the weighted error by 30 %. The late segment supplies the slow poles.
- 4. Amplitudes: per layer and channel, weighted least squares with w(t) = 1 / (envelope(t) + floor) over the frames above
-    floor + 6 dB (relative-error weighting, so the loud start does not dominate).
- 5. Refinement: variable projection (poles nonlinear and shared over the 32 tracks, amplitudes linear inside), scipy
-    least_squares, bounds 0.02-400 1/s and the band; then backward elimination of components that do not pay.
- 6. Pruning to the key's budget (default 320) by the weighted-energy cost of removing each mode.
+    f_n = n f0 sqrt(1 + B n^2) with (f0, B) refitted on the peaks found (10 dB above the local median).
+ 2. Tracks: each partial is extracted by frequency-domain band selection (flat to 65 % of h, raised-cosine edges) and
+    decimated; half bandwidth h = min(0.45 x distance to the nearer neighbour, max(40 Hz, 6 x decay rate estimated over
+    the first 0.5 s)). The same band operator is applied to every candidate mode in closed form (the DFT of a truncated
+    damped exponential, and its derivative), so modes are fitted against their exact band-limited image: no bias from
+    the band edges, the onset smear or the record end.
+ 3. Frames and weights: a frame is used when the track's 0.2 s moving average is 6 dB above the track's floor (the
+    smallest 15 %-window median; 20 dB lower if the track still decays at the record end). Weight 1 / (envelope + w0),
+    envelope = 0.2 s running max then mean, w0 = max(floor, layer peak - 75 dB): relative-error weighting (each frame
+    counts in proportion to its error in dB), saturating 75 dB under the note so a fast partial's deep tail cannot
+    outweigh the part that is heard.
+ 4. Poles: ESPRIT on the stacked tracks of layers v6-v16 x 2 channels (each RMS-normalised), in two segments, early
+    [20 ms, T_a] and late [T_a, T_floor], T_a = T_floor / 4 within 0.4-2.5 s; in each, a further component (up to 4,
+    or 6 for partials 1-8) is kept only if it cuts that segment's weighted error by 30 %. Late poles, plus early poles
+    not already among them, are merged.
+ 5. Refinement: variable projection (poles nonlinear and shared over the 32 tracks, amplitudes linear inside, Kaufman's
+    analytic Jacobian), scipy least_squares, bounds 0.02-400 1/s and +-h; then backward elimination of a component only
+    if removing it costs < 3 % both over all frames and over the early segment (a strong short-lived prompt component
+    is never traded for the tail's many frames). Amplitudes: weighted least squares per layer and channel; a track
+    too short to count gets its amplitude from its first 0.25 s, so every layer has a finite level to interpolate.
+ 6. Pruning to the key's budget (default 320) by the larger relative cost of removing each mode, times the square root
+    of its partial's level re the strongest; the pruned partials' amplitudes are re-solved.
+ 7. Layer onsets in the common frame (io.align_onsets); amplitudes moved there; modes ordered by lifetime at v10.
 
-All randomness-free; results are deterministic for the same inputs.
+Deterministic: no random numbers (run with single-threaded BLAS for bit-identical results, as build_model.py does).
 """
 
 import math
@@ -47,6 +58,7 @@ DEFAULTS = dict(
     gain_rule=0.7,         # keep a further component only if the error falls below 0.7 x
     elim_rule=0.03,        # backward elimination: drop a component whose removal costs < 3 %
     budget=320,
+    dyn_db=75.0,           # relative weighting saturates this far below the layer's peak (track units)
     ridge=1e-7,
     max_nfev=60,
 )
@@ -174,15 +186,24 @@ class Band:
         spec[self.idx] = seg * (self.w if X.ndim == 1 else self.w[:, None])
         return sfft.ifft(spec, axis=0) * (self.M / self.N)
 
-    def basis(self, s, f):
-        """Tracks of the analytic modes z^n (n = 0 .. NT-1), z = exp((-s + j 2 pi f) / FS): (M, K)."""
-        lam = (-np.asarray(s, float) + 2j * np.pi * np.asarray(f, float)) / FS
-        z = np.exp(lam)
-        zN = np.exp(lam * self.NT)
-        Xk = (1.0 - zN[None, :] * self.EN[:, None]) / (1.0 - z[None, :] * self.E[:, None])
-        spec = np.zeros((self.M, len(z)), complex)
-        spec[self.idx] = Xk * self.w[:, None]
-        return sfft.ifft(spec, axis=0) * (self.M / self.N)
+    def basis(self, s, f, deriv=False):
+        """Tracks of the analytic modes z^n (n = 0 .. NT-1), z = exp(mu), mu = (-s + j 2 pi f) / FS: (M, K).
+        With deriv=True also d(track)/d(mu) (M, K)."""
+        mu = (-np.asarray(s, float) + 2j * np.pi * np.asarray(f, float)) / FS
+        z = np.exp(mu)
+        zN = np.exp(mu * self.NT)
+        num = 1.0 - zN[None, :] * self.EN[:, None]
+        zE = z[None, :] * self.E[:, None]
+        den = 1.0 - zE
+        Xk = num / den
+        K = len(z)
+        spec = np.zeros((self.M, 2 * K if deriv else K), complex)
+        spec[self.idx, :K] = Xk * self.w[:, None]
+        if deriv:
+            dX = (-self.NT * zN[None, :] * self.EN[:, None] * den + num * zE) / den ** 2
+            spec[self.idx, K:] = dX * self.w[:, None]
+        out = sfft.ifft(spec, axis=0) * (self.M / self.N)
+        return (out[:, :K], out[:, K:]) if deriv else out
 
 
 def _envelope(mag, rate, win_s=0.2):
@@ -193,13 +214,18 @@ def _envelope(mag, rate, win_s=0.2):
 
 
 def _floor(mag, rate):
-    """Minimum over sliding 15 %-windows of the median magnitude (the noise floor, or the end level)."""
+    """Noise floor of a track: the minimum over sliding 15 %-windows of the median magnitude. If the track is still
+    decaying at its end (the last window's median is > 3 dB under the one a window earlier), that minimum is signal,
+    not noise, and the floor is put 20 dB under it."""
     n = len(mag)
     L = max(8, n // 7)
     hop = max(1, L // 3)
-    best = np.full(mag.shape[1:], np.inf)
-    for a in range(0, max(1, n - L + 1), hop):
-        best = np.minimum(best, np.median(mag[a:a + L], axis=0))
+    starts = list(range(0, max(1, n - L + 1), hop))
+    meds = np.array([np.median(mag[a:a + L], axis=0) for a in starts])     # (W, ...)
+    best = meds.min(axis=0)
+    if len(meds) > 3:
+        decaying = meds[-1] < 10 ** (-3 / 20) * meds[-4]
+        best = np.where(decaying, best * 0.1, best)
     return best
 
 
@@ -209,7 +235,7 @@ def _floor(mag, rate):
 class PartialFit:
     """Tracks of one partial over all layers and channels, the weights and the fitting machinery."""
 
-    def __init__(self, band, tracks, opts):
+    def __init__(self, band, tracks, opts, peak=None):
         self.band = band
         self.c = tracks                       # (L, M, 2) complex
         self.opts = opts
@@ -217,26 +243,47 @@ class PartialFit:
         mag = np.abs(tracks)
         rate = band.rate
         env = _envelope(mag.transpose(1, 0, 2).reshape(M, L * C), rate).reshape(M, L, C).transpose(1, 0, 2)
-        floor = np.array([_floor(mag[l], rate) for l in range(L)])          # (L, C)
-        self.env, self.floor = env, floor
+        from scipy.ndimage import uniform_filter1d
+        avg = uniform_filter1d(mag, max(1, int(round(0.2 * rate))), axis=1, mode="nearest")
         t = band.t
         t0 = max(opts["t0"], 0.0)
-        valid = t < band.NT / FS
-        active = (t[None, :, None] >= t0) & valid[None, :, None] & (env > 2.0 * floor[:, None, :])
-        # keep only the leading run (once a track sinks into its floor it stays there, apart from beat notches)
+        valid = t < band.NT / FS                                            # the zero padding is not data
+        floor = np.array([_floor(mag[l][valid], rate) for l in range(L)])   # (L, C)
+        self.env, self.floor = env, floor
+        # Active frames: the 0.2 s moving average of |track| is 6 dB above the floor (noise alone stays near its
+        # median, so it does not pass; a beat notch may drop out, the frames after it stay in).
+        active = (t[None, :, None] >= t0) & valid[None, :, None] & (avg > 2.0 * floor[:, None, :])
         self.t_end = np.zeros((L, C))
         for l in range(L):
             for ch in range(C):
                 idx = np.nonzero(active[l, :, ch])[0]
-                if len(idx) == 0:
-                    continue
-                gaps = np.nonzero(np.diff(idx) > max(3, int(0.5 * rate)))[0]
-                last = idx[gaps[0]] if len(gaps) else idx[-1]
-                active[l, last + 1:, ch] = False
-                self.t_end[l, ch] = t[last]
+                if len(idx):
+                    self.t_end[l, ch] = t[idx[-1]]
         self.active = active
-        self.w = np.where(active, 1.0 / (env + floor[:, None, :] + 1e-30), 0.0)
+        # Relative-error weighting, saturating dyn_db below the layer's peak: the deep tail of a fast partial, 80 dB
+        # and more under the note, must not outweigh the part that is heard (and scored).
+        wfloor = floor if peak is None else np.maximum(floor, peak * 10 ** (-opts["dyn_db"] / 20))
+        self.wfloor = wfloor
+        self.w = np.where(active, 1.0 / (env + wfloor[:, None, :] + 1e-30), 0.0)
         self.n_active = active.sum(axis=1)                                  # (L, C)
+        # Amplitude-only weights: tracks too short to count (a partial at its floor in a soft layer) still get an
+        # amplitude, from the first 0.25 s, so every layer has a finite level to interpolate in log-magnitude.
+        self.w_amp = self.w.copy()
+        short = self.n_active < 12
+        if short.any():
+            early = (t >= t0) & (t < t0 + max(0.25, 12.0 / rate)) & valid
+            for l, ch in zip(*np.nonzero(short)):
+                self.w_amp[l, :, ch] = np.where(early, 1.0 / (env[l, :, ch] + wfloor[l, ch] + 1e-30), 0.0)
+
+    def amplitudes(self, s, f):
+        """Final amplitudes (L, C, K) with the amplitude-only weights."""
+        w_fit = self.w
+        self.w = self.w_amp
+        try:
+            a, _ = self.solve(s, f)
+        finally:
+            self.w = w_fit
+        return a
 
     # --- amplitudes for given poles
     def solve(self, s, f, B=None, return_resid=False):
@@ -261,8 +308,19 @@ class PartialFit:
         a, B, res = self.solve(s, f, return_resid=True)
         return float(np.sum(np.abs(res) ** 2)), a
 
-    def total(self):
-        return float(np.sum(np.abs(self.w * self.c) ** 2)) + 1e-300
+    def costs(self, s, f, windows):
+        """Weighted residual energy over each time window [(t0, t1), ...] (all frames for None)."""
+        _, _, res = self.solve(s, f, return_resid=True)
+        e = (np.abs(res) ** 2).sum(axis=(0, 2))
+        t = self.band.t
+        return np.array([e.sum() if w is None else e[(t >= w[0]) & (t < w[1])].sum() for w in windows])
+
+    def total(self, window=None):
+        e = (np.abs(self.w * self.c) ** 2).sum(axis=(0, 2))
+        if window is not None:
+            t = self.band.t
+            e = e[(t >= window[0]) & (t < window[1])]
+        return float(e.sum()) + 1e-300
 
     # --- ESPRIT on a segment
     def esprit_poles(self, ta, tb, kmax, layers):
@@ -278,8 +336,6 @@ class PartialFit:
                 tracks.append(self.c[l - 1, idx[0]:idx[-1] + 1, ch])
         if not tracks:
             return []
-        n_min = min(len(c) for c in tracks)
-        tracks = [c for c in tracks if len(c) >= max(12, n_min)]
         sub = es.subspace(tracks)
         out = []
         for K in range(1, kmax + 1):
@@ -295,7 +351,29 @@ class PartialFit:
         f = self.band.f_carrier + np.clip(lam.imag / (2 * np.pi), -self.band.h, self.band.h)
         return s, f
 
-    # --- variable projection
+    # --- variable projection (Kaufman's Jacobian, analytic)
+    def _eval(self, x, K):
+        fc = self.band.f_carrier
+        s, f = np.exp(x[:K]), fc + x[K:]
+        B, Bp = self.band.basis(s, f, deriv=True)
+        w2 = self.w ** 2
+        G = np.einsum("mk,lmc,mj->lckj", B.conj(), w2, B, optimize=True)
+        r = np.einsum("mk,lmc->lck", B.conj(), w2 * self.c, optimize=True)
+        tr = np.real(np.trace(G, axis1=2, axis2=3)) / K
+        empty = tr <= 0
+        G = G + (self.opts["ridge"] * tr)[..., None, None] * np.eye(K)
+        G[empty] = np.eye(K)
+        Hm = np.einsum("mk,lmc,mj->lckj", B.conj(), w2, Bp, optimize=True)
+        sol = np.linalg.solve(G, np.concatenate([r[..., None], Hm], axis=-1))
+        a = sol[..., 0]                                                     # (L, C, K)
+        X = sol[..., 1:]                                                    # (L, C, K, K)
+        model = np.einsum("mk,lck->lmc", B, a, optimize=True)
+        res = self.w * (self.c - model)                                     # (L, M, C)
+        D = Bp[None, None] - np.einsum("mk,lckj->lcmj", B, X, optimize=True)  # (L, C, M, K)
+        Jmu = -(self.w.transpose(0, 2, 1)[..., None] * D * a[:, :, None, :])  # d res / d mu_i
+        Jmu = Jmu.transpose(0, 2, 1, 3)                                     # (L, M, C, K)
+        return res, Jmu, s
+
     def refine(self, s, f, max_nfev=None):
         K = len(s)
         h = self.band.h
@@ -304,15 +382,31 @@ class PartialFit:
         lo = np.concatenate([np.full(K, math.log(0.02)), np.full(K, -h)])
         hi = np.concatenate([np.full(K, math.log(400.0)), np.full(K, h)])
         mask = self.w > 0
+        cache = {}
+
+        def ev(x):
+            key = x.tobytes()
+            if key not in cache:
+                cache.clear()
+                cache[key] = self._eval(x, K)
+            return cache[key]
 
         def fun(x):
-            _, _, res = self.solve(np.exp(x[:K]), fc + x[K:], return_resid=True)
+            res, _, _ = ev(x)
             r = res[mask]
             return np.concatenate([r.real, r.imag])
 
+        def jac(x):
+            _, Jmu, s_ = ev(x)
+            J = Jmu[mask]                                                   # (rows, K)
+            Js = J * (-s_ / FS)[None, :]
+            Jf = J * (2j * np.pi / FS)
+            Jc = np.concatenate([Js, Jf], axis=1)
+            return np.concatenate([Jc.real, Jc.imag], axis=0)
+
         try:
-            sol = least_squares(fun, x0, bounds=(lo, hi), method="trf", x_scale="jac",
-                                max_nfev=max_nfev or self.opts["max_nfev"] * (2 * K + 1) // 4 + 20)
+            sol = least_squares(fun, x0, jac=jac, bounds=(lo, hi), method="trf", x_scale="jac",
+                                max_nfev=max_nfev or self.opts["max_nfev"])
             x = sol.x
         except (ValueError, np.linalg.LinAlgError):
             x = x0
@@ -324,25 +418,31 @@ def _close(s1, f1, s2, f2):
 
 
 def fit_partial(pf, n, opts):
-    """Poles (s, f) and amplitudes (L, C, K) of one partial. Returns dict or None."""
+    """Poles (s, f) and amplitudes (L, C, K) of one partial. Returns dict or None.
+
+    Orders are chosen per segment on that segment's own frames; backward elimination drops a component only if it is
+    cheap both over all frames and over the early segment, so a strong but short-lived (prompt) component is never
+    traded for the long tail's many frames."""
     if pf.n_active.sum() == 0 or pf.n_active.max() < 12:
         return None
-    total = pf.total()
     kmax = opts["kmax_low"] if n <= opts["n_low"] else opts["kmax"]
     t_floor = float(np.median(pf.t_end[np.array(opts["esprit_layers"]) - 1]))
     ta = float(np.clip(t_floor / 4.0, 0.4, 2.5))
     layers = opts["esprit_layers"]
+    W_early, W_late = (opts["t0"], ta), (ta, t_floor + 1e-9)
+    windows = [None, W_early]
+    totals = np.array([pf.total(), pf.total(W_early)])
 
-    def select(cands):
+    def select(cands, win):
         best = None
         for s, f in cands:
-            c, _ = pf.cost(s, f)
+            c = pf.costs(s, f, [win])[0]
             if best is None or c < opts["gain_rule"] * best[0]:
                 best = (c, s, f)
         return best
 
-    early = select(pf.esprit_poles(opts["t0"], ta, kmax, layers))
-    late = select(pf.esprit_poles(ta, t_floor, kmax, layers)) if t_floor > ta + 0.5 else None
+    early = select(pf.esprit_poles(opts["t0"], ta, kmax, layers), W_early)
+    late = select(pf.esprit_poles(ta, t_floor, kmax, layers), W_late) if t_floor > ta + 0.5 else None
     if early is None and late is None:
         return None
     s_list, f_list = [], []
@@ -354,42 +454,46 @@ def fit_partial(pf, n, opts):
                 s_list.append(s_); f_list.append(f_)
     s = np.array(s_list); f = np.array(f_list)
     s, f = pf.refine(s, f)
-    # backward elimination
-    while len(s) > 1:
-        c_all, _ = pf.cost(s, f)
-        incs = []
+
+    def increases(s, f):
+        c = pf.costs(s, f, windows)
+        if len(s) == 1:
+            return c, np.array([[1.0, 1.0]])
+        inc = []
         for i in range(len(s)):
             keep = np.arange(len(s)) != i
-            c, _ = pf.cost(s[keep], f[keep])
-            incs.append(c - c_all)
-        i = int(np.argmin(incs))
-        if incs[i] < opts["elim_rule"] * c_all:
+            inc.append((pf.costs(s[keep], f[keep], windows) - c) / np.maximum(c, 1e-300))
+        return c, np.array(inc)
+
+    # backward elimination
+    while len(s) > 1:
+        c, inc = increases(s, f)
+        worst = inc.max(axis=1)
+        i = int(np.argmin(worst))
+        if worst[i] < opts["elim_rule"]:
             keep = np.arange(len(s)) != i
             s, f = pf.refine(s[keep], f[keep])
         else:
             break
-    c, a = pf.cost(s, f)
-    return dict(n=n, s=s, f=f, a=a, err=c / total)
+    c, inc = increases(s, f)
+    # importance for pruning: the larger relative cost increase (all frames, early segment), re the partial's totals
+    imp = (inc * c[None, :] / totals[None, :]).max(axis=1)
+    return dict(n=n, s=s, f=f, a=pf.amplitudes(s, f), err=c[0] / totals[0], inc=imp)
 
 
 # ------------------------------------------------------------------------------------------------
 # driver
 
-def analyse(audio, opts=None, log=None):
-    opts = dict(DEFAULTS, **(opts or {}))
-    partials, f0, B = partial_frequencies(audio, opts)
-    NT = audio.n
-    N = rio.fast_len(NT + int(0.5 * FS))
-    X = [sfft.fft(audio.seg[l], N, axis=0) for l in range(len(audio.seg))]
-    fits = []
+def _bands_for(partials, f0, N, NT, X):
+    """Yield (j, n, fp, found, band, tracks) with the final half-bandwidth of each partial."""
     for j, (n, fp, found) in enumerate(partials):
         f_prev = partials[j - 1][1] if j > 0 else fp - (partials[1][1] - fp if len(partials) > 1 else f0)
         f_next = partials[j + 1][1] if j + 1 < len(partials) else fp + (fp - f_prev)
-        spacing = 0.5 * (f_next - f_prev)
+        spacing = min(f_next - fp, fp - f_prev)
         h0 = min(0.45 * spacing, 40.0)
         band = Band(fp, h0, N, NT)
         tr = np.stack([band.extract(Xl) for Xl in X])
-        # decay estimate from the loud layers' first 0.5 s
+        # decay estimate (1/s) from the loud layers' first 0.5 s
         mag = np.abs(tr[9:]).mean(axis=(0, 2))
         sel = (band.t > 0.03) & (band.t < 0.5)
         s_est = 0.0
@@ -399,13 +503,97 @@ def analyse(audio, opts=None, log=None):
         if abs(h - h0) > 1e-9:
             band = Band(fp, h, N, NT)
             tr = np.stack([band.extract(Xl) for Xl in X])
-        pf = PartialFit(band, tr, opts)
+        yield j, n, fp, found, band, tr
+
+
+def analyse(audio, opts=None, log=None):
+    """Fits every partial of one anchor. Returns dict(partials, f0, B, fits): fits[i] has n, s, f, a (L, C, K) in the
+    layers' own onset frames (track units: the real mode amplitude is 2 a), err, inc, h, found."""
+    import time
+    opts = dict(DEFAULTS, **(opts or {}))
+    partials, f0, B = partial_frequencies(audio, opts)
+    NT = audio.n
+    N = rio.fast_len(NT + int(0.5 * FS))
+    X = [sfft.fft(audio.seg[l], N, axis=0) for l in range(len(audio.seg))]
+    peak = layer_peaks(audio)
+    fits = []
+    for j, n, fp, found, band, tr in _bands_for(partials, f0, N, NT, X):
+        t1 = time.time()
+        pf = PartialFit(band, tr, opts, peak)
         r = fit_partial(pf, n, opts)
         if r is None:
             continue
-        r["h"] = h
+        r["h"] = band.h
         r["found"] = found
+        r["fp"] = fp
         fits.append(r)
         if log:
-            log(f"  n{n:3d} f {fp:8.2f} h {h:5.1f} K {len(r['s'])} err {10 * math.log10(r['err'] + 1e-30):6.1f} dB")
-    return dict(partials=partials, f0=f0, B=B, fits=fits)
+            log(f"  {audio.note} n{n:3d} f {fp:8.2f} h {band.h:5.1f} K {len(r['s'])} err {10 * math.log10(r['err'] + 1e-30):6.1f} dB"
+                f" ({time.time() - t1:4.1f} s)")
+    return dict(partials=partials, f0=f0, B=B, fits=fits, N=N, NT=NT, X=X, opts=opts, peak=peak)
+
+
+def layer_peaks(audio):
+    """Peak |x| per layer and channel, in track units (a sinusoid of amplitude A has |track| = A / 2)."""
+    return np.array([0.5 * np.abs(x).max(axis=0) for x in audio.seg])
+
+
+def resolve_amplitudes(res, keep):
+    """Re-solve the amplitudes of the partials that lost modes in pruning. keep: list of bool arrays per fit."""
+    X, N, NT, opts = res["X"], res["N"], res["NT"], res["opts"]
+    for r, k in zip(res["fits"], keep):
+        if k.all() or not k.any():
+            continue
+        band = Band(r["fp"], r["h"], N, NT)
+        tr = np.stack([band.extract(Xl) for Xl in X])
+        pf = PartialFit(band, tr, opts, res["peak"])
+        r["s"], r["f"], r["inc"] = r["s"][k], r["f"][k], r["inc"][k]
+        r["a"] = pf.amplitudes(r["s"], r["f"])
+
+
+def prune(res, budget):
+    """Drops the least important modes until at most `budget` remain. Importance: the relative weighted-cost increase
+    when the mode is removed, times the square root of its partial's level re the key's strongest partial (so a weak
+    high partial's mode goes before a main partial's)."""
+    fits = res["fits"]
+    total = sum(len(r["s"]) for r in fits)
+    if total <= budget:
+        return 0
+    lvl = np.array([np.sqrt(np.mean(np.abs(r["a"][9:]) ** 2) * len(r["s"])) for r in fits])
+    lvl = lvl / (lvl.max() + 1e-300)
+    imp = []
+    for j, r in enumerate(fits):
+        for i in range(len(r["s"])):
+            imp.append((r["inc"][i] * math.sqrt(lvl[j]), j, i))
+    imp.sort()
+    keep = [np.ones(len(r["s"]), bool) for r in fits]
+    for _, j, i in imp[: total - budget]:
+        keep[j][i] = False
+    resolve_amplitudes(res, keep)
+    res["fits"] = [r for r, k in zip(fits, keep) if k.any()]
+    return total - budget
+
+
+def assemble(res, audio, budget=320):
+    """Pruned, aligned string modes of one anchor: dict for model.KeyModel.strings plus the layer onsets and info."""
+    from . import model as mdl
+    pruned = prune(res, budget)
+    fits = res["fits"]
+    s = np.concatenate([r["s"] for r in fits])
+    f = np.concatenate([r["f"] for r in fits])
+    A = 2.0 * np.concatenate([r["a"] for r in fits], axis=2)              # (L, C, K), own frames
+    part = np.concatenate([np.full(len(r["s"]), r["n"], np.int16) for r in fits])
+    flags = np.concatenate([np.full(len(r["s"]), 1 if r["found"] else 0, np.uint8) for r in fits])
+    d = rio.align_onsets(audio)
+    lam = -s + 2j * np.pi * f
+    A = A * np.exp(-lam[None, None, :] * d[:, None, None])                 # common frame
+    life = mdl.lifetime(s, np.sqrt(0.5 * (np.abs(A[9]) ** 2).sum(axis=0)))
+    order = np.lexsort((f, -life))
+    strings = dict(partial=part[order], flags=flags[order], freq=f[order], decay=s[order], amp=A[:, :, order],
+                   lifetime=life[order])
+    info = dict(f0=float(res["f0"]), B=float(res["B"]), pruned=int(pruned), modes=int(len(s)),
+                partials=int(len(fits)), seconds=float(audio.seconds),
+                err_db_median=float(10 * np.log10(np.median([r["err"] for r in fits]) + 1e-30)))
+    p1 = [r for r in fits if r["n"] == 1]
+    info["f1"] = float(p1[0]["fp"]) if p1 else float(res["f0"])
+    return strings, d, info

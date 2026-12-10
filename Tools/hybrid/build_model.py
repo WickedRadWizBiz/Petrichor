@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""
+Builds the Piano I resynthesis model from the Salamander recordings (plans/piano-i-resynthesis.md, section 2).
+
+    python3 Tools/hybrid/build_model.py [--stage strings] [--keys A0,C2,...] [--samples DIR] [--out build-analysis]
+                                        [--jobs 4] [--force] [--budget 320] [--opt name=value ...]
+    python3 Tools/hybrid/build_model.py --stage report --keys C2,C4 [--layers 8,16]
+
+Stages:
+    strings   class S (string partials), plan 2.2, for the keys given (default: the B3 range A0 .. D#5)
+    body      class G (B5)            - not implemented yet
+    strike    class K (B6)            - not implemented yet
+    report    recording-minus-model residual per time window, in the prototype's (research/prototype/hrfit.py) table
+              format, dB re the recording in that window; plus the mode counts per key
+
+Output (git-ignored, build*/):
+    <out>/model/<note>.npz, manifest.json     the model (resynth.model), read by Tools/hybrid/render_model.py
+    <out>/cache/strings_<note>.npz            per-key cache of the strings stage; reused when the analysis code and
+                                              options are unchanged (hash in the file), --force recomputes
+
+Deterministic: no random numbers; each worker process runs single-threaded BLAS, so results do not depend on
+scheduling. Uses 4 processes by default (one key per process).
+"""
+
+import os
+
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_v] = "1"
+
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+from multiprocessing import Pool  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+from resynth import io as rio  # noqa: E402
+from resynth import model as mdl  # noqa: E402
+from resynth import strings  # noqa: E402
+
+B3_KEYS = [n for n in rio.anchor_notes() if rio.note_key(n) <= rio.note_key("D#5")]
+# The prototype's analysis lengths (hrfit.py), used by the report.
+HRFIT_SECONDS = {"A0": 8.0, "C2": 8.0, "C4": 6.0, "A4": 5.0, "C6": 3.0, "C8": 2.0}
+
+
+def code_hash(opts):
+    h = hashlib.sha256()
+    for name in ("io.py", "esprit.py", "strings.py", "model.py"):
+        with open(os.path.join(HERE, "resynth", name), "rb") as f:
+            h.update(f.read())
+    h.update(json.dumps(opts, sort_keys=True).encode())
+    return h.hexdigest()[:16]
+
+
+def _strings_job(a):
+    note, samples, out, opts, force, tag = a
+    t0 = time.time()
+    cache = os.path.join(out, "cache", f"strings_{note}.npz")
+    if not force and os.path.exists(cache):
+        km = mdl.KeyModel.load(cache)
+        if km.meta.get("strings_hash") == tag:
+            return note, cache, km.meta.get("strings_info", {}), 0.0, True
+    audio = rio.load_key(samples, note, seconds=opts.get("max_seconds", strings.DEFAULTS["max_seconds"]))
+    res = strings.analyse(audio, opts, log=lambda s: print(s, file=sys.stderr, flush=True))
+    st, onset, info = strings.assemble(res, audio, budget=opts.get("budget", strings.DEFAULTS["budget"]))
+    km = mdl.KeyModel(note)
+    km.strings.update(st)
+    km.onset = onset
+    info["wall_s"] = time.time() - t0
+    info["layer_level_db"] = [layer_level_db(x) for x in audio.seg]
+    km.meta.update(strings_hash=tag, strings_info=info, f1=info["f1"], B=info["B"],
+                   level_db=info["layer_level_db"][9])
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    km.save(cache)
+    return note, cache, info, time.time() - t0, False
+
+
+def layer_level_db(x):
+    """Recorded level of a layer: RMS dB of the first 0.5 s of the mid signal after two one-pole 100 Hz high-passes
+    (the measure PetrichorRender --calibrate prints)."""
+    from scipy import signal
+    a = math.exp(-2 * math.pi * 100.0 / rio.FS)
+    y = 0.5 * (x[: rio.FS // 2, 0] + x[: rio.FS // 2, 1])
+    for _ in range(2):
+        y = y - signal.lfilter([1 - a], [1, -a], y)
+    return float(10 * math.log10(np.mean(y ** 2) + 1e-20))
+
+
+def stage_strings(args, notes, opts):
+    model_dir = os.path.join(args.out, "model")
+    os.makedirs(model_dir, exist_ok=True)
+    tag = code_hash(opts)       # of the code this process (and its forked workers) loaded
+    jobs = [(n, args.samples, args.out, opts, args.force, tag) for n in notes]
+    t0 = time.time()
+    results = []
+    with Pool(max(1, min(args.jobs, len(jobs)))) as pool:
+        for note, cache, info, wall, cached in pool.imap_unordered(_strings_job, jobs, chunksize=1):
+            results.append((note, info, wall, cached))
+            print(f"{note:>3}: {info.get('modes', 0):3d} modes ({info.get('partials', 0)} partials, pruned "
+                  f"{info.get('pruned', 0)}), median track error {info.get('err_db_median', float('nan')):6.1f} dB, "
+                  f"{'cached' if cached else f'{wall:6.1f} s'}", flush=True)
+            # merge into the model: keep classes other stages wrote
+            km_new = mdl.KeyModel.load(cache)
+            dst = os.path.join(model_dir, f"{note}.npz")
+            if os.path.exists(dst):
+                km = mdl.KeyModel.load(dst)
+                km.strings = km_new.strings
+                km.onset = km_new.onset
+                km.meta.update(km_new.meta)
+            else:
+                km = km_new
+            km.save(dst)
+    m = mdl.Model.load(model_dir)
+    m.save_manifest(model_dir, dict(classes=dict(strings=True, body=False, strike=False, release=False),
+                                    source="Salamander Grand Piano V3 (Alexander Holm, CC-BY 3.0)"))
+    wall = time.time() - t0
+    print(f"strings stage: {len(notes)} keys in {wall:.1f} s wall ({args.jobs} processes)")
+    return results
+
+
+def third_oct_distance(a, b, t0, t1):
+    """research/prototype/hrfit.py's distance (information column of the report)."""
+    from scipy import signal
+    FS = rio.FS
+    f, tt, Za = signal.stft(a, FS, nperseg=2048, noverlap=1024)
+    _, _, Zb = signal.stft(b, FS, nperseg=2048, noverlap=1024)
+    sel = (tt >= t0) & (tt < t1)
+    edges = 31.25 * 2 ** (np.arange(0, 28) / 3)
+    Pa = np.array([np.sum(np.abs(Za[(f >= edges[i]) & (f < edges[i + 1])][:, sel]) ** 2, axis=0) for i in range(27)])
+    Pb = np.array([np.sum(np.abs(Zb[(f >= edges[i]) & (f < edges[i + 1])][:, sel]) ** 2, axis=0) for i in range(27)])
+    A = 10 * np.log10(Pa + 1e-14)
+    B_ = 10 * np.log10(Pb + 1e-14)
+    mask = A > A.max(axis=0, keepdims=True) - 50
+    return np.mean(np.abs(A - B_)[mask])
+
+
+def report_seconds(note):
+    if note in HRFIT_SECONDS:
+        return HRFIT_SECONDS[note]
+    ks = sorted((rio.note_key(n), s) for n, s in HRFIT_SECONDS.items())
+    return float(np.interp(rio.note_key(note), [k for k, _ in ks], [s for _, s in ks]))
+
+
+def residual_rows(model_dir, samples, note, layers):
+    FS = rio.FS
+    m = mdl.Model.load(model_dir)
+    km = m.keys[rio.note_key(note)]
+    secs = report_seconds(note)
+    out = []
+    for layer in layers:
+        rec, off = rio.trimmed_recording(samples, note, layer, secs)
+        f, s, A, d = km.string_modes(rio.layer_centre_velocity(layer))
+        # recording sample m is the layer's own time (m - off) / FS, i.e. common time (m - off) / FS + d
+        y = mdl.synth(f, s, A, len(rec), t_start=d, t0=off / FS - d)
+        r = rec - y
+
+        def db(a):
+            return 10 * np.log10(np.sum(a ** 2) + 1e-20)
+
+        def seg(a, t0, t1):
+            return a[int(t0 * FS): int(t1 * FS)]
+
+        win = [(0, 0.05), (0.05, 0.3), (0.3, 2.0), (2.0, secs)]
+        vals = [db(seg(r, a, b)) - db(seg(rec, a, b)) for a, b in win]
+        out.append((layer, vals, third_oct_distance(rec[:, 0], y[:, 0], 0, 0.25),
+                    third_oct_distance(rec[:, 0], y[:, 0], 0.25, secs - 0.2)))
+    return km, out
+
+
+def stage_report(args, notes):
+    model_dir = os.path.join(args.out, "model")
+    layers = [int(x) for x in args.layers.split(",")]
+    for note in notes:
+        km, rows = residual_rows(model_dir, args.samples, note, layers)
+        info = km.meta.get("strings_info", {})
+        print(f"== {note}: {len(km.strings['freq'])} modes, {info.get('partials', '?')} partials, median track error "
+              f"{info.get('err_db_median', float('nan')):.1f} dB, analysis {info.get('wall_s', float('nan')):.0f} s")
+        for layer, v, a3, s3 in rows:
+            print(f"   v{layer}: residual re signal: 0-50ms {v[0]:6.1f} dB | 50-300ms {v[1]:6.1f} dB | "
+                  f"0.3-2s {v[2]:6.1f} dB | 2s-end {v[3]:6.1f} dB ; 1/3-oct dist (partials only) attack {a3:4.1f} / "
+                  f"sustain {s3:4.1f} dB", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage", default="strings", choices=["strings", "body", "strike", "report"])
+    ap.add_argument("--keys", default="b3", help="comma-separated anchors (A0,C2,...), 'b3' (A0..D#5) or 'all'")
+    ap.add_argument("--samples", default=rio.DEFAULT_SAMPLES)
+    ap.add_argument("--out", default=os.path.join(ROOT, "build-analysis"))
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--budget", type=int, default=strings.DEFAULTS["budget"])
+    ap.add_argument("--layers", default="8,16", help="report: layers")
+    ap.add_argument("--opt", action="append", default=[], help="override an analysis option, name=value (experiments)")
+    args = ap.parse_args()
+    if os.path.realpath(args.out).startswith(os.path.realpath(os.path.dirname(args.samples))):
+        sys.exit("refusing to write next to the recordings")
+
+    notes = B3_KEYS if args.keys == "b3" else rio.anchor_notes() if args.keys == "all" else args.keys.split(",")
+    for n in notes:
+        if n not in rio.anchor_notes():
+            sys.exit(f"{n} is not a sampled anchor")
+    # heaviest (lowest) keys first for load balance
+    notes = sorted(notes, key=rio.note_key)
+    if args.stage == "strings":
+        opts = dict(strings.DEFAULTS, budget=args.budget)
+        for o in args.opt:
+            k, v = o.split("=", 1)
+            if k not in opts:
+                sys.exit(f"unknown option {k}")
+            opts[k] = type(opts[k])(json.loads(v)) if not isinstance(opts[k], (tuple, list)) else json.loads(v)
+        opts["esprit_layers"] = list(opts["esprit_layers"])
+        stage_strings(args, notes, opts)
+    elif args.stage == "report":
+        stage_report(args, notes)
+    else:
+        sys.exit(f"stage '{args.stage}' is not implemented yet (B5: body, B6: strike)")
+
+
+if __name__ == "__main__":
+    main()

@@ -152,6 +152,24 @@ class Model:
             m.global_modes = dict(np.load(g, allow_pickle=False))
         return m
 
+    @classmethod
+    def load_nearest(cls, directory, key):
+        """Only the anchor nearest to `key` (fast path for the renderer); same choice as anchor_for()."""
+        names = [n[:-4] for n in os.listdir(directory)
+                 if n.endswith(".npz") and n != "global.npz" and not n.endswith(".tmp.npz")]
+        if not names:
+            raise RuntimeError(f"no model in {directory}: run Tools/hybrid/build_model.py first")
+        ks = np.array(sorted(rio.note_key(n) for n in names))
+        a = int(ks[np.argmin(np.abs(ks - key))])
+        name = next(n for n in names if rio.note_key(n) == a)
+        m = cls()
+        km = KeyModel.load(os.path.join(directory, name + ".npz"))
+        m.keys[km.key] = km
+        g = os.path.join(directory, "global.npz")
+        if os.path.exists(g):
+            m.global_modes = dict(np.load(g, allow_pickle=False))
+        return m
+
     def save_manifest(self, directory, extra=None):
         os.makedirs(directory, exist_ok=True)
         man = dict(self.manifest)
@@ -173,8 +191,9 @@ class Model:
         """Strings-only stereo render (n, 2): the common onset frame's t = 0 at `pre` seconds."""
         km, d = self.anchor_for(int(key))
         f, s, A, onset = km.string_modes(velocity, d)
+        ok = f < 0.49 * FS                     # a far transposition must not alias
         n = int(round(seconds * FS))
-        return synth(f, s, A, n, t_start=onset, t0=pre)
+        return synth(f[ok], s[ok], A[:, ok], n, t_start=onset, t0=pre)
 
 
 def synth(freq, decay, amp, n, t_start=0.0, t0=0.0, block=4096):

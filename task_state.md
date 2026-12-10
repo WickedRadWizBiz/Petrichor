@@ -72,5 +72,14 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   unbroken, interval "34-66 %"; subtitle "Lite build." Re-checked 14/14 and looked at the phone screenshot.
   Final stimuli and the user's judgment come after B11/B14.
 
+- B3 round 1 (Opus 5.5 high): pass. Director re-ran score_all (render_model.py, 6 keys, res 0.5): partials 0.61 dB
+  (target <= 2.0, worst note 1.52), third-octave 9.31 (baseline 15.66; body not modelled yet), spread 0.3 dB.
+  Model files hold only poles/amplitudes (npz arrays listed); the renderer loads only build-analysis/model.
+  Builder: 2 s-end residual C2 -20.7/-14.9, C4 -17.8/-22.1 dB (target <= -8); 19 anchors partials 0.56 dB;
+  171 s for 19 keys; deterministic. Plan departures logged in the builder's lessons (weighting saturates 75 dB below
+  peak, per-segment order selection, time-domain layer alignment, integer layer centres; ESTER unused).
+  Open for later items: A0 soft-layer onsets (B12), bass near the 320 cap, attack 0-50 ms (B6), v1->v2 6 dB step (B12).
+
 ## Next action
-- Wait for B3; then B4 (Opus) beside B7 (Sonnet).
+- B4 (Opus 5.5 high, treble + late tail, all 30 anchors) beside B7 (Sonnet 5.5 medium, blob v2 + C++ loader added
+  beside PianoHybrid so the engine keeps building until B8).

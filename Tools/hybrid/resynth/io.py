@@ -7,8 +7,9 @@ Loading the Salamander recordings for the analysis (read-only; nothing is ever w
 Every recording is high-passed at 16 Hz (2nd-order Butterworth, zero-phase: exactly the gate's `trimmed()` filter) and
 cut at its own onset by the gate's rule (first sample whose max |x| over the channels exceeds 1 % of the file's
 maximum). Time 0 of a layer is that onset sample, so a model fitted in this frame lines up with the gate's trimmed
-recording (which starts 3 ms earlier). The common onset across layers (phase-consistent velocity interpolation) is
-estimated later, in the model domain, with sub-sample precision (`strings.align_layers`): it needs the fitted modes.
+recording (which starts 3 ms earlier). The common onset across layers (`align_onsets`) is found by cross-correlating
+neighbouring layers over their first 300 ms: the 1 % crossing often fires on the action's pre-noise a few ms before the
+strike, so the layers' own onsets are not one event. The model stores each layer's onset in the common frame.
 """
 
 import math
@@ -105,6 +106,40 @@ def load_key(samples, note, seconds=16.0, layers=range(1, LAYERS + 1)):
     n = int(min(min(lens), round(seconds * FS)))
     segs = [np.ascontiguousarray(x[:n]) for x in xs]
     return KeyAudio(note, segs, ons, lens)
+
+
+def align_onsets(audio, ref=12, window=0.3, max_ms=15.0):
+    """Each layer's onset (its sample 0) in the common frame (s), layer `ref` at 0.
+
+    Neighbouring layers are cross-correlated (sum of channels, band-pass 150 Hz - 4 kHz, the first `window` s from
+    their onsets, lags within +-max_ms; parabolic sub-sample peak) and the delays chained outward from `ref`. The
+    waveform's onset envelope makes the correlation peak unique; a phase comparison of the fitted modes is ambiguous
+    by whole periods of the fundamental for a near-harmonic tone."""
+    sos = signal.butter(4, [150.0, 4000.0], "bandpass", fs=FS, output="sos")
+    n = int(window * FS)
+    sig = [signal.sosfiltfilt(sos, x[:n].sum(axis=1)) for x in audio.seg]
+    lmax = int(max_ms * 1e-3 * FS)
+    L = len(sig)
+    d = np.zeros(L)
+
+    def lag(a, b):
+        c = signal.correlate(a, b, "full")
+        lags = np.arange(-len(b) + 1, len(a))
+        sel = np.abs(lags) <= lmax
+        c, lags = c[sel], lags[sel]
+        i = int(np.argmax(c))
+        off = 0.0
+        if 0 < i < len(c) - 1:
+            a_, b_, c_ = c[i - 1:i + 2]
+            off = float(np.clip(0.5 * (a_ - c_) / (a_ - 2 * b_ + c_ + 1e-300), -0.5, 0.5))
+        return (lags[i] + off) / FS          # a(t) ~ b(t - lag)
+
+    r = ref - 1
+    for l in range(r - 1, -1, -1):
+        d[l] = d[l + 1] - lag(sig[l], sig[l + 1])
+    for l in range(r + 1, L):
+        d[l] = d[l - 1] - lag(sig[l], sig[l - 1])
+    return d
 
 
 def trimmed_recording(samples, note, layer, seconds):

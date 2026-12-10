@@ -6,3 +6,4 @@
 | B2 remove the thunder roll | code, normal, script | Sonnet 5.5 medium | Sonnet 5.5 medium | 1 | director verified (tests, grep, diff) |
 | B1 baseline and harness | code, normal, script | Sonnet 5.5 medium | Sonnet 5.5 medium | 1 | director verified (cmp identical, score_all = gate) |
 | B15 A/B page (page part) | code, normal, script + visual | Sonnet 5.5 medium | Sonnet 5.5 medium | 1 | director re-ran checks; trivial layout polish by director |
+| B3 strings analysis + reference renderer | code, large, script | Opus 5.5 high | Opus 5.5 high | 1 | director re-ran the check (partials 0.61 dB) |
