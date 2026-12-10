@@ -19,9 +19,11 @@ namespace petrichor
     isValid() false and every lookup returning zeros: the engine then uses its analytic model.
 
     Classes read: S strings (anchors, modes, 16 layers x 2 channels), G the global body bank (GLOB: poles shared
-    by every key, amplitudes per anchor at the stored layers) and K the strike modes (STRK: per anchor, a start
-    delay per mode, complex-linear in velocity). The release and pedal sections are read as empty (B11).
-    A GLOB or STRK section that is present but malformed invalidates the whole blob (as any corrupt section does).
+    by every key, amplitudes per anchor at the stored layers), K the strike modes (STRK: per anchor, a start
+    delay per mode, complex-linear in velocity) and R the release (RELS: damper rates and release noise per key;
+    PEDL: the sustain pedal's sound).
+    A GLOB, STRK, RELS or PEDL section that is present but malformed invalidates the whole blob (as any corrupt
+    section does).
 */
 class PianoModel
 {
@@ -155,6 +157,57 @@ public:
     /** The largest strike-mode count of any anchor (for sizing the engine's scratch). */
     int   maxStrikeModes() const noexcept;
 
+    //==========================================================================
+    // Class R, the release (RELS, B11): per key the damper's two added decay rates (string modes below and above a
+    // split frequency) and the release noise, as atoms on the GLOB poles (a start time and an optional staircase
+    // extra decay each) plus local modes, in recording units at full scale; the SFZ's level rule in the header.
+    // PEDL: the sustain pedal's own sound (down and up, the recordings' variants), as modes. Decoded on lookup.
+    struct ReleaseRule
+    {
+        float volumeDb = -37.0f;          // the SFZ's volume for rel<n>
+        float releaseVeltrack = 0.82f;    // amp_veltrack of the release noise
+        float noteVeltrack = 0.73f;       // amp_veltrack of the notes (which Piano I plays without)
+        float ageDbPerSecond = 2.0f;      // rt_decay: dB less per second of note age
+    };
+    struct ReleaseAtom
+    {
+        int   pole = 0;                   // GLOB pole index
+        int   startSteps = 0;             // start after the release, in releaseStep() units
+        float extra = 0.0f;               // staircase extra decay (1/s), 0 = none
+        std::complex<float> amp[kChannels] {};
+    };
+    struct ReleaseMode
+    {
+        float freq = 0.0f, decay = 0.0f;  // Hz, 1/s
+        int   startSteps = 0;
+        std::complex<float> amp[kChannels] {};
+    };
+
+    bool  hasRelease() const noexcept                 { return valid && rels.keys > 0; }
+    /** The first key without a damper (from the data; 128 when the blob has no RELS). */
+    int   firstUndampedKey() const noexcept           { return hasRelease() ? rels.firstUndamped : 128; }
+    /** The damper's added decay rate (1/s) for a string mode at `hz` of `key`; -1 when the blob has none for it. */
+    float damperRate (int key, float hz) const noexcept;
+    ReleaseRule releaseRule() const noexcept;
+    double releaseStep() const noexcept               { return rels.step; }
+    double releaseStair() const noexcept              { return rels.stair; }
+    int   releaseAtomCount (int key) const noexcept   { return relKeyOk (key) ? rels.atoms[key - rels.firstKey] : 0; }
+    ReleaseAtom releaseAtom (int key, int i) const noexcept;
+    int   releaseLocalCount (int key) const noexcept  { return relKeyOk (key) ? rels.locals[key - rels.firstKey] : 0; }
+    ReleaseMode releaseLocal (int key, int i) const noexcept;
+    int   maxReleaseAtoms() const noexcept;
+    int   maxReleaseLocals() const noexcept;
+
+    static constexpr int kPedalDown = 0, kPedalUp = 1;
+    int   pedalTables() const noexcept                { return valid ? pedl.tables : 0; }
+    int   pedalKind (int t) const noexcept            { return pedlOk (t) ? pedl.kind[t] : -1; }
+    int   pedalVariant (int t) const noexcept         { return pedlOk (t) ? pedl.variant[t] : 0; }
+    int   pedalModeCount (int t) const noexcept       { return pedlOk (t) ? pedl.modes[t] : 0; }
+    float pedalVolumeDb (int t) const noexcept        { return pedlOk (t) ? pedl.volumeDb[t] : 0.0f; }
+    double pedalStep() const noexcept                 { return pedl.step; }
+    ReleaseMode pedalMode (int t, int i) const noexcept;
+    int   maxPedalModes() const noexcept;
+
 private:
     struct Anchor
     {
@@ -182,6 +235,35 @@ private:
         std::size_t record = 0;                          // bytes per mode: 10 + 8 x stored
     };
 
+    static constexpr int kMaxRelKeys = 128, kMaxExtras = 8, kMaxPedalTables = 8;
+    static constexpr std::size_t kRelAtomRecord = 12, kRelModeRecord = 18;
+    struct Rels
+    {
+        int keys = 0, firstKey = 0, firstUndamped = 128, extras = 0;
+        float split = 1000.0f;
+        ReleaseRule rule;
+        double step = 256.0 / 48000.0, stair = 128.0 / 48000.0;
+        float extra[kMaxExtras] {};
+        float damp[kMaxRelKeys][2] {};
+        int atoms[kMaxRelKeys] {}, locals[kMaxRelKeys] {};
+        std::size_t atomAt[kMaxRelKeys] {}, localAt[kMaxRelKeys] {};   // byte offsets in `bytes`
+    };
+    struct Pedl
+    {
+        int tables = 0;
+        double step = 256.0 / 48000.0;
+        int kind[kMaxPedalTables] {}, variant[kMaxPedalTables] {}, modes[kMaxPedalTables] {};
+        float volumeDb[kMaxPedalTables] {};
+        std::size_t modeAt[kMaxPedalTables] {};
+    };
+
+    bool relKeyOk (int key) const noexcept { return valid && rels.keys > 0 && key >= rels.firstKey && key < rels.firstKey + rels.keys; }
+    bool pedlOk (int t) const noexcept { return valid && t >= 0 && t < pedl.tables; }
+    bool parseRels (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept;
+    bool parsePedl (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept;
+    std::complex<float> ampAt (std::size_t at) const noexcept;
+    ReleaseMode modeRecord (std::size_t at) const noexcept;
+
     bool bodyOk (int p) const noexcept { return valid && p >= 0 && p < glob.poles; }
     bool strikeOk (int a, int i) const noexcept { return inRange (a) && i >= 0 && i < anchors[(size_t) a].strikeModes; }
     std::size_t strikeBase (int a, int i) const noexcept
@@ -204,6 +286,8 @@ private:
     float magStepDb = 0.01f;
     Glob glob;
     Strk strk;
+    Rels rels;
+    Pedl pedl;
     std::vector<char> creditText;   // NUL-terminated (no std::string: the WebAssembly build has no exceptions)
 };
 
