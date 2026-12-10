@@ -12,8 +12,11 @@ signs and gains on the real sum). Every mode is the pool's own (pole, start, amp
   * the strings: partials 1-3 of all 88 keys (each anchor's slower mode of the partial, transposed to the key as the
     engine plays it), which ring once the dampers lift (pedalD's tail is a comb of string fundamentals),
   * a grid of sixth-octave frequencies x GRID_DECAYS for the mechanical noise.
-At most MAX_MODES[name] modes are kept (256 for pedalD, 96 for pedalU). Amplitudes are in recording units at full
-scale, at each mode's own start; start times on a 256-sample grid.
+At most MAX_MODES[kind] modes are kept (256 for pedalD and for pedalU), and never more than the audit's 2 % rule allows
+(table_budget: a PEDL table's bytes, a 12-byte header and 18 per mode, within 2 % of its recording's as 16-bit stereo,
+which keeps recorded material out of the model): pedalD1/2 are not limited by it (6.4 and 6.5 s), pedalU1 (0.70 s)
+keeps at most 148 modes and pedalU2 (0.56 s) 118. Amplitudes are in recording units at full scale, at each mode's own
+start; start times on a 256-sample grid.
 
 pedalD is not one transient: the dampers lift, then the mechanism keeps making noise for seconds (bursts at 0.75, 1.05,
 1.5 s ... up to ~5 s, -32 to -48 dB) over the strings it freed. So every dictionary pole may start in the first
@@ -38,7 +41,7 @@ from resynth import release as rrel      # noqa: E402
 
 FS = rio.FS
 NAMES = ("pedalD1", "pedalD2", "pedalU1", "pedalU2")
-MAX_MODES = {"D": 256, "U": 96}
+MAX_MODES = {"D": 256, "U": 256}
 VOLUME_DB = {"D": -20.0, "U": -19.0}
 EARLY_S = {"D": 0.25, "U": 0.6}
 LATE_STRIDE = 8                       # steps (2048 samples) between the late starts of the grid's noise modes
@@ -47,6 +50,12 @@ TAIL_S = 0.5                          # rows past the recording's end, asking fo
 GRID_DECAYS = (5.0, 15.0, 40.0, 100.0)
 STRING_PARTIALS = 3
 ITERS = 300
+TABLE_HEADER, MODE_BYTES = 12, 18    # blob.py's PEDL_TABLE_RECORD and RELS_LOCAL_RECORD
+
+
+def table_budget(seconds):
+    """Modes a PEDL table may hold under the 2 % rule (audit_blob.py), for a recording of `seconds`."""
+    return int((rrel.TABLE_LIMIT * seconds * FS * 4 - TABLE_HEADER) // MODE_BYTES)
 
 
 def string_poles(m):
@@ -125,6 +134,8 @@ def main():
     p.add_argument("--samples", default=rio.DEFAULT_SAMPLES)
     p.add_argument("--out", default=None, help="default: <model-dir>/release/pedal.npz")
     p.add_argument("--names", nargs="*", default=list(NAMES))
+    p.add_argument("--max-down", type=int, default=MAX_MODES["D"], help="modes kept per pedalD table")
+    p.add_argument("--max-up", type=int, default=MAX_MODES["U"], help="modes kept per pedalU table")
     a = p.parse_args()
     out = a.out or os.path.join(a.model_dir, "release", "pedal.npz")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
@@ -141,7 +152,9 @@ def main():
         dic, kinds = dictionary(m, frames)
         q_early = int(min(EARLY_S[kind], len(x) / FS) * FS / bf.STEP)
         q_late = int(max(len(x) / FS - LATE_MARGIN_S, 0.0) * FS / bf.STEP)
-        fit = fit_pedal(x, dic, kinds, frames, q_early, q_late, MAX_MODES[kind], seed=1000 + i)
+        seconds = sf.info(os.path.join(a.samples, name + ".flac")).duration
+        budget = min(a.max_down if kind == "D" else a.max_up, table_budget(seconds))
+        fit = fit_pedal(x, dic, kinds, frames, q_early, q_late, budget, seed=1000 + NAMES.index(name))
         sc = rrel.score_noise(x, synth(fit, len(x)))
         stats[name] = dict(modes=len(fit["freq"]), score=sc, polish=fit["polish"])
         print(f"  {name}: {len(fit['freq'])} modes; gate distance (gain 0) "
@@ -150,6 +163,7 @@ def main():
               + f" (gain {sc['level_gain']:+.2f}); polish {fit['polish']}", flush=True)
         for k in ("freq", "decay", "q", "amp"):
             arrays[f"{name}_{k}"] = fit[k]
+        arrays[f"{name}_seconds"] = seconds
     arrays["names"] = np.array(list(a.names))
     arrays["volume_db_D"] = VOLUME_DB["D"]
     arrays["volume_db_U"] = VOLUME_DB["U"]

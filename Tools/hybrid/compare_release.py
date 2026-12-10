@@ -3,23 +3,25 @@
 Piano I's release (plan 2.6, B11) against the Salamander recordings, scored with the gate's own third-octave
 metric (trimmed, band_levels, third_octave and level_gain imported from compare_to_recordings.py, unchanged):
 
-  R1  release noise: `PetrichorRender --body-release <key>` (PianoBody alone at gain 1, i.e. in recording units,
-      from the release on) against rel<key - 20>, trimmed as the gate trims a recording; the synthesis is aligned at
-      the release and cut to the recording's length, and scored at its own level (gain 0) over KEYS_R1 (12 keys
-      across the keyboard).
+  R1  release noise: `PetrichorRender --body-release <key>` (PianoBody alone, in recording units: rendered at
+      RENDER_GAIN and scaled back, so a synthesis that peaks over full scale is not clipped by the WAV, from the release
+      on) against rel<key - 20>, trimmed as the gate trims a recording; the synthesis is aligned at the release and cut
+      to the recording's length, and scored at its own level (gain 0) over KEYS_R1 (12 keys across the keyboard).
   R2  the pedal's sound: `--body-pedal <table>` against pedalD1/2 and pedalU1/2, the same way.
-  R3  the damped release: a note held HOLD_S at V = VELOCITY_R3 and released (`--events`, release noise and pedal off),
-      from its release on, against harmL<note>, the SFZ's "release string resonance" for loud notes: the same string
-      as the dampers land on it (the recordings are the damped tail, not a pedal-down resonance). The harm recording
-      is taken from its peak (it starts with an editing fade-in) and the comparison is level-aligned (how long and
-      how hard the recorded note was held is unknown: the check is the decay's shape per band).
+  R3  information only (plan 2.6: item B18): the damped release, a note held HOLD_S at V = VELOCITY_R3 and released
+      (`--events`, release noise and pedal off), from its release on, against harmL<note>. The SFZ plays harm* at the
+      note's release ("Release string resonances", trigger=release): the string as the dampers land on it plus the
+      undamped strings ringing in sympathy, which the engine does not model yet (B18). The harm recording is taken
+      from its peak (it starts with an editing fade-in) and the comparison is level-aligned (how long and how hard the
+      recorded note was held is unknown: the check is the decay's shape per band). It does not count in the exit
+      status.
 
 Each item's distance is the mean of the gate's windows that hold scored cells (attack 0-0.25 s, early 0.25-1 s,
 late 1 s on). A check passes when the mean over its items is within LIMIT_DB.
 
     python3 Tools/hybrid/compare_release.py [--render build-engine/PetrichorRender] [--samples DIR] [--json OUT]
                                             [--only R1 R2 R3]
-Exit status 0 when every check run passes.
+Exit status 0 when R1 and R2 (those run) pass.
 """
 
 import argparse
@@ -45,6 +47,8 @@ PEDAL_TABLES = ["pedalD1", "pedalD2", "pedalU1", "pedalU2"]      # the blob's PE
 HARM_R3 = [("A0", 21), ("A1", 33), ("A2", 45), ("A3", 57), ("A4", 69), ("A5", 81)]
 VELOCITY_R3 = 100
 HOLD_S = 2.0
+RENDER_GAIN = 0.25                    # --body-release / --body-pedal render level (scaled back by 1 / RENDER_GAIN)
+INFO_ONLY = ("R3",)
 
 
 def floors_of(x):
@@ -87,8 +91,8 @@ def check_r1(renderer, samples, tmp):
     for key in KEYS_R1:
         rec = C.trimmed(load(samples, f"rel{key - 20}"))
         out = os.path.join(tmp, f"rel{key}.wav")
-        render([renderer, "--body-release", str(key), str(len(rec) / FS + 0.05), out])
-        syn, _ = sf.read(out, dtype="float64", always_2d=True)
+        render([renderer, "--body-release", str(key), str(len(rec) / FS + 0.05), out, str(RENDER_GAIN)])
+        syn = sf.read(out, dtype="float64", always_2d=True)[0] / RENDER_GAIN
         rows.append(dict(item=f"rel{key - 20} (key {key})", **score(rec, syn, aligned=False)))
     return rows
 
@@ -98,8 +102,8 @@ def check_r2(renderer, samples, tmp):
     for t, name in enumerate(PEDAL_TABLES):
         rec = C.trimmed(load(samples, name))
         out = os.path.join(tmp, f"{name}.wav")
-        render([renderer, "--body-pedal", str(t), str(len(rec) / FS + 0.05), out])
-        syn, _ = sf.read(out, dtype="float64", always_2d=True)
+        render([renderer, "--body-pedal", str(t), str(len(rec) / FS + 0.05), out, str(RENDER_GAIN)])
+        syn = sf.read(out, dtype="float64", always_2d=True)[0] / RENDER_GAIN
         rows.append(dict(item=name, **score(rec, syn, aligned=False)))
     return rows
 
@@ -134,8 +138,9 @@ def report(name, rows, what):
                      if k in r["gain0" if name != "R3" else "aligned"])
         print(f"  {r['item']:<44} {w:<36} -> {r['distance']:5.2f} dB  (level-aligned {distance(r['aligned']):5.2f}, "
               f"level offset {r['level_gain']:+6.2f} dB)")
-    print(f"  MEAN {mean:.2f} dB, worst {np.nanmax(d):.2f} dB   [{'PASS' if ok else 'FAIL'}: mean <= {LIMIT_DB} dB]")
-    return dict(rows=rows, mean=mean, worst=float(np.nanmax(d)), passed=ok)
+    verdict = ("information only (B18)" if name in INFO_ONLY else "PASS" if ok else "FAIL") + f": mean <= {LIMIT_DB} dB"
+    print(f"  MEAN {mean:.2f} dB, worst {np.nanmax(d):.2f} dB   [{verdict}]")
+    return dict(rows=rows, mean=mean, worst=float(np.nanmax(d)), passed=ok, information_only=name in INFO_ONLY)
 
 
 def main():
@@ -155,11 +160,12 @@ def main():
                                    "pedal sound vs pedalD/U, at the fitted level (gain 0)")
         if "R3" in a.only:
             results["R3"] = report("R3", check_r3(a.render, a.samples, tmp),
-                                   f"damped release (V {VELOCITY_R3}, held {HOLD_S} s) vs harmL, from the peak, level-aligned")
+                                   f"damped release (V {VELOCITY_R3}, held {HOLD_S} s) vs harmL, from the peak, "
+                                   "level-aligned (information: the release string resonance is B18)")
     if a.json:
         with open(a.json, "w") as f:
             json.dump(results, f, indent=1)
-    return 0 if all(r["passed"] for r in results.values()) else 1
+    return 0 if all(r["passed"] for name, r in results.items() if name not in INFO_ONLY) else 1
 
 
 if __name__ == "__main__":

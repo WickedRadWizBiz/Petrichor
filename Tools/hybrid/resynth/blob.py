@@ -61,24 +61,26 @@ RELS       class R at the key (resynth/release.py, <model-dir>/release/release.n
              u8 first key (21), u8 first undamped key (90: no damper from here up), u8 extra decays E, u8 0,
              f32 damper split (Hz), f32 volume (dB, the SFZ's -37), f32 release amp_veltrack (0.82), f32 note
              amp_veltrack (0.73), f32 age decay (dB per second of note age, the SFZ's rt_decay 2), f32 start step (s,
-             256 / 48000), f32 staircase step (s, 128 / 48000), f32 extra decays [E] (1/s)
+             256 / 48000), f32 extra decays [E] (1/s)
              per key, ascending from the first (16 bytes): f32 damper rate below the split (1/s), f32 above (1/s; both
-               0 from the first undamped key), u32 global atoms, u16 local modes, u16 0
+               0 from the first undamped key), u32 global atoms, u16 local modes, u16 source ms (the length of the
+               rel<n> recording the table was fitted to, floored to whole ms: audit_blob's 2 % rule)
              global atoms, per key in order (12 bytes): u16 GLOB pole index, u8 start (start steps), u8 extra (0: none,
                i: extra decays [i - 1]), then L, R: i16 log-magnitude, i16 phase (STRG's units; silent floor re the key's
                largest release |A|, global and local together)
              local modes, per key in order (18 bytes): f32 frequency (Hz), f32 decay (1/s), u16 start (start steps),
                then L, R: i16 log-magnitude, i16 phase
-           A key's release noise: x_ch(t) = sum Re A exp((-decay + j 2 pi f)(t - t_s) - extra stair(t - t_s)), t >= t_s,
-           t_s = start x step after the release, stair(u) = floor(u / staircase step) x staircase step: a global atom
-           rings on its GLOB pole (the shared bank), its extra decay applied as a staircase (the engine re-injects
-           -(1 - exp(-extra x staircase step)) of the atom's own value at each step); a local mode is its own pole.
+           A key's release noise: x_ch(t) = sum Re A exp((-decay - extra + j 2 pi f)(t - t_s)), t >= t_s, t_s = start x
+           step after the release: a global atom without an extra decay rings on its GLOB pole (added to the shared
+           bank's state); one with an extra decay is played as its own mode on that pole's frequency, at the pole's
+           decay + extra (the engine's transient pool); a local mode is its own pole.
            A is in recording units at full scale (rel<n> as recorded), at the atom's own start. The engine's level is
            the SFZ's: 10^(volume / 20) x (1 - vt_rel (1 - (v / 127)^2)) / (1 - vt_note (1 - (v / 127)^2)) (the notes
            play without the SFZ's note veltrack) x 10^(-age decay x note age / 20).
 PEDL       the sustain pedal's own sound (resynth/pedal.py, <model-dir>/release/pedal.npz); u32 tables T (0: empty), and if
-             T > 0: f32 start step (s), then per table (8 bytes): u8 kind (0 down, 1 up), u8 variant (1, 2), u16 modes N,
-             f32 volume (dB: the SFZ's -20 down, -19 up), then per table in order, N modes as RELS's local modes
+             T > 0: f32 start step (s), then per table (12 bytes): u8 kind (0 down, 1 up), u8 variant (1, 2), u16 modes
+             N, f32 volume (dB: the SFZ's -20 down, -19 up), f32 source seconds (the recording's length: audit_blob's
+             2 % rule), then per table in order, N modes as RELS's local modes
 META       u32 length + credit string (UTF-8), then u32 anchors, per anchor in KEYS order:
            u8 key, 3 pad, f32 L/R correlation (layer 10 amplitudes, 0..1), f32 source seconds (the recording length
            the analysis used, so audit_blob can compare parameters to samples)
@@ -92,8 +94,9 @@ offset and the delay step in its header, a mode kind, the delay in 0.25 ms steps
 27 bands (the gate's third-octave bands to 16 kHz, not 24 to 8 kHz), band gains as i16 in 0.01 dB (soft layers
 sit more than 32 dB under the reference, beyond i8 at 0.25 dB), a pole kind (noise-floor poles), and the free4 alternative in the same section.
 RELS/PEDL (B11): the plan's "per-key amplitudes on the global poles + at most 16 local modes" for the release noise, with
-a start time per atom and an optional staircase extra decay (the bank's mid-range poles ring for seconds, the release
-noise there for a tenth of that); the damper's two rates per key; the SFZ's level rule in the header. No time series.
+a start time per atom and an optional extra decay (the bank's mid-range poles ring for seconds, the release noise
+there for a tenth of that); the damper's two rates per key; the SFZ's level rule in the header. A key's table (16 +
+12 atoms + 18 local modes, bytes) stays under 2 % of its rel<n> recording, like an anchor's. No time series.
 
 Velocity rule and nearest anchor are in resynth/model.py (layer_weights, anchor_for); PianoModel.cpp mirrors them.
 """
@@ -188,6 +191,8 @@ def build(model_dir):
 
 
 # --- class R (B11): the release and the pedal ----------------------------------------------------------------------
+RELS_HEADER = 32
+PEDL_TABLE_RECORD = 12
 RELS_KEY_RECORD = 16
 RELS_ATOM_RECORD = 12
 RELS_LOCAL_RECORD = 18
@@ -227,23 +232,26 @@ def build_rels(model_dir, m=None, glob_poles=None):
     first = int(z["first_key"])
     rates = np.asarray(z["damper_rates"], float)
     K = rates.shape[0]
-    extras = [float(e) for e in np.asarray(z["stair_decays"])]
+    extras = [float(e) for e in np.asarray(z["extra_decays"])]
     g_off, l_off = np.asarray(z["g_offset"]), np.asarray(z["l_offset"])
     assert len(g_off) == K + 1 and len(l_off) == K + 1
-    out = [struct.pack("<IBBBB7f", K, first, int(z["first_undamped_key"]), len(extras), 0,
+    out = [struct.pack("<IBBBB6f", K, first, int(z["first_undamped_key"]), len(extras), 0,
                        float(z["damper_split_hz"]), float(z["rel_volume_db"]), float(z["rel_veltrack"]),
-                       float(z["note_veltrack"]), float(z["rel_age_db_per_s"]), float(z["step"]) / RELS_FS,
-                       float(z["stair"]) / RELS_FS), struct.pack(f"<{len(extras)}f", *extras)]
+                       float(z["note_veltrack"]), float(z["rel_age_db_per_s"]), float(z["step"]) / RELS_FS),
+           struct.pack(f"<{len(extras)}f", *extras)]
     for i in range(K):
         ng, nl = int(g_off[i + 1] - g_off[i]), int(l_off[i + 1] - l_off[i])
         assert nl < 65536
-        out.append(struct.pack("<ffIHH", float(rates[i, 0]), float(rates[i, 1]), ng, nl, 0))
+        ms = int(z["rel_ms"][i]) if "rel_ms" in z.files else 0
+        assert 0 <= ms < 65536
+        out.append(struct.pack("<ffIHH", float(rates[i, 0]), float(rates[i, 1]), ng, nl, ms))
     ga, la = np.asarray(z["g_amp"]).reshape(-1, 2), np.asarray(z["l_amp"]).reshape(-1, 2)
     gq, ge = np.asarray(z["g_q"], int), np.asarray(z["g_extra"], float)
     lq = np.asarray(z["l_q"], int)
     atoms, locs = [], []
     for i in range(K):
         a0, a1, b0, b1 = int(g_off[i]), int(g_off[i + 1]), int(l_off[i]), int(l_off[i + 1])
+        assert np.all(np.diff(gq[a0:a1]) >= 0), "a key's atoms must be in start order (the engine walks them so)"
         if a1 == a0 and b1 == b0:
             continue
         recs = _amp_records(np.concatenate([ga[a0:a1], la[b0:b1]], axis=0))     # one silent floor per key
@@ -262,7 +270,7 @@ def build_rels(model_dir, m=None, glob_poles=None):
 
 
 def rels_length(K, E, atoms, locals_):
-    return 4 if K == 0 else 36 + 4 * E + RELS_KEY_RECORD * K + RELS_ATOM_RECORD * atoms + RELS_LOCAL_RECORD * locals_
+    return 4 if K == 0 else RELS_HEADER + 4 * E + RELS_KEY_RECORD * K + RELS_ATOM_RECORD * atoms + RELS_LOCAL_RECORD * locals_
 
 
 def build_pedl(model_dir):
@@ -280,7 +288,8 @@ def build_pedl(model_dir):
         f, d, q, amp = (np.asarray(z[f"{name}_{k}"]) for k in ("freq", "decay", "q", "amp"))
         n = len(f)
         assert n < 65536
-        heads.append(struct.pack("<BBHf", kind, variant, n, float(z["volume_db_D" if kind == 0 else "volume_db_U"])))
+        seconds = float(z[f"{name}_seconds"]) if f"{name}_seconds" in z.files else 0.0
+        heads.append(struct.pack("<BBHff", kind, variant, n, float(z["volume_db_D" if kind == 0 else "volume_db_U"]), seconds))
         recs = _amp_records(amp)
         for j in range(n):
             assert 0 <= int(q[j]) < 65536
@@ -289,7 +298,7 @@ def build_pedl(model_dir):
 
 
 def pedl_length(T, modes):
-    return 4 if T == 0 else 8 + 8 * T + RELS_LOCAL_RECORD * modes
+    return 4 if T == 0 else 8 + PEDL_TABLE_RECORD * T + RELS_LOCAL_RECORD * modes
 
 
 def _amp_at(payload, at):
@@ -299,7 +308,7 @@ def _amp_at(payload, at):
 
 def decode_rels(payload):
     """RELS -> None (empty) or dict(first_key, first_undamped, split, volume_db, rel_veltrack, note_veltrack,
-    age_db_per_s, step, stair, extras, keys: [dict(damp_lo, damp_hi, atoms: [dict(pole, start, extra, amp)],
+    age_db_per_s, step, extras, keys: [dict(damp_lo, damp_hi, atoms: [dict(pole, start, extra, amp)],
     local: [dict(freq, decay, start, amp)])]) with amp = [(dB or None, rad)] x (L, R)."""
     K = struct.unpack_from("<I", payload, 0)[0]
     if K == 0:
@@ -307,13 +316,13 @@ def decode_rels(payload):
             raise ValueError("empty RELS must be 4 bytes")
         return None
     first, undamped, E, _z = struct.unpack_from("<BBBB", payload, 4)
-    split, vol, vtr, vtn, age, step, stair = struct.unpack_from("<7f", payload, 8)
-    extras = list(struct.unpack_from(f"<{E}f", payload, 36))
-    pos = 36 + 4 * E
+    split, vol, vtr, vtn, age, step = struct.unpack_from("<6f", payload, 8)
+    extras = list(struct.unpack_from(f"<{E}f", payload, RELS_HEADER))
+    pos = RELS_HEADER + 4 * E
     keys = []
     for _ in range(K):
-        lo, hi, ng, nl, _z2 = struct.unpack_from("<ffIHH", payload, pos)
-        keys.append(dict(damp_lo=lo, damp_hi=hi, n_atoms=ng, n_local=nl))
+        lo, hi, ng, nl, ms = struct.unpack_from("<ffIHH", payload, pos)
+        keys.append(dict(damp_lo=lo, damp_hi=hi, n_atoms=ng, n_local=nl, source_ms=ms))
         pos += RELS_KEY_RECORD
     if len(payload) != rels_length(K, E, sum(k["n_atoms"] for k in keys), sum(k["n_local"] for k in keys)):
         raise ValueError("RELS length does not match its counts")
@@ -332,11 +341,12 @@ def decode_rels(payload):
             k["local"].append(dict(freq=f, decay=d, start=st, amp=_amp_at(payload, pos + 10)))
             pos += RELS_LOCAL_RECORD
     return dict(first_key=first, first_undamped=undamped, split=split, volume_db=vol, rel_veltrack=vtr,
-                note_veltrack=vtn, age_db_per_s=age, step=step, stair=stair, extras=extras, keys=keys)
+                note_veltrack=vtn, age_db_per_s=age, step=step, extras=extras, keys=keys)
 
 
 def decode_pedl(payload):
-    """PEDL -> None (empty) or dict(step, tables: [dict(kind, variant, volume_db, modes: [dict(freq, decay, start, amp)])])."""
+    """PEDL -> None (empty) or dict(step, tables: [dict(kind, variant, volume_db, seconds, modes: [dict(freq, decay, start,
+    amp)])])."""
     T = struct.unpack_from("<I", payload, 0)[0]
     if T == 0:
         if len(payload) != 4:
@@ -345,9 +355,9 @@ def decode_pedl(payload):
     step = struct.unpack_from("<f", payload, 4)[0]
     pos, tabs = 8, []
     for _ in range(T):
-        kind, variant, n, vol = struct.unpack_from("<BBHf", payload, pos)
-        tabs.append(dict(kind=kind, variant=variant, n=n, volume_db=vol, modes=[]))
-        pos += 8
+        kind, variant, n, vol, seconds = struct.unpack_from("<BBHff", payload, pos)
+        tabs.append(dict(kind=kind, variant=variant, n=n, volume_db=vol, seconds=seconds, modes=[]))
+        pos += PEDL_TABLE_RECORD
     if len(payload) != pedl_length(T, sum(t["n"] for t in tabs)):
         raise ValueError("PEDL length does not match its counts")
     for t in tabs:

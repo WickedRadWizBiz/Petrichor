@@ -27,9 +27,10 @@ reads every .npz beside the anchors, never sees it):
 
   NOISE    The release noise of each key (rel<n>, n = key - 20), as modes: at most N_GLOBAL atoms on the global poles
            (class G, the shared bank: a pole, a start on the 256-sample grid up to NOISE_ONSET_MAX_S and, from
-           STAIR_MIN_HZ up, an optional extra decay of STAIR_DECAYS applied as a staircase every 128 samples, since the
-           bank's mid-range poles ring for seconds) plus at most N_LOCAL local modes (third-octave centres x
-           LOCAL_DECAYS, own poles in the transient pool). The fit is in the gate's own terms (resynth/bandfit.py):
+           EXTRA_MIN_HZ up, an optional extra decay of EXTRA_DECAYS, since the bank's mid-range poles ring for seconds
+           and the noise there falls in a tenth of that; the engine plays such an atom as its own mode in the
+           transient pool, at its pole's frequency and decay + extra, exactly) plus at most N_LOCAL local modes
+           (third-octave centres x LOCAL_DECAYS, own poles in the transient pool). The fit is in the gate's own terms (resynth/bandfit.py):
            non-negative weights on the third-octave band energies of the gate's STFT frames, each mode's energy
            profile computed exactly from its STFT, by multiplicative updates (beta = 0.5); pruned to the budgets
            iteratively (bandfit.prune: halve, refit, repeat); then each atom's sign and gain polished on the real
@@ -37,7 +38,10 @@ reads every .npz beside the anchors, never sees it):
            frames cannot see phase; a step start would click). Rows past the recording's end ask for 30 dB under its
            last frames, so slow poles do not ring on. Amplitudes are in recording units at full scale, as rel<n> was
            recorded; the engine applies the SFZ's rule (volume -37 dB, amp_veltrack 82 against the notes' 73,
-           rt_decay 2 dB/s of note age). N_GLOBAL = 512: the audit's bound on any per-key table.
+           rt_decay 2 dB/s of note age). Budget: a key's table (16 + 12 N_GLOBAL + 18 N_LOCAL bytes) stays under 2 %
+           of its recording (0.456 s, 16-bit stereo: 87,552 bytes), audit_blob's rule for every table derived from a
+           recording: N_LOCAL = 16 and N_GLOBAL = 120 atoms (1,744 bytes) for the 0.456 s recordings, 102 and 105
+           for rel76 and rel81 (keys 96 and 101, 0.40 and 0.41 s). RELS stores each recording's length for the audit.
 
 Everything here runs from the recordings and the model directory (global.npz for the poles, the anchors for the
 natural string rates); it never edits the S/G/K content. Needs numpy, scipy and soundfile.
@@ -72,7 +76,6 @@ REL_VELTRACK = 0.82
 NOTE_VELTRACK = 0.73
 REL_AGE_DB_PER_S = 2.0
 
-N_LOCAL = 16
 DROP_DB = 20.0
 
 
@@ -192,11 +195,26 @@ NOISE_TAIL_S = 1.2           # rows to 1.2 s: past the recording (0.46 s) they a
 NOISE_ONSET_MAX_S = 0.36     # start times on the grid up to here (the sub-events of rel<n> lie within 0.35 s)
 NOISE_Q_STRIDE = 2           # start grid: every 2 x 256 samples (10.7 ms; the gate's hop is 21.3 ms)
 TAIL_DROP_DB = 30.0          # past the recording: 30 dB under its last frames
-N_GLOBAL = 512               # stored (pole, start, extra decay) atoms per key, both channels together (audit: a per-key
-                             # table holds at most 512 records)
+REL_SECONDS = 0.456          # every rel<n> recording (two are shorter: 0.41, 0.40 s)
+TABLE_LIMIT = 0.02           # audit_blob: a table's bytes under 2 % of its recording's (16-bit stereo)
+N_LOCAL = 16                 # local modes per key
+
+
+def rel_ms(samples, key):
+    """The length of rel<key - 20> as recorded (whole ms, floored): the source its table is measured against."""
+    return int(sf.info(os.path.join(samples, f"rel{key - 20}.flac")).frames * 1000 // FS)
+
+
+def atom_budget(ms):
+    """Atoms a key's table may hold beside N_LOCAL local modes under the 2 % rule (RELS: 16 bytes per key, 12 per
+    atom, 18 per local mode, against 16-bit stereo of the recording's length)."""
+    return int((TABLE_LIMIT * ms / 1000.0 * FS * 4 - 16 - 18 * N_LOCAL) // 12)
+
+
+N_GLOBAL = atom_budget(int(REL_SECONDS * 1000))   # 120 (rel76 and rel81, keys 96 and 101, are shorter: 102 and 105)
 LOCAL_DECAYS = (20.0, 40.0, 80.0, 160.0)
-STAIR_MIN_HZ = 500.0
-STAIR_DECAYS = (25.0, 60.0)
+EXTRA_MIN_HZ = 500.0
+EXTRA_DECAYS = (25.0, 60.0)
 
 
 def trimmed(x):
@@ -240,10 +258,9 @@ def noise_targets(x, frames):
 
 class NoiseDictionary:
     """The atoms a release noise is built from, as band-energy profiles over `frames` frames:
-      global: a class G pole (kinds 0 and 1, below 16.5 kHz), as it rings (extra 0) or, from STAIR_MIN_HZ up, with
-              an extra decay of STAIR_DECAYS (1/s) applied as a staircase (the engine re-injects -(1 - r) of the
-              atom's own value every STAIR samples into the shared pole: the bank's mid-range poles ring for seconds,
-              the noise there falls in a tenth of that);
+      global: a class G pole (kinds 0 and 1, below 16.5 kHz), as it rings (extra 0) or, from EXTRA_MIN_HZ up, with
+              an extra decay of EXTRA_DECAYS (1/s) on top of the pole's (the bank's mid-range poles ring for seconds,
+              the noise there falls in a tenth of that; the engine plays such an atom as its own pool mode);
       local:  third-octave centre frequencies x LOCAL_DECAYS (own poles, in the transient pool)."""
 
     def __init__(self, glob, frames):
@@ -253,8 +270,8 @@ class NoiseDictionary:
         kind = np.asarray(glob["kind"])
         gidx = np.flatnonzero((kind != 2) & (g_f < 16500.0) & (g_d > 0))
         gp, ex = [], []
-        for e in (0.0,) + tuple(STAIR_DECAYS):
-            sel = gidx if e == 0.0 else gidx[g_f[gidx] >= STAIR_MIN_HZ]
+        for e in (0.0,) + tuple(EXTRA_DECAYS):
+            sel = gidx if e == 0.0 else gidx[g_f[gidx] >= EXTRA_MIN_HZ]
             gp.append(sel)
             ex.append(np.full(len(sel), e))
         self.gpole = np.concatenate(gp)                 # class G pole index of each global atom
@@ -337,7 +354,7 @@ def synth_noise(fit, nd, n):
 
 
 # ----------------------------------------------------------------------------------------------- output
-def save(path, rates, fits, nd, glob, stats):
+def save(path, rates, fits, nd, glob, stats, ms):
     """release.npz: the damper rates, the SFZ rule and every key's noise atoms (concatenated, with per-key offsets)."""
     from resynth import bandfit as bf
     keys = list(range(FIRST_KEY, LAST_KEY + 1))
@@ -359,13 +376,14 @@ def save(path, rates, fits, nd, glob, stats):
         first_key=FIRST_KEY, first_undamped_key=FIRST_UNDAMPED_KEY, damper_split_hz=DAMPER_SPLIT_HZ,
         damper_rates=np.asarray(rates, float),
         rel_volume_db=REL_VOLUME_DB, rel_veltrack=REL_VELTRACK, note_veltrack=NOTE_VELTRACK,
-        rel_age_db_per_s=REL_AGE_DB_PER_S, step=bf.STEP, stair=bf.STAIR, stair_decays=np.asarray(STAIR_DECAYS),
+        rel_age_db_per_s=REL_AGE_DB_PER_S, step=bf.STEP, extra_decays=np.asarray(EXTRA_DECAYS),
         g_offset=np.asarray(g_off, np.int64), g_pole=gp, g_q=np.asarray(gq, np.int32), g_extra=np.asarray(ge, float),
         g_amp=np.asarray(ga, complex).reshape(-1, 2),
         g_pole_freq=np.asarray(glob["freq"], float)[gp] if len(gp) else np.zeros(0),
         g_pole_decay=np.asarray(glob["decay"], float)[gp] if len(gp) else np.zeros(0),
         l_offset=np.asarray(l_off, np.int64), l_freq=np.asarray(lf, float), l_decay=np.asarray(ld, float),
         l_q=np.asarray(lq, np.int32), l_amp=np.asarray(la, complex).reshape(-1, 2),
+        rel_ms=np.asarray([ms.get(k, 0) for k in keys], np.int32),
         stats=np.array(json.dumps(stats)))
     tmp = path + ".tmp.npz"
     np.savez_compressed(tmp, **arrays)
@@ -391,7 +409,7 @@ def _fit_key(k):
     """One key's noise fit (a worker of main's pool: the dictionary is the parent's, shared by fork)."""
     nd, q_max, samples = _WORK["nd"], _WORK["q_max"], _WORK["samples"]
     x = load_rel(samples, k)
-    fit = fit_noise(x, nd, q_max, seed=k)
+    fit = fit_noise(x, nd, q_max, n_global=min(N_GLOBAL, atom_budget(rel_ms(samples, k))), seed=k)
     return k, fit, score_noise(x, synth_noise(fit, nd, len(x)))
 
 
@@ -436,7 +454,7 @@ def main():
     if pool is not None:
         pool.close()
         pool.join()
-    save(out, rates, fits, nd, m.global_modes, dict(noise=stats))
+    save(out, rates, fits, nd, m.global_modes, dict(noise=stats), {k: rel_ms(a.samples, k) for k in keys})
     print(f"wrote {out}")
     if a.report:
         with open(a.report, "w") as f:

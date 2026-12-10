@@ -21,19 +21,12 @@ FS = 48000
 NPERSEG, HOP = 2048, 1024
 SUB = 4
 STEP = HOP // SUB                    # 256 samples, 5.3 ms
-STAIR = 128                          # staircase step (samples): see stair_time
 EDGES = 31.25 * 2 ** (np.arange(0, 30) / 3)
 EDGES = EDGES[EDGES <= 16500]
 NB = len(EDGES) - 1
 _BINS = np.fft.rfftfreq(NPERSEG, 1.0 / FS)
 IND = np.array([((_BINS >= EDGES[i]) & (_BINS < EDGES[i + 1])).astype(np.float64) for i in range(NB)])
 CENTRES = np.sqrt(EDGES[:-1] * EDGES[1:])
-
-
-def stair_time(tau):
-    """The staircase clock (s): an extra decay e acts as exp(-e stair_time(t)), one step every STAIR samples (the
-    engine multiplies a shared pole's contribution by exp(-e STAIR / fs) at each step by re-injection)."""
-    return np.floor(np.asarray(tau) * FS / STAIR + 1e-9) * (STAIR / FS)
 
 
 def band_energy(x):
@@ -70,7 +63,7 @@ class Dictionary:
                 s = self.decay[b0:b0 + batch, None]
                 e = self.extra[b0:b0 + batch, None]
                 tau = np.maximum(tt, 0.0)
-                env = np.where(on, np.exp(-s * tau - e * stair_time(tau)), 0.0)
+                env = np.where(on, np.exp(-(s + e) * tau), 0.0)
                 ph = 2 * math.pi * f * tt
                 _f, _t, Z = signal.stft(env * np.sin(ph), FS, nperseg=NPERSEG, noverlap=NPERSEG - HOP, axis=-1)
                 E = np.einsum("bf,pfk->pbk", IND, np.abs(Z) ** 2)
@@ -171,8 +164,8 @@ def sine_phase(n, rng):
 
 
 def synth(freq, decay, start, amp, n, extra=None):
-    """sum_i Re amp_i exp((-decay_i + j 2 pi freq_i)(t - start_i) - extra_i stair_time(t - start_i)) for t >= start_i
-    (start in samples, n samples)."""
+    """sum_i Re amp_i exp((-decay_i - extra_i + j 2 pi freq_i)(t - start_i)) for t >= start_i (start in samples,
+    n samples; extra_i, an atom's own decay on top of its pole's, defaults to 0)."""
     y = np.zeros(n)
     extra = np.zeros(len(freq)) if extra is None else extra
     for f, s, t0, a, e in zip(freq, decay, start, amp, extra):
@@ -180,7 +173,7 @@ def synth(freq, decay, start, amp, n, extra=None):
         if t0 >= n or a == 0:
             continue
         tt = np.arange(n - t0) / FS
-        y[t0:] += np.real(a * np.exp((-s + 2j * math.pi * f) * tt - e * stair_time(tt)))
+        y[t0:] += np.real(a * np.exp((-s - e + 2j * math.pi * f) * tt))
     return y
 
 
@@ -217,7 +210,7 @@ def optimise_signs(freq, decay, start, mag, target_db, mask, n, signs, passes=4,
         on = tt >= 0
         ex = (np.zeros(J) if extra is None else np.asarray(extra))[sl, None]
         x = np.where(on, np.asarray(mag)[sl, None] * np.exp(-np.asarray(decay)[sl, None] * np.maximum(tt, 0)
-                                                           - ex * stair_time(np.maximum(tt, 0)))
+                                                           - ex * np.maximum(tt, 0))
                      * np.sin(2 * math.pi * np.asarray(freq)[sl, None] * tt), 0.0)
         _f, _t, Z = signal.stft(x, FS, nperseg=NPERSEG, noverlap=NPERSEG - HOP, axis=-1)
         Z = Z[:, :, :K]
