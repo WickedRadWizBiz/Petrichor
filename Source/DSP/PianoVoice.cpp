@@ -232,6 +232,7 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
     buildForce (s, h, modelStrike);
 
     float hammerEnergy = 0.0f;
+    bodyStrike = BodyStrike{};
     if (modelStrike)
         strikeModel (midiKey, k, v, c, h, s, absorbingDistance, hammerEnergy);
     else
@@ -533,6 +534,30 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     // places that onset on the contact's first sample (after the hammer jitter).
     const double onsetSamples = std::ceil ((double) pm.onsetAt (a, blend) * (double) fs - 1.0e-9);
     const double tOn = onsetSamples / (double) fs;
+
+    // The body's hand-over (PianoBody, classes G and K): the anchor and velocity (not transposed: the body and
+    // the strike belong to the anchor), the strings' onset sample in the anchor's frame and where it lands
+    // (the contact's first sample), and the contact itself - hammer revoicing and the re-contact taps (never
+    // the crack). Absorption and (1 - c) as the strings get them.
+    bodyStrike.valid = true;
+    bodyStrike.anchor = a;
+    bodyStrike.velocity = midiVelocity;
+    bodyStrike.onsetSeconds = (double) pm.onsetAt (a, blend);
+    bodyStrike.onsetSample = onsetSamples;
+    bodyStrike.delaySamples = std::max (stepAt, 0);
+    bodyStrike.gain = (1.0f - c) * dbToGain (kModelGainDb);
+    bodyStrike.absorbingDistance = absorbingDistance;
+    bodyStrike.impulseRatio = h.impulse / std::max (h.impulseMeasured, 1.0e-6f);
+    bodyStrike.thetaCur = 1.0f / (kTwoPi * h.corner);
+    bodyStrike.thetaMeas = 1.0f / (kTwoPi * h.cornerMeasured);
+    bodyStrike.order = h.order;
+    bodyStrike.taps = std::min (tapCount, BodyStrike::kMaxTaps);
+    for (int t = 0; t < bodyStrike.taps; ++t)
+    {
+        bodyStrike.tapDelay[t] = tapDelay[t];
+        bodyStrike.tapGain[t] = tapGain[t];
+        bodyStrike.tapCoef[t] = tapCoef[t];
+    }
 
     const float unisonScale = std::max (s.unisonCents, 0.0f) / 1.2f;  // 1.2 cents (default) = as recorded
     const float unaCorda = s.softPedal ? 1.5f : 1.0f;                  // one string struck: the others ring more

@@ -28,8 +28,11 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     rain.prepare (sampleRate, 0xDA1Bu);
     air.prepare (sampleRate, 0xA1Bu);
 
+    body.prepare (sampleRate);
+    body.setStereoWidth (params.stereoWidth);
+
     sympathetic.prepare (sampleRate);
-    for (auto* b : { &voiceLeft, &voiceRight, &pianoMono, &pianoLeft, &pianoRight, &patterLeft, &patterRight })
+    for (auto* b : { &voiceLeft, &voiceRight, &bodyLeft, &bodyRight, &pianoMono, &pianoLeft, &pianoRight, &patterLeft, &patterRight })
         b->assign (kControlBlock, 0.0f);
 
     pianoFollow = PianoFollow{};
@@ -66,6 +69,14 @@ StrikeSettings PetrichorEngine::makeStrikeSettings() const noexcept
     s.stereoWidth    = params.stereoWidth;
     s.softPedal      = softPedal;
     return s;
+}
+
+void PetrichorEngine::strikeVoice (PianoVoice& v, int key, float velocity01, const StrikeSettings& s) noexcept
+{
+    // The voice's next rendered sample is the body's: the strike's body and strike modes land in step with
+    // its strings (the body ignores Piano II's strikes).
+    v.strike (key, velocity01, s);
+    body.strike (v.getBodyStrike());
 }
 
 int PetrichorEngine::findVoiceForKey (int key) const noexcept
@@ -129,7 +140,7 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
     if (index >= 0 && ! voices[(size_t) index].hasPending)
     {
         // Re-striking a sounding string adds to its motion (linear superposition).
-        voices[(size_t) index].voice.strike (midiKey, velocity01, makeStrikeSettings());
+        strikeVoice (voices[(size_t) index].voice, midiKey, velocity01, makeStrikeSettings());
     }
     else
     {
@@ -146,7 +157,7 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
         else
         {
             slot.hasPending = false;
-            slot.voice.strike (midiKey, velocity01, makeStrikeSettings());
+            strikeVoice (slot.voice, midiKey, velocity01, makeStrikeSettings());
         }
     }
 
@@ -204,6 +215,7 @@ void PetrichorEngine::allSoundOff() noexcept
         slot.voice.kill();
         slot.keyHeld = slot.hasPending = false;
     }
+    body.clear();
     sympathetic.clear();
     sustainPedal = softPedal = false;
 }
@@ -256,12 +268,15 @@ void PetrichorEngine::controlTick (float dt) noexcept
 
     const StrikeSettings strikeSettings = makeStrikeSettings();
 
+    body.setStereoWidth (params.stereoWidth);
+    body.controlTick();
+
     for (auto& slot : voices)
     {
         if (slot.hasPending && ! slot.voice.isActive())
         {
             slot.hasPending = false;
-            slot.voice.strike (slot.pendingKey, slot.pendingVelocity, strikeSettings);
+            strikeVoice (slot.voice, slot.pendingKey, slot.pendingVelocity, strikeSettings);
             if (! slot.keyHeld && ! sustainPedal)
                 slot.voice.startDamper();
         }
@@ -337,6 +352,19 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
         {
             pianoLeft[(size_t) i]  += voiceLeft[(size_t) i] * g;
             pianoRight[(size_t) i] += voiceRight[(size_t) i] * g;
+            g += voiceGainStep;
+        }
+    }
+
+    // Piano I's body and strike modes (shared by every voice), at the voices' level.
+    if (! body.isIdle())
+    {
+        body.render (bodyLeft.data(), bodyRight.data(), n);
+        float g = voiceGainStart;
+        for (int i = 0; i < n; ++i)
+        {
+            pianoLeft[(size_t) i]  += bodyLeft[(size_t) i] * g;
+            pianoRight[(size_t) i] += bodyRight[(size_t) i] * g;
             g += voiceGainStep;
         }
     }

@@ -12,6 +12,9 @@
 //                                           --note; one event per line `time_s key velocity duration_s` (# comments allowed),
 //                                           note-on at time_s, note-off duration_s later, both sample-accurate
 //                                           (used by Tools/abtest for the blind A/B page)
+// --note and --events read two switches from the environment, the same as Tools/hybrid/render_model.py's:
+//   PETRICHOR_BODY=off    without Piano I's body bank (class G)      PETRICHOR_STRIKE=off   without its strike modes (K)
+// (Tools/hybrid/null_test.py --classes strings uses both to isolate the strings).
 
 #include <algorithm>
 #include <cmath>
@@ -407,6 +410,13 @@ void calibrate (float character, int step)
 
 } // namespace
 
+/** PETRICHOR_BODY / PETRICHOR_STRIKE = off: Piano I without its body bank / strike modes (see the top). */
+void applyClassSwitches (PetrichorEngine& e)
+{
+    auto off = [] (const char* name) { const char* v = std::getenv (name); return v != nullptr && std::string (v) == "off"; };
+    e.setModelClasses (! off ("PETRICHOR_BODY"), ! off ("PETRICHOR_STRIKE"));
+}
+
 // One bare note for measurement against the recordings (Tools/hybrid/compare_to_recordings.py):
 // no weather, no crack, no air absorption; the stereo width as given (the factory default: Piano I's
 // recorded image); sympathetic strings off unless asked for.
@@ -422,6 +432,7 @@ int renderBareNote (int key, int velocity, double seconds, float character, floa
         e.setParams (p); // prepare() then starts its smoothed gains at these settings
     e.prepare (kSampleRate, 256);
     e.setParams (p);
+    applyClassSwitches (e);
     e.noteOn (key, velocity);
     const size_t n = (size_t) (seconds * kSampleRate);
     std::vector<float> left (n), right (n);
@@ -456,6 +467,7 @@ int renderBareEvents (const std::string& eventsPath, double seconds, float chara
     p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = 0.0f;
     p.masterDb = 0.0f; p.character = character;
     e.setParams (p);
+    applyClassSwitches (e);
 
     const size_t n = (size_t) (seconds * kSampleRate);
     std::vector<float> left (n), right (n);

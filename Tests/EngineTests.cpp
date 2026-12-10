@@ -786,6 +786,341 @@ void testPianoIIsSynthesised()
     CHECK (pp < mf - 3.0 && mf < ff - 3.0, "velocity layers");
 }
 
+//==============================================================================
+// Piano I's body (PianoBody): class G (the global bank) and class K (the strike modes).
+
+/** A strike of anchor a at a MIDI velocity, as PianoVoice hands it to the body: the recorded hammer, one contact. */
+BodyStrike bodyStrikeFor (int a, float velocity, int delaySamples = 0)
+{
+    const auto& pm = PianoModel::instance();
+    BodyStrike s;
+    s.valid = true;
+    s.anchor = a;
+    s.velocity = velocity;
+    s.onsetSeconds = (double) pm.onsetAt (a, pm.layerBlend (velocity));
+    s.onsetSample = std::ceil (s.onsetSeconds * kFs - 1.0e-9);
+    s.delaySamples = delaySamples;
+    s.gain = 1.0f;
+    s.thetaCur = s.thetaMeas = 1.0e-4f;
+    s.order = 2.5f;
+    s.taps = 1;
+    s.tapGain[0] = 1.0f;
+    s.tapCoef[0] = 1.0f;
+    return s;
+}
+
+/** Renders a standalone body: strikes at sample 0, control ticks every 32 samples (as the engine does). */
+void renderBody (PianoBody& body, const std::vector<BodyStrike>& strikes, size_t length, std::vector<float>& l,
+                 std::vector<float>& r, const std::function<void (size_t)>& each = {})
+{
+    for (const auto& s : strikes)
+        body.strike (s);
+    l.assign (length, 0.0f);
+    r.assign (length, 0.0f);
+    for (size_t pos = 0; pos < length; pos += 32)
+    {
+        body.controlTick();
+        body.render (l.data() + pos, r.data() + pos, (int) std::min<size_t> (32, length - pos));
+        if (each)
+            each (pos);
+    }
+}
+
+/** Double-precision synthesis of one strike's classes G and K by the reference renderer's rule: model time
+    T = (onsetSample + n - delay) / fs at output sample n; G is sum Re(A e^(lambda T)) from the strings' first
+    sample; strike mode i is Re(A e^(lambda (T - t_i))) from ceil(t_i fs), t_i = onset - pre + delay_i. */
+void bodyReference (const BodyStrike& s, size_t length, bool global, bool strike, std::vector<double>& l, std::vector<double>& r)
+{
+    const auto& pm = PianoModel::instance();
+    l.assign (length, 0.0);
+    r.assign (length, 0.0);
+    const int a = s.anchor;
+    auto add = [&] (std::complex<double> al, std::complex<double> ar, double sigma, double f, long first, double t0) {
+        const std::complex<double> lambda (-sigma, 2.0 * M_PI * f);
+        first = std::max (first, 0L);
+        const double t = (s.onsetSample + (double) first - (double) s.delaySamples) / kFs - t0;
+        const std::complex<double> z = std::exp (lambda / kFs);
+        std::complex<double> x = std::exp (lambda * t) * (double) s.gain;
+        for (size_t n = (size_t) first; n < length; ++n, x *= z)
+        {
+            l[n] += (al * x).real();
+            r[n] += (ar * x).real();
+        }
+    };
+    if (global)
+    {
+        const auto blend = pm.bodyBlend (s.velocity);
+        std::vector<float> gains ((size_t) std::max (1, pm.bodyBands()));
+        pm.bodyGainsDb (a, blend, gains.data());
+        for (int p = 0; p < pm.bodyPoles(); ++p)
+        {
+            if (pm.bodyKind (p) == PianoModel::kBodyNoiseFloor || ! ((double) pm.bodyFreq (p) < 0.49 * kFs))
+                continue;
+            std::complex<double> amp[2];
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float lm = 0, ph = 0;
+                if (pm.bodyLogAmplitude (a, p, ch, blend, gains.data(), lm, ph))
+                    amp[ch] = std::polar (std::exp ((double) lm), (double) ph);
+            }
+            add (amp[0], amp[1], pm.bodyDecay (p), pm.bodyFreq (p), (long) s.delaySamples, 0.0);
+        }
+    }
+    if (strike)
+    {
+        const auto blend = pm.strikeBlend (s.velocity);
+        for (int i = 0; i < pm.strikeModeCount (a); ++i)
+        {
+            if (! ((double) pm.strikeFreq (a, i) < 0.49 * kFs))
+                continue;
+            const auto al = pm.strikeAmplitudeAt (a, i, blend, 0), ar = pm.strikeAmplitudeAt (a, i, blend, 1);
+            const double ti = s.onsetSeconds - pm.strikePre() + pm.strikeDelaySteps (a, i) * pm.strikeStep();
+            const double ki = std::ceil (ti * kFs - 1.0e-9);
+            add (std::complex<double> (al.real(), al.imag()), std::complex<double> (ar.real(), ar.imag()),
+                 pm.strikeDecay (a, i), pm.strikeFreq (a, i), (long) (ki - s.onsetSample) + s.delaySamples, ti);
+        }
+    }
+}
+
+void testPianoBody()
+{
+    std::printf ("Piano I body: the global bank (G) and the strike modes (K)\n");
+    const auto& pm = PianoModel::instance();
+    CHECK (pm.bodyPoles() > 0 && pm.maxStrikeModes() > 0, "the model holds a body (%d poles) and strike modes (%d at most)",
+           pm.bodyPoles(), pm.maxStrikeModes());
+    if (pm.bodyPoles() == 0 || pm.maxStrikeModes() == 0)
+        return;
+
+    // Velocity: the body's stored layers and the strike modes' layers blend between their centres; below the
+    // first, its values x v / v_first.
+    for (int i = 0; i < pm.bodyStoredLayers(); ++i)
+    {
+        const float c = (float) pm.layerCentre (pm.bodyStoredLayer (i) - 1);
+        const auto b = pm.bodyBlend (c);
+        CHECK (b.count == 1 && b.index[0] == i && b.scale == 1.0f, "body blend at stored layer %d", pm.bodyStoredLayer (i));
+        if (i + 1 < pm.bodyStoredLayers())
+        {
+            const auto m = pm.bodyBlend (0.5f * (c + (float) pm.layerCentre (pm.bodyStoredLayer (i + 1) - 1)));
+            CHECK (m.count == 2 && m.index[0] == i && std::abs (m.weight[1] - 0.5f) < 1e-6f, "body blend half way after layer %d", i);
+        }
+    }
+    {
+        const float first = (float) pm.layerCentre (pm.bodyStoredLayer (0) - 1);
+        const auto b = pm.bodyBlend (0.5f * first);
+        CHECK (b.count == 1 && b.index[0] == 0 && std::abs (b.scale - 0.5f) < 1e-6f, "body below its first layer: scale %f", b.scale);
+        const float firstK = (float) pm.layerCentre (pm.strikeStoredLayer (0) - 1);
+        const auto k = pm.strikeBlend (0.5f * firstK);
+        CHECK (k.count == 1 && k.index[0] == 0 && std::abs (k.weight[0] - 0.5f) < 1e-6f, "strike modes below their first layer");
+        const auto top = pm.strikeBlend (127.0f);
+        CHECK (top.count == 1 && top.index[0] == pm.strikeStoredLayers() - 1 && top.weight[0] == 1.0f, "strike modes above the last");
+    }
+
+    // Exactness: the float bank and pool against a double-precision synthesis of the same poles (G + K),
+    // at stored and interpolated velocities, with the strings' first sample late by a jitter.
+    int d = 0;
+    const int cases[4][3] = { { 21, 50, 0 }, { 60, 60, 17 }, { 75, 124, 5 }, { 105, 92, 31 } };
+    std::vector<float> l, r;
+    std::vector<double> rl, rr;
+    for (const auto& c : cases)
+    {
+        const int a = pm.nearestAnchor (c[0], d);
+        const auto s = bodyStrikeFor (a, (float) c[1], c[2]);
+        PianoBody body;
+        body.prepare (kFs);
+        body.setStereoWidth (0.7f);
+        const size_t length = (size_t) (1.0 * kFs);
+        renderBody (body, { s }, length, l, r);
+        bodyReference (s, length, true, true, rl, rr);
+        double err = 0.0, sig = 0.0, early = 0.0;
+        for (size_t t = 0; t < length; ++t)
+        {
+            err += (l[t] - rl[t]) * (l[t] - rl[t]) + (r[t] - rr[t]) * (r[t] - rr[t]);
+            sig += rl[t] * rl[t] + rr[t] * rr[t];
+            if (t < (size_t) c[2])
+                early += (double) l[t] * l[t] + (double) r[t] * r[t];
+        }
+        const double nullDb = 10.0 * std::log10 (err / std::max (sig, 1.0e-30));
+        std::printf ("  anchor %d V=%d (strings from sample %d): %d poles, %d strike modes, body vs synthesis %.1f dB\n",
+                     pm.anchorKey (a), c[1], c[2], body.getGlobalPoles(), pm.strikeModeCount (a), nullDb);
+        CHECK (nullDb < -60.0 && sig > 0.0, "anchor %d V=%d: the body is the model (%f dB)", pm.anchorKey (a), c[1], nullDb);
+        CHECK (early == 0.0, "anchor %d: nothing before the strings' first sample", pm.anchorKey (a));
+    }
+
+    // The strike's controls on the body: re-contacts are delayed, scaled copies; hammer revoicing and
+    // distance act per pole; stereo width 0 folds the body to mono.
+    const int a60 = pm.nearestAnchor (60, d);
+    const size_t len = (size_t) (0.8 * kFs);
+    auto run = [&] (const BodyStrike& s, std::vector<float>& ol, std::vector<float>& orr, float width = 0.7f) {
+        PianoBody body;
+        body.prepare (kFs);
+        body.setStereoWidth (width);
+        renderBody (body, { s }, len, ol, orr);
+    };
+    std::vector<float> l1, r1, l2, r2;
+    const auto base = bodyStrikeFor (a60, 80.0f);
+    run (base, l1, r1);
+    {
+        auto two = base;
+        two.taps = 2;
+        two.tapDelay[1] = 173;
+        two.tapGain[1] = 0.5f;
+        two.tapCoef[1] = 1.0f;
+        run (two, l2, r2);
+        double err = 0.0, sig = 0.0;
+        for (size_t t = 0; t < len; ++t)
+        {
+            const double el = l1[t] + (t >= 173 ? 0.5 * l1[t - 173] : 0.0), er = r1[t] + (t >= 173 ? 0.5 * r1[t - 173] : 0.0);
+            err += (l2[t] - el) * (l2[t] - el) + (r2[t] - er) * (r2[t] - er);
+            sig += el * el + er * er;
+        }
+        const double nullDb = 10.0 * std::log10 (err / sig);
+        std::printf ("  a re-contact at 173 samples, gain 0.5: %.1f dB from the delayed copy\n", nullDb);
+        CHECK (nullDb < -70.0, "a re-contact adds a delayed, scaled copy (%f dB)", nullDb);
+    }
+    auto bandEnergy = [&] (const std::vector<float>& x, double lo, double hi) {
+        const size_t n = 16384;
+        const auto m = magnitudeSpectrum (x, 0, n);
+        double e = 0.0;
+        for (size_t i = (size_t) (lo * n / kFs); i < std::min (m.size(), (size_t) (hi * n / kFs)); ++i)
+            e += m[i] * m[i];
+        return e;
+    };
+    {
+        auto louder = base;
+        louder.impulseRatio = 2.0f;
+        run (louder, l2, r2);
+        const double ratioDb = 10.0 * std::log10 (energy (l2, 0, len) / energy (l1, 0, len));
+        CHECK (std::abs (ratioDb - 6.0206) < 0.01, "twice the hammer's impulse is +6 dB (%f)", ratioDb);
+
+        auto harder = base;
+        harder.thetaCur = 0.5f * base.thetaMeas;
+        run (harder, l2, r2);
+        const double c1 = centroidHz (magnitudeSpectrum (l1, 0, 16384), kFs, 16384), c2 = centroidHz (magnitudeSpectrum (l2, 0, 16384), kFs, 16384);
+        std::printf ("  centroid: recorded hammer %.0f Hz, a harder one %.0f Hz\n", c1, c2);
+        CHECK (c2 > c1, "a harder hammer brightens the body");
+
+        auto far = base;
+        far.absorbingDistance = 300.0f;
+        run (far, l2, r2);
+        const double lowDrop = bandEnergy (l2, 50.0, 500.0) / bandEnergy (l1, 50.0, 500.0);
+        const double highDrop = bandEnergy (l2, 4000.0, 12000.0) / bandEnergy (l1, 4000.0, 12000.0);
+        std::printf ("  300 m of air: below 500 Hz %.2f dB, 4-12 kHz %.1f dB\n", 10.0 * std::log10 (lowDrop), 10.0 * std::log10 (highDrop));
+        CHECK (lowDrop > 0.85 && highDrop < 0.5 * lowDrop, "distance darkens the body");
+
+        auto zero = base;
+        zero.gain = 0.0f;
+        run (zero, l2, r2);
+        CHECK (energy (l2, 0, len) == 0.0 && energy (r2, 0, len) == 0.0, "no gain (character II): no body");
+
+        run (base, l2, r2, 0.0f);
+        CHECK (l2 == r2 && energy (l2, 0, len) > 0.0, "stereo width 0: mono");
+    }
+
+    // Classes switch independently; a cleared body is idle; it falls idle on its own once silent.
+    {
+        PianoBody body;
+        body.prepare (kFs);
+        body.setClasses (true, false);
+        renderBody (body, { base }, 4800, l2, r2);
+        CHECK (body.getActiveStrikeModes() == 0 && body.getActiveGlobalPoles() > 0, "G alone");
+        body.clear();
+        CHECK (body.isIdle(), "clear() silences the body");
+        body.setClasses (false, true);
+        renderBody (body, { base }, 4800, l2, r2);
+        CHECK (body.getActiveStrikeModes() > 0 && body.getActiveGlobalPoles() == 0, "K alone");
+
+        body.clear();
+        body.setClasses (true, true);
+        int poles1s = -1, idleAt = -1;
+        renderBody (body, { base }, (size_t) (90.0 * kFs), l2, r2, [&] (size_t pos) {
+            if (pos == (size_t) kFs) poles1s = body.getActiveGlobalPoles();
+            if (idleAt < 0 && body.isIdle()) idleAt = (int) pos;
+        });
+        std::printf ("  C4 V=80: %d of %d bank poles active after 1 s, idle after %.1f s\n", poles1s, body.getGlobalPoles(), idleAt / kFs);
+        CHECK (poles1s < body.getGlobalPoles() && idleAt > 0, "the bank trims itself and falls idle");
+    }
+
+    // A full pool recycles its quietest slots: never more than kPoolSlots, always finite.
+    {
+        PianoBody body;
+        body.prepare (kFs);
+        int most = 0;
+        bool finite = true;
+        std::vector<BodyStrike> strikes;
+        for (int k = 0; k < pm.numAnchors(); ++k)
+        {
+            auto s = bodyStrikeFor (k, 124.0f, k % 40);
+            s.taps = 3;
+            for (int t = 1; t < 3; ++t)
+            {
+                s.tapDelay[t] = 40 * t + k;
+                s.tapGain[t] = 0.4f / (float) t;
+                s.tapCoef[t] = 0.5f;
+            }
+            strikes.push_back (s);
+        }
+        renderBody (body, strikes, (size_t) (0.5 * kFs), l2, r2, [&] (size_t pos) {
+            most = std::max (most, body.getActiveStrikeModes());
+            for (size_t t = pos; t < std::min (pos + 32, l2.size()); ++t)
+                finite &= std::isfinite (l2[t]) && std::isfinite (r2[t]);
+        });
+        std::printf ("  %d strikes x 3 contacts at once: pool peak %d of %d slots\n", pm.numAnchors(), most, PianoBody::kPoolSlots);
+        CHECK (most <= PianoBody::kPoolSlots && most > 0 && finite, "the pool recycles (peak %d)", most);
+    }
+
+    // In the engine: Piano I plays the body (it is in the output), Piano II never strikes it, all-sound-off clears it.
+    auto engineRender = [&] (float character, bool body, int key, int velocity, double seconds, std::vector<float>& ol,
+                             std::vector<float>& orr, PetrichorEngine* keep = nullptr) {
+        PetrichorEngine local;
+        PetrichorEngine& e = keep != nullptr ? *keep : local;
+        e.prepare (kFs, 512);
+        EngineParams p = dryParams();
+        p.character = character;
+        p.resonance = 0.0f;
+        e.setParams (p);
+        e.setModelClasses (body, body);
+        render (e, seconds, ol, orr, [&] (size_t pos) { if (pos == 0) e.noteOn (key, velocity); });
+    };
+    {
+        engineRender (0.0f, true, 60, 80, 1.0, l1, r1);
+        engineRender (0.0f, false, 60, 80, 1.0, l2, r2);
+        const double on = energy (l1, 0, l1.size()), off = energy (l2, 0, l2.size());
+        std::vector<float> diff (l1.size());
+        for (size_t t = 0; t < diff.size(); ++t) diff[t] = l1[t] - l2[t];
+        const double bodyDb = 10.0 * std::log10 (energy (diff, 0, diff.size()) / off);
+        std::printf ("  engine C4 V=80: the body is %.1f dB against the strings over 1 s\n", bodyDb);
+        CHECK (on != off && bodyDb > -30.0 && bodyDb < 0.0, "Piano I's body is in the output (%f dB)", bodyDb);
+
+        // C6: below its fundamental (1047 Hz) the 79-800 Hz band at 0.64 s is the body's.
+        auto lowBand = [&] (bool body) {
+            std::vector<float> bl, br;
+            engineRender (0.0f, body, 84, 60, 1.0, bl, br);
+            const size_t n = 8192, at = (size_t) (0.64 * kFs) - n / 2;
+            const auto m = magnitudeSpectrum (mono (bl, br), at, n);
+            double e = 0.0;
+            for (size_t i = (size_t) (79.0 * n / kFs); i <= (size_t) (800.0 * n / kFs); ++i)
+                e += m[i] * m[i];
+            return e;
+        };
+        const double withBody = lowBand (true), strings = lowBand (false);
+        std::printf ("  engine C6 V=60, 79-800 Hz at 0.64 s: %+.1f dB with the body\n", 10.0 * std::log10 (withBody / strings));
+        CHECK (withBody > 2.0 * strings, "the body fills C6's low bands");
+
+        engineRender (1.0f, true, 48, 100, 0.5, l1, r1);
+        engineRender (1.0f, false, 48, 100, 0.5, l2, r2);
+        CHECK (l1 == l2 && r1 == r2 && energy (l1, 0, l1.size()) > 0.0, "Piano II: the body changes nothing");
+
+        PetrichorEngine e;
+        engineRender (0.0f, true, 60, 100, 0.3, l1, r1, &e);
+        CHECK (! e.getBody().isIdle(), "Piano I strikes the body");
+        e.allSoundOff();
+        CHECK (e.getBody().isIdle(), "all sound off clears the body");
+        PetrichorEngine e2;
+        engineRender (1.0f, true, 60, 100, 0.3, l1, r1, &e2);
+        CHECK (e2.getBody().isIdle(), "Piano II leaves the body idle");
+    }
+}
+
 void testStrouhalLfoRate()
 {
     std::printf ("Wind: note-linked Strouhal LFO rate\n");
@@ -1429,6 +1764,7 @@ int main()
     testThunderIsOnlyTheStrike();
     testThunderRumbleIsAftertouch();
     testPianoIIsSynthesised();
+    testPianoBody();
     testStrouhalLfoRate();
     testRainCoupling();
     testThunderIsTheHammer();

@@ -3,6 +3,7 @@
 #include <vector>
 #include "Atmosphere.h"
 #include "KolmogorovNoise.h"
+#include "PianoBody.h"
 #include "PianoModel.h"
 #include "StormWind.h"
 
@@ -139,6 +140,9 @@ public:
     float getRumbleSeconds() const noexcept    { return rumble.endSeconds; }
     /** True when the latest strike came from PianoModel (Piano I or the I <-> II morph). */
     bool usesModel() const noexcept        { return modelStrike; }
+    /** What the latest strike hands to the shared body (classes G and K); invalid for Piano II and the fallback.
+        Its sample 0 is the voice's next rendered sample. */
+    const BodyStrike& getBodyStrike() const noexcept { return bodyStrike; }
 
     // Exposed for tests / visualisation.
     static float inharmonicity (int midiKey) noexcept;
@@ -269,6 +273,7 @@ private:
     int   tapCount = 0;
     int   tapDelay[8] {};
     float tapGain[8] {}, tapCoef[8] {};
+    BodyStrike bodyStrike;       // the latest strike's hand-over to PianoBody
 
     // Per-chunk scratch for the block inner loop.
     alignas (32) float accL[kChunk][kLanes] {};

@@ -677,6 +677,7 @@ Petrichor/
 │   │   ├── StormWind.h         storm-wide gusts U(t) = U (1 + I G)
 │   │   ├── WindAir.h           audible wind: roar and Aeolian wire whistles
 │   │   ├── PianoVoice.*        modal voice: hammer, lightning crack, wind and rain coupling
+│   │   ├── PianoBody.*         Piano I's body: the shared global bank (G) and the strike-mode pool (K)
 │   │   ├── PianoHybrid.*       Piano I's measured partials and attack residuals (parsed from the blob)
 │   │   ├── Data/piano_hybrid.bin  the Salamander Grand analysed (embedded at build time)
 │   │   ├── SympatheticResonance.h  free strings ringing along (I)

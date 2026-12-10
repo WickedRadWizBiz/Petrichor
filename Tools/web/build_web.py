@@ -22,7 +22,7 @@ import sys
 import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-ENGINE_SOURCES = ["KolmogorovNoise.cpp", "PetrichorEngine.cpp", "PianoModel.cpp", "PianoVoice.cpp", "RainTexture.cpp"]
+ENGINE_SOURCES = ["KolmogorovNoise.cpp", "PetrichorEngine.cpp", "PianoBody.cpp", "PianoModel.cpp", "PianoVoice.cpp", "RainTexture.cpp"]
 
 
 def blob_cpp(path_bin, path_cpp, symbol="pianoModel"):

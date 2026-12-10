@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Null tests of the engine's string voice (plan item B8), the scripted final authority for it:
+Null tests of the engine's Piano I (plan items B8 and B9), the scripted final authority for them:
 
-  Piano I   the engine's bare note (PetrichorRender --note <key> <vel> 4 <wav> 0 0 0.7 1 -12: strings only, weather
+  Piano I   the engine's bare note (PetrichorRender --note <key> <vel> 4 <wav> 0 0 0.7 1 -12: weather
             and sympathetic strings off, stereo width as recorded, the engine settled at these settings rather than
             gliding from the factory master level over the first ~50 ms, the master 12 dB down so a loud attack
             stays under its soft knee) divided by Piano I's global gain (PetrichorRender --model-gain) and the
@@ -12,6 +12,12 @@ Null tests of the engine's string voice (plan item B8), the scripted final autho
             C2 and D#5 at 1.2, and render_model.py's WAV writer clips at 1). Aligned by an integer number of
             samples (cross-correlation), nothing else; the residual is the energy ratio over the whole render,
             both channels: must be <= -40 dB.
+            --classes full (the default, B9): the engine's whole Piano I - strings (S), the body bank (G) and the
+            strike modes (K) - against Model.render(body=True, floor=False) (class G without noise-floor poles,
+            which the engine never plays; the B6 model has none), K included.
+            --classes strings (B8): the strings alone - the engine with PETRICHOR_BODY=off PETRICHOR_STRIKE=off
+            against Model.render(body=False).
+            The residual of the first 50 ms after the onset (where K lives) is printed beside it, for information.
             The hammer's 0..1 ms jitter is an integer-sample delay of the whole note, so the alignment
             absorbs it (no test-only setting is needed).
   Piano II  PetrichorRender --note <key> 90 4 <wav> 1 0 0 (character 1, no resonance, width 0, as the
@@ -20,7 +26,7 @@ Null tests of the engine's string voice (plan item B8), the scripted final autho
 
     python3 Tools/hybrid/null_test.py [--renderer build-engine/PetrichorRender]
         [--baseline build-baseline/PetrichorRender] [--model-dir DIR] [--keys A0,C2,F#3,C4,A4,D#5,C6,A7]
-        [--velocities 60,124] [--seconds 4]
+        [--velocities 60,124] [--seconds 4] [--classes full|strings] [--skip-ii]
 
 --model-dir (or $PETRICHOR_MODEL_DIR) is the model the reference renders; it must be the data the engine's
 embedded piano_model.bin was written from. Exit status 0 when every case passes.
@@ -56,9 +62,10 @@ def read_wav(path):
     return v.astype(np.float64) / 8388607.0
 
 
-def residual_db(engine, ref, max_lag):
+def residual_db(engine, ref, max_lag, attack=None):
     """Best integer alignment of engine against ref (ref[i + lag] ~ engine[i], |lag| <= max_lag) and the
-    residual energy ratio over the whole render (both channels) in dB."""
+    residual energy ratio over the whole render (both channels) in dB; with attack = (start, length) also the
+    ratio over ref[start:start + length] (None when not asked)."""
     n = min(len(engine), len(ref))
     a, b = engine[:n].sum(axis=1), ref[:n].sum(axis=1)
     size = 1 << int(np.ceil(np.log2(2 * n)))
@@ -73,11 +80,22 @@ def residual_db(engine, ref, max_lag):
         shifted[: n + lag] = engine[-lag:n]
     err = np.sum((shifted - ref[:n]) ** 2)
     sig = np.sum(ref[:n] ** 2)
-    return 10 * np.log10(err / max(sig, 1e-300)), lag
+    att = None
+    if attack is not None:
+        a0, a1 = attack[0], min(n, attack[0] + attack[1])
+        att = 10 * np.log10(max(np.sum((shifted[a0:a1] - ref[a0:a1]) ** 2), 1e-300) / max(np.sum(ref[a0:a1] ** 2), 1e-300))
+    return 10 * np.log10(max(err, 1e-300) / max(sig, 1e-300)), lag, att
 
 
 def run(cmd, env=None):
     subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL)
+
+
+def first_sample(y, rel=1e-6):
+    """Index of the first sample whose magnitude exceeds rel x the peak (the onset of a render)."""
+    m = np.abs(y).max(axis=1)
+    idx = np.nonzero(m > rel * max(m.max(), 1e-300))[0]
+    return int(idx[0]) if len(idx) else 0
 
 
 def main():
@@ -90,6 +108,8 @@ def main():
     ap.add_argument("--seconds", type=float, default=4.0)
     ap.add_argument("--ii-keys", default="33,48,60,72,84,96")
     ap.add_argument("--skip-ii", action="store_true", help="Piano I only")
+    ap.add_argument("--classes", choices=("full", "strings"), default="full",
+                    help="full: S + G + K (B9, default); strings: S alone (B8)")
     args = ap.parse_args()
 
     sys.path.insert(0, HERE)
@@ -101,22 +121,36 @@ def main():
     ok = True
     secs = f"{args.seconds:g}"
 
+    env = dict(os.environ)
+    if args.classes == "strings":
+        env.update(PETRICHOR_BODY="off", PETRICHOR_STRIKE="off")
+    else:
+        env.pop("PETRICHOR_BODY", None)
+        env.pop("PETRICHOR_STRIKE", None)
+
     with tempfile.TemporaryDirectory() as tmp:
-        print(f"Piano I: engine / {gain_db + master_db:+.2f} dB vs the model's reference render, integer alignment (limit -40 dB)")
+        what = "strings (S)" if args.classes == "strings" else "strings + body + strike (S + G + K)"
+        print(f"Piano I, {what}: engine / {gain_db + master_db:+.2f} dB vs the model's reference render, "
+              f"integer alignment (limit -40 dB)")
         worst = -1e9
         for name in args.keys.split(","):
             key = note_key(name.strip())
             for vel in (int(v) for v in args.velocities.split(",")):
                 e_path = os.path.join(tmp, "e.wav")
-                run([args.renderer, "--note", str(key), str(vel), secs, e_path, "0", "0", "0.7", "1", f"{master_db:g}"])
-                # strings only: the engine's voice has no class G yet (B9 adds the body bank and drops body=False)
-                ref = np.asarray(mdl.Model.load_nearest(model_dir, key).render(key, vel, args.seconds, body=False),
-                                 np.float64)
-                db, lag = residual_db(read_wav(e_path) / gain, ref, int(0.25 * 48000))
+                run([args.renderer, "--note", str(key), str(vel), secs, e_path, "0", "0", "0.7", "1", f"{master_db:g}"], env=env)
+                m = mdl.Model.load_nearest(model_dir, key)
+                if args.classes == "strings":
+                    ref = m.render(key, vel, args.seconds, body=False)
+                else:
+                    ref = m.render(key, vel, args.seconds, body=True, floor=False)
+                ref = np.asarray(ref, np.float64)
+                on = first_sample(ref)
+                db, lag, att = residual_db(read_wav(e_path) / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)))
                 worst = max(worst, db)
                 good = db <= -40.0
                 ok &= good
-                print(f"  {name:>3} (key {key:3d}) V={vel:3d}: residual {db:7.1f} dB  (lag {lag} samples)  {'ok' if good else 'FAIL'}")
+                print(f"  {name:>3} (key {key:3d}) V={vel:3d}: residual {db:7.1f} dB  (first 50 ms {att:6.1f} dB, "
+                      f"lag {lag} samples)  {'ok' if good else 'FAIL'}")
         print(f"  worst {worst:.1f} dB")
 
         if not args.skip_ii:

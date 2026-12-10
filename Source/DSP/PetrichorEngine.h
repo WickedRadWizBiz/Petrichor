@@ -2,6 +2,7 @@
 
 #include <array>
 #include <vector>
+#include "PianoBody.h"
 #include "PianoVoice.h"
 #include "RainTexture.h"
 #include "StormWind.h"
@@ -95,6 +96,11 @@ public:
     const EngineTelemetry& getTelemetry() const noexcept { return telemetry; }
     double getSampleRate() const noexcept { return sampleRate; }
 
+    /** Which of Piano I's shared classes play: the body bank (G) and the strike modes (K). Both by default;
+        tests and tools (PetrichorRender's PETRICHOR_BODY / PETRICHOR_STRIKE) switch them off to isolate the strings. */
+    void setModelClasses (bool playBody, bool playStrike) noexcept { body.setClasses (playBody, playStrike); }
+    const PianoBody& getBody() const noexcept { return body; }
+
 private:
     struct VoiceSlot
     {
@@ -121,8 +127,12 @@ private:
     RainTexture rain;
     WindAir air;
 
+    // Piano I's body bank and strike modes, shared by every voice (fed at each strike).
+    PianoBody body;
+    void strikeVoice (PianoVoice& v, int key, float velocity01, const StrikeSettings& s) noexcept;
+
     SympatheticResonance sympathetic;
-    std::vector<float> voiceLeft, voiceRight, pianoMono, pianoLeft, pianoRight, patterLeft, patterRight;
+    std::vector<float> voiceLeft, voiceRight, bodyLeft, bodyRight, pianoMono, pianoLeft, pianoRight, patterLeft, patterRight;
 
     // What the rain hears of the piano, measured on the dry piano bus.
     PianoFollow pianoFollow;

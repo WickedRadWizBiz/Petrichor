@@ -85,6 +85,8 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
     anchors.clear();
     bytes.clear();
     creditText.clear();
+    glob = Glob{};
+    strk = Strk{};
     if (src == nullptr || size == 0)
         return;
     bytes.assign (src, src + size);
@@ -94,6 +96,8 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
         anchors.clear();
         bytes.clear();
         creditText.clear();
+        glob = Glob{};
+        strk = Strk{};
     }
 }
 
@@ -108,8 +112,8 @@ bool PianoModel::parse() noexcept
     if ((std::size_t) top.u32() != size)
         return false;
 
-    enum { HEAD, KEYS, STRG, META, kTags };
-    static const char* const names[kTags] = { "HEAD", "KEYS", "STRG", "META" };
+    enum { HEAD, KEYS, STRG, GLOB, STRK, META, kTags };
+    static const char* const names[kTags] = { "HEAD", "KEYS", "STRG", "GLOB", "STRK", "META" };
     Span spans[kTags];
     while (top.pos < size)
     {
@@ -127,7 +131,7 @@ bool PianoModel::parse() noexcept
                     return false;                       // duplicate section
                 spans[t] = { d + top.pos, len, true };
             }
-        top.skip (len);                                  // unknown tags (GLOB, STRK, ...) are skipped
+        top.skip (len);                                  // unknown tags (RELS, PEDL, ...) are skipped
     }
     if (! (spans[HEAD].present && spans[KEYS].present && spans[STRG].present))
         return false;
@@ -166,7 +170,8 @@ bool PianoModel::parse() noexcept
         a.levelDb = k.f32();
         for (int l = 0; l < kLayers; ++l)
             a.onset[l] = k.f32();
-        if (! k.ok || a.key > 127 || (std::size_t) a.modes > kMaxModesPerAnchor || ! (a.f1 > 0.0f) || ! std::isfinite (a.f1)
+        if (! k.ok || a.key > 127 || (std::size_t) a.modes > kMaxModesPerAnchor || (std::size_t) a.strikeModes > kMaxModesPerAnchor
+            || ! (a.f1 > 0.0f) || ! std::isfinite (a.f1)
             || ! std::isfinite (a.levelDb) || (! anchors.empty() && a.key <= anchors.back().key))
             return false;
         for (int l = 0; l < kLayers; ++l)
@@ -189,6 +194,23 @@ bool PianoModel::parse() noexcept
                 return false;
         }
 
+    // GLOB and STRK (optional sections; a malformed one invalidates the blob)
+    glob = Glob{};
+    strk = Strk{};
+    if (spans[GLOB].present && ! parseGlob (spans[GLOB].p, spans[GLOB].n, (std::size_t) (spans[GLOB].p - d)))
+        return false;
+    if (spans[STRK].present)
+    {
+        if (! parseStrk (spans[STRK].p, spans[STRK].n, (std::size_t) (spans[STRK].p - d)))
+            return false;
+    }
+    else
+    {
+        for (const auto& a : anchors)
+            if (a.strikeModes > 0)
+                return false;                           // KEYS counts strike modes the file does not hold
+    }
+
     // META: the credit string (optional content, but when present it must be inside the section)
     if (spans[META].present)
     {
@@ -199,6 +221,117 @@ bool PianoModel::parse() noexcept
             const char* text = (const char*) spans[META].p + 4;
             creditText.assign (text, text + n);
             creditText.push_back ('\0');
+        }
+    }
+    return true;
+}
+
+bool PianoModel::parseGlob (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept
+{
+    // blob.py GLOB: u32 P; if P > 0: u32 NB, u8 form, u8 reference layer, u16 stored layers S, f32 edges [NB + 1],
+    // per pole (f32 freq, f32 decay, u8 band, u8 kind), u8 layers [S], per anchor x S x 2 x P (i16, i16),
+    // rank1 only: per anchor 16 x NB i16 band gains.
+    Reader r { p, n };
+    const std::uint32_t poles = r.u32();
+    if (! r.ok)
+        return false;
+    if (poles == 0)
+        return n == 4;
+    constexpr std::uint32_t kMaxPoles = 1u << 16, kMaxBands = 256;   // bounds against corrupt counts only
+    const std::uint32_t bands = r.u32(), form = r.u8(), ref = r.u8(), stored = r.u16();
+    if (! r.ok || poles > kMaxPoles || bands == 0 || bands > kMaxBands || form > 1 || ref < 1 || ref > (std::uint32_t) kLayers
+        || stored < 1 || stored > (std::uint32_t) kLayers || (form == (std::uint32_t) kBodyRank1 && stored != 1))
+        return false;
+    const std::size_t nA = anchors.size();
+    std::size_t expect = 12 + 4 * ((std::size_t) bands + 1) + 10 * (std::size_t) poles + stored
+                       + nA * stored * 2 * (std::size_t) poles * 4;
+    if (form == (std::uint32_t) kBodyRank1)
+        expect += nA * (std::size_t) kLayers * bands * 2;
+    if (n != expect)
+        return false;
+    r.skip (4 * ((std::size_t) bands + 1));
+    const std::size_t poleAt = at + r.pos;
+    for (std::uint32_t i = 0; i < poles; ++i)
+    {
+        const float f = r.f32(), s = r.f32();
+        const std::uint32_t band = r.u8(), kind = r.u8();
+        if (! (std::isfinite (f) && f > 0.0f && f < 1.0e5f && std::isfinite (s) && s >= 0.0f && s < 1.0e5f)
+            || band >= bands || kind > (std::uint32_t) kBodyNoiseFloor)
+            return false;
+    }
+    int previous = 0;
+    for (std::uint32_t i = 0; i < stored; ++i)
+    {
+        const int l = (int) r.u8();
+        if (l < 1 || l > kLayers || l <= previous)
+            return false;
+        glob.layers[i] = previous = l;
+    }
+    if (form == (std::uint32_t) kBodyRank1 && glob.layers[0] != (int) ref)
+        return false;
+    glob.poleAt = poleAt;
+    glob.ampAt = at + r.pos;
+    glob.gainAt = glob.ampAt + nA * stored * 2 * (std::size_t) poles * 4;
+    glob.poles = (int) poles;
+    glob.bands = (int) bands;
+    glob.form = (int) form;
+    glob.refLayer = (int) ref;
+    glob.stored = (int) stored;
+    glob.refStored = 0;
+    for (int i = 0; i < glob.stored; ++i)
+        if (glob.layers[i] == glob.refLayer)
+            glob.refStored = i;
+    return r.ok;
+}
+
+bool PianoModel::parseStrk (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept
+{
+    // blob.py STRK: u32 M; if M > 0: u8 S, u8 layers [S], u16 0, f32 pre, f32 step, then per anchor in KEYS order
+    // its KEYS count of modes (f32 freq, f32 decay, u8 delay steps, u8 kind, S x 2 x (i16, i16)).
+    Reader r { p, n };
+    const std::uint32_t total = r.u32();
+    if (! r.ok)
+        return false;
+    std::size_t counted = 0;
+    for (const auto& a : anchors)
+        counted += (std::size_t) a.strikeModes;
+    if (counted != (std::size_t) total)
+        return false;
+    if (total == 0)
+        return n == 4;
+    const std::uint32_t stored = r.u8();
+    if (! r.ok || stored < 1 || stored > (std::uint32_t) kLayers)
+        return false;
+    int previous = 0;
+    for (std::uint32_t i = 0; i < stored; ++i)
+    {
+        const int l = (int) r.u8();
+        if (l < 1 || l > kLayers || l <= previous)
+            return false;
+        strk.layers[i] = previous = l;
+    }
+    r.u16();
+    const float pre = r.f32(), step = r.f32();
+    const std::size_t record = 10 + 8 * (std::size_t) stored;
+    if (! r.ok || ! (std::isfinite (pre) && pre >= 0.0f && pre < 1.0f && std::isfinite (step) && step > 0.0f && step < 1.0f)
+        || n != 4 + 1 + (std::size_t) stored + 10 + (std::size_t) total * record)
+        return false;
+    // pre and step are decimal values (2 ms, 0.25 ms) written through f32: back to the nanosecond, so the start
+    // times agree with the analysis' float64 ones.
+    strk.pre = std::round ((double) pre * 1.0e9) * 1.0e-9;
+    strk.step = std::round ((double) step * 1.0e9) * 1.0e-9;
+    strk.stored = (int) stored;
+    strk.record = record;
+    std::size_t pos = at + r.pos;
+    for (auto& a : anchors)
+    {
+        a.strkOffset = pos;
+        for (int i = 0; i < a.strikeModes; ++i)
+        {
+            const float f = readF32 (pos), s = readF32 (pos + 4);
+            if (! (std::isfinite (f) && f > 0.0f && f < 1.0e5f && std::isfinite (s) && s >= 0.0f && s < 1.0e5f))
+                return false;
+            pos += record;
         }
     }
     return true;
@@ -308,12 +441,194 @@ std::complex<float> PianoModel::amplitudeAt (int a, int m, const LayerBlend& ble
     if (s1) db1 = kFloorDb;
     const double w1 = (double) blend.weight[1];
     const double db = (1.0 - w1) * db0 + w1 * db1;
-    double dphi = ph1 - ph0;                             // shortest arc
+    // Shortest arc; with a silent side model.py's angle(A1 conj(A0)) is 0, so the phase stays arg A0 (0 if silent).
+    double dphi = s0 || s1 ? 0.0 : ph1 - ph0;
     while (dphi > kPi) dphi -= 2.0 * kPi;
     while (dphi <= -kPi) dphi += 2.0 * kPi;
     const double ph = ph0 + w1 * dphi;
     const double mag = std::pow (10.0, db / 20.0);
     return { (float) (mag * std::cos (ph)), (float) (mag * std::sin (ph)) };
+}
+
+//==============================================================================
+bool PianoModel::bodyDbPhase (int a, int i, int ch, int p, double& db, double& phase) const noexcept
+{
+    db = -1000.0;
+    phase = 0.0;
+    if (! inRange (a) || ! bodyOk (p) || i < 0 || i >= glob.stored || ch < 0 || ch >= kChannels)
+        return false;
+    const std::size_t at = glob.ampAt + ((((std::size_t) a * (std::size_t) glob.stored + (std::size_t) i) * kChannels
+                                          + (std::size_t) ch) * (std::size_t) glob.poles + (std::size_t) p) * 4;
+    const std::int16_t q = readI16 (at);
+    if (q == kSilent)
+        return false;
+    db = (double) q * (double) magStepDb;
+    phase = (double) readI16 (at + 2) * kPi / 32768.0;
+    return true;
+}
+
+float PianoModel::bodyBandGainDb (int a, int l, int band) const noexcept
+{
+    if (! inRange (a) || glob.form != kBodyRank1 || glob.poles == 0 || l < 0 || l >= kLayers || band < 0 || band >= glob.bands)
+        return 0.0f;
+    const std::size_t at = glob.gainAt + (((std::size_t) a * kLayers + (std::size_t) l) * (std::size_t) glob.bands + (std::size_t) band) * 2;
+    return (float) readI16 (at) * magStepDb;
+}
+
+PianoModel::BodyBlend PianoModel::bodyBlend (float velocity) const noexcept
+{
+    BodyBlend b;
+    if (! valid || glob.poles == 0)
+        return b;
+    const float v = std::isfinite (velocity) ? velocity : 0.0f;
+    // rank1: the band gains blend over the 16 layer centres; the free forms over the stored layers' centres.
+    const bool rank1 = glob.form == kBodyRank1;
+    const int count = rank1 ? kLayers : glob.stored;
+    auto centre = [&] (int i) noexcept { return (float) centres[(rank1 ? i + 1 : glob.layers[i]) - 1]; };
+    if (v <= centre (0))
+    {
+        b.scale = std::max (v, 1.0e-3f) / centre (0);
+        return b;
+    }
+    if (count == 1 || v >= centre (count - 1))
+    {
+        b.index[0] = count - 1;
+        return b;
+    }
+    int j = 0;                                           // centre (j) <= v < centre (j + 1)
+    while (j + 2 < count && centre (j + 1) <= v)
+        ++j;
+    b.index[0] = j;
+    if (v == centre (j))
+        return b;
+    const float w = (v - centre (j)) / (centre (j + 1) - centre (j));
+    b.count = 2;
+    b.index[1] = j + 1;
+    b.weight[0] = 1.0f - w;
+    b.weight[1] = w;
+    return b;
+}
+
+void PianoModel::bodyGainsDb (int a, const BodyBlend& b, float* out) const noexcept
+{
+    if (glob.form != kBodyRank1 || out == nullptr)
+        return;
+    const float below = b.scale != 1.0f ? 20.0f * std::log10 (b.scale) : 0.0f;
+    for (int band = 0; band < glob.bands; ++band)
+        out[band] = b.count == 1 ? bodyBandGainDb (a, b.index[0], band) + below
+                                 : b.weight[0] * bodyBandGainDb (a, b.index[0], band) + b.weight[1] * bodyBandGainDb (a, b.index[1], band);
+}
+
+bool PianoModel::bodyLogAmplitude (int a, int p, int ch, const BodyBlend& b, const float* bandGainDb,
+                                   float& logMag, float& phase) const noexcept
+{
+    constexpr double kLn10Over20 = 0.11512925464970228;   // ln(10) / 20
+    constexpr double kSilentLog = -690.7755278982137;     // ln(1e-300): a silent side, as model.py's floor
+    logMag = 0.0f;
+    phase = 0.0f;
+    double db0 = 0, ph0 = 0;
+    const bool floorPole = bodyKind (p) == kBodyNoiseFloor;
+    if (glob.form == kBodyRank1 || floorPole)
+    {
+        // rank1: the reference row x the band gain; noise-floor poles: the reference row at every velocity.
+        if (! bodyDbPhase (a, glob.form == kBodyRank1 ? 0 : glob.refStored, ch, p, db0, ph0))
+            return false;
+        double lm = db0 * kLn10Over20;
+        if (! floorPole && bandGainDb != nullptr)
+            lm += (double) bandGainDb[bodyBand (p)] * kLn10Over20;
+        logMag = (float) lm;
+        phase = (float) ph0;
+        return true;
+    }
+    if (b.count == 1)
+    {
+        if (! bodyDbPhase (a, b.index[0], ch, p, db0, ph0))
+            return false;
+        logMag = (float) (db0 * kLn10Over20 + std::log ((double) b.scale));
+        phase = (float) ph0;
+        return true;
+    }
+    double db1 = 0, ph1 = 0;
+    const bool s0 = ! bodyDbPhase (a, b.index[0], ch, p, db0, ph0);
+    const bool s1 = ! bodyDbPhase (a, b.index[1], ch, p, db1, ph1);
+    if (s0 && s1)
+        return false;
+    const double l0 = s0 ? kSilentLog : db0 * kLn10Over20, l1 = s1 ? kSilentLog : db1 * kLn10Over20;
+    const double w1 = (double) b.weight[1];
+    // Shortest arc; with a silent side model.py's angle(A1 conj(A0)) is 0, so the phase stays arg A0 (0 if silent).
+    double dphi = s0 || s1 ? 0.0 : ph1 - ph0;
+    while (dphi > kPi) dphi -= 2.0 * kPi;
+    while (dphi <= -kPi) dphi += 2.0 * kPi;
+    logMag = (float) ((1.0 - w1) * l0 + w1 * l1);
+    phase = (float) (ph0 + w1 * dphi);
+    return true;
+}
+
+//==============================================================================
+std::complex<float> PianoModel::strikeAmplitude (int a, int i, int l, int ch) const noexcept
+{
+    if (! strikeOk (a, i) || l < 0 || l >= strk.stored || ch < 0 || ch >= kChannels)
+        return { 0.0f, 0.0f };
+    const std::size_t at = strikeBase (a, i) + 10 + (std::size_t) (l * kChannels + ch) * 4;
+    const std::int16_t q = readI16 (at);
+    if (q == kSilent)
+        return { 0.0f, 0.0f };
+    const double mag = std::pow (10.0, (double) q * (double) magStepDb / 20.0);
+    const double ph = (double) readI16 (at + 2) * kPi / 32768.0;
+    return { (float) (mag * std::cos (ph)), (float) (mag * std::sin (ph)) };
+}
+
+PianoModel::StrikeBlend PianoModel::strikeBlend (float velocity) const noexcept
+{
+    StrikeBlend b;
+    if (! valid || strk.stored == 0)
+    {
+        b.weight[0] = 0.0f;
+        return b;
+    }
+    const float v = std::isfinite (velocity) ? velocity : 0.0f;
+    auto centre = [&] (int i) noexcept { return (float) centres[strk.layers[i] - 1]; };
+    const int count = strk.stored;
+    if (v <= centre (0))
+    {
+        b.weight[0] = std::max (v, 1.0e-3f) / centre (0);
+        return b;
+    }
+    if (count == 1 || v >= centre (count - 1))
+    {
+        b.index[0] = count - 1;
+        return b;
+    }
+    int j = 0;
+    while (j + 2 < count && centre (j + 1) <= v)
+        ++j;
+    const float w = (v - centre (j)) / (centre (j + 1) - centre (j));
+    b.index[0] = j;
+    b.weight[0] = 1.0f - w;
+    if (w > 0.0f)
+    {
+        b.count = 2;
+        b.index[1] = j + 1;
+        b.weight[1] = w;
+    }
+    return b;
+}
+
+std::complex<float> PianoModel::strikeAmplitudeAt (int a, int i, const StrikeBlend& b, int ch) const noexcept
+{
+    std::complex<float> out = strikeAmplitude (a, i, b.index[0], ch) * b.weight[0];
+    if (b.count == 2)
+        out += strikeAmplitude (a, i, b.index[1], ch) * b.weight[1];
+    return out;
+}
+
+int PianoModel::maxStrikeModes() const noexcept
+{
+    int m = 0;
+    if (valid)
+        for (const auto& a : anchors)
+            m = std::max (m, a.strikeModes);
+    return m;
 }
 
 float PianoModel::onsetAt (int a, const LayerBlend& blend) const noexcept

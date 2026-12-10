@@ -37,6 +37,8 @@ add_library(petrichor_engine STATIC
     Source/DSP/KolmogorovNoise.h
     Source/DSP/PetrichorEngine.cpp
     Source/DSP/PetrichorEngine.h
+    Source/DSP/PianoBody.cpp
+    Source/DSP/PianoBody.h
     Source/DSP/PianoModel.cpp
     Source/DSP/PianoModel.h
     Source/DSP/PianoVoice.cpp

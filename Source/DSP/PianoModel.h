@@ -18,8 +18,10 @@ namespace petrichor
     Every lookup afterwards is noexcept and allocation-free. A missing, truncated or corrupt blob leaves
     isValid() false and every lookup returning zeros: the engine then uses its analytic model.
 
-    String classes only so far (anchors, modes, 16 layers x 2 channels); the global, strike, release and pedal
-    sections are read as empty and filled by later items.
+    Classes read: S strings (anchors, modes, 16 layers x 2 channels), G the global body bank (GLOB: poles shared
+    by every key, amplitudes per anchor at the stored layers) and K the strike modes (STRK: per anchor, a start
+    delay per mode, complex-linear in velocity). The release and pedal sections are read as empty (B11).
+    A GLOB or STRK section that is present but malformed invalidates the whole blob (as any corrupt section does).
 */
 class PianoModel
 {
@@ -85,6 +87,74 @@ public:
 
     const char* credit() const noexcept { return creditText.empty() ? "" : creditText.data(); }
 
+    //==========================================================================
+    // Class G: the global body bank (soundboard, case, undamped strings), poles shared by every key.
+    // Velocity (blob.py, model.py): form 1 "free4" = log-magnitude linear and phase by the shortest arc between the
+    // stored layers' centres, below the first: the first x v / v_first; form 0 "rank1" = the reference layer's
+    // amplitude x 10^(gain(v, band) / 20), the gain linear in dB between the 16 layer centres (below layer 1:
+    // gain(layer 1) + 20 log10 (v / v1)). Kind 2 (noise-floor) poles ignore velocity (the reference layer's amplitude).
+    static constexpr int kBodyRank1 = 0, kBodyFree4 = 1;
+    static constexpr int kBodyNoiseFloor = 2;       // pole kind: an undamped room-noise line (the engine skips it)
+
+    int   bodyPoles() const noexcept               { return valid ? glob.poles : 0; }
+    int   bodyForm() const noexcept                { return glob.form; }
+    int   bodyBands() const noexcept               { return glob.bands; }
+    int   bodyStoredLayers() const noexcept        { return glob.stored; }
+    /** The 1-based layer number of stored layer i (free4: 4, 8, 12, 16; rank1: the reference layer). */
+    int   bodyStoredLayer (int i) const noexcept   { return i >= 0 && i < glob.stored ? glob.layers[i] : 0; }
+    float bodyFreq (int p) const noexcept          { return bodyOk (p) ? readF32 (glob.poleAt + (std::size_t) p * 10) : 0.0f; }
+    float bodyDecay (int p) const noexcept         { return bodyOk (p) ? readF32 (glob.poleAt + (std::size_t) p * 10 + 4) : 0.0f; }
+    int   bodyBand (int p) const noexcept          { return bodyOk (p) ? (int) bytes[glob.poleAt + (std::size_t) p * 10 + 8] : 0; }
+    int   bodyKind (int p) const noexcept          { return bodyOk (p) ? (int) bytes[glob.poleAt + (std::size_t) p * 10 + 9] : 0; }
+    /** Stored amplitude of pole p for anchor a at stored layer i and channel ch: dB (recording units) and phase. */
+    bool  bodyDbPhase (int a, int i, int ch, int p, double& db, double& phase) const noexcept;
+    /** rank1 only: the band gain (dB) of anchor a at layer index l (0..15). */
+    float bodyBandGainDb (int a, int l, int band) const noexcept;
+
+    /** A velocity blend over the stored layers (free forms) or the 16 layers (rank1 band gains). */
+    struct BodyBlend
+    {
+        int   count = 1;
+        int   index[2] { 0, 0 };     // stored layer indices (free forms) or layer indices 0..15 (rank1 gains)
+        float weight[2] { 1.0f, 0.0f };
+        float scale = 1.0f;          // below the first centre: v / v_first
+    };
+    BodyBlend bodyBlend (float velocity) const noexcept;
+    /** Natural-log magnitude and phase of pole p's amplitude for anchor a, channel ch, at a blend; false when silent.
+        rank1 needs the band gains of the blend (bodyGainsDb) in `bandGainDb` (nullptr for the free forms). */
+    bool  bodyLogAmplitude (int a, int p, int ch, const BodyBlend& b, const float* bandGainDb,
+                            float& logMag, float& phase) const noexcept;
+    /** rank1: the blend's gain per band (dB), into out[bodyBands()]. */
+    void  bodyGainsDb (int a, const BodyBlend& b, float* out) const noexcept;
+
+    //==========================================================================
+    // Class K: strike modes per anchor. Mode i at velocity v: x(t) = Re A_i(v) e^((-decay + j 2 pi f)(t - t_i)) for
+    // t >= t_i, t_i = onset(v) - pre + delaySteps_i x step (the anchor's common frame), A at the mode's own start.
+    // Velocity: complex-linear between the stored layers' centres; below the first: the first x v / v_first.
+    int   strikeModeCount (int a) const noexcept   { return inRange (a) ? anchors[(size_t) a].strikeModes : 0; }
+    int   strikeStoredLayers() const noexcept      { return strk.stored; }
+    int   strikeStoredLayer (int i) const noexcept { return i >= 0 && i < strk.stored ? strk.layers[i] : 0; }
+    double strikePre() const noexcept              { return strk.pre; }
+    double strikeStep() const noexcept             { return strk.step; }
+    float strikeFreq (int a, int i) const noexcept  { return strikeOk (a, i) ? readF32 (strikeBase (a, i)) : 0.0f; }
+    float strikeDecay (int a, int i) const noexcept { return strikeOk (a, i) ? readF32 (strikeBase (a, i) + 4) : 0.0f; }
+    int   strikeDelaySteps (int a, int i) const noexcept { return strikeOk (a, i) ? (int) bytes[strikeBase (a, i) + 8] : 0; }
+    int   strikeKind (int a, int i) const noexcept  { return strikeOk (a, i) ? (int) bytes[strikeBase (a, i) + 9] : 0; }
+    /** Amplitude of strike mode i at stored layer l and channel ch (recording units); 0 when silent. */
+    std::complex<float> strikeAmplitude (int a, int i, int l, int ch) const noexcept;
+
+    /** Real weights of the stored layers at a velocity (complex-linear rule, model.strike_weights). */
+    struct StrikeBlend
+    {
+        int   count = 1;
+        int   index[2] { 0, 0 };
+        float weight[2] { 1.0f, 0.0f };
+    };
+    StrikeBlend strikeBlend (float velocity) const noexcept;
+    std::complex<float> strikeAmplitudeAt (int a, int i, const StrikeBlend& b, int ch) const noexcept;
+    /** The largest strike-mode count of any anchor (for sizing the engine's scratch). */
+    int   maxStrikeModes() const noexcept;
+
 private:
     struct Anchor
     {
@@ -92,11 +162,34 @@ private:
         float f1 = 0, levelDb = 0;
         float onset[kLayers] {};
         std::size_t strgOffset = 0;   // byte offset of the first mode record in `bytes`
+        std::size_t strkOffset = 0;   // byte offset of the first strike-mode record
     };
 
     static constexpr std::size_t kModeRecord = 10 + (std::size_t) kLayers * kChannels * 4;   // 138
     static constexpr std::size_t kKeyRecord = 80;
 
+    struct Glob
+    {
+        int poles = 0, bands = 0, form = kBodyFree4, refLayer = 12, stored = 0, refStored = 0;
+        int layers[kLayers] {};
+        std::size_t poleAt = 0, ampAt = 0, gainAt = 0;   // byte offsets in `bytes`
+    };
+    struct Strk
+    {
+        int stored = 0;
+        int layers[kLayers] {};
+        double pre = 0.002, step = 0.00025;
+        std::size_t record = 0;                          // bytes per mode: 10 + 8 x stored
+    };
+
+    bool bodyOk (int p) const noexcept { return valid && p >= 0 && p < glob.poles; }
+    bool strikeOk (int a, int i) const noexcept { return inRange (a) && i >= 0 && i < anchors[(size_t) a].strikeModes; }
+    std::size_t strikeBase (int a, int i) const noexcept
+    {
+        return anchors[(size_t) a].strkOffset + (std::size_t) i * strk.record;
+    }
+    bool parseGlob (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept;
+    bool parseStrk (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept;
     bool inRange (int a) const noexcept { return valid && a >= 0 && a < (int) anchors.size(); }
     bool modeOk (int a, int m) const noexcept { return inRange (a) && m >= 0 && m < anchors[(size_t) a].modes; }
     std::size_t modeBase (int a, int m) const noexcept { return anchors[(size_t) a].strgOffset + (std::size_t) m * kModeRecord; }
@@ -105,10 +198,12 @@ private:
     bool parse() noexcept;
 
     bool valid = false;
-    std::vector<std::uint8_t> bytes;     // the whole blob (STRG is decoded on lookup; strike strikes only)
+    std::vector<std::uint8_t> bytes;     // the whole blob (STRG, GLOB and STRK are decoded on lookup)
     std::vector<Anchor> anchors;
     int centres[kLayers] {};
     float magStepDb = 0.01f;
+    Glob glob;
+    Strk strk;
     std::vector<char> creditText;   // NUL-terminated (no std::string: the WebAssembly build has no exceptions)
 };
 

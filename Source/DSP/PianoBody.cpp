@@ -1,0 +1,542 @@
+#include "PianoBody.h"
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <numeric>
+#include "Atmosphere.h"
+#include "PianoModel.h"
+
+/* GCC unrolls an eight-lane loop completely before its vectoriser runs and then keeps the lanes in scalar
+   registers (about five times slower here); keeping the loop lets it vectorise. Other compilers vectorise
+   the plain loop. */
+#if defined (__GNUC__) && ! defined (__clang__)
+ #define PETRICHOR_LANE_LOOP _Pragma ("GCC unroll 1")
+#else
+ #define PETRICHOR_LANE_LOOP
+#endif
+
+namespace petrichor
+{
+
+namespace
+{
+    constexpr double kPiD = 3.14159265358979323846;
+    constexpr double kTwoPiD = 2.0 * kPiD;
+
+    /** A slot is silent below this |s_L|^2 + |s_R|^2 (output units, before piano_level and master: -140 dB). */
+    constexpr float kSilence = 1.0e-14f;
+
+    /** Piano I's stereo image as recorded (the voice's kRecordedWidth): stereo_width 0.7 leaves it as measured. */
+    constexpr float kRecordedWidth = 0.7f;
+
+    /** The float pole nearest to exp((-sigma + j omega) / fs) and the per-sample correction log(z_exact / z_float). */
+    void makePole (double sigma, double omega, double fs, float& zr, float& zi, float& cr, float& ci) noexcept
+    {
+        const std::complex<double> z = std::polar (std::exp (-sigma / fs), omega / fs);
+        zr = (float) z.real();
+        zi = (float) z.imag();
+        const std::complex<double> c = std::log (z / std::complex<double> ((double) zr, (double) zi));
+        cr = (float) c.real();
+        ci = (float) c.imag();
+    }
+}
+
+//==============================================================================
+void PianoBody::prepare (double sampleRate)
+{
+    fs = sampleRate;
+    const auto& pm = PianoModel::instance();
+
+    // Class G: every body and undamped-string pole below 0.49 fs, slowest first (the active count trims the end).
+    std::vector<int> order;
+    order.reserve ((size_t) pm.bodyPoles());
+    for (int p = 0; p < pm.bodyPoles(); ++p)
+        if (pm.bodyKind (p) != PianoModel::kBodyNoiseFloor && (double) pm.bodyFreq (p) < 0.49 * fs)
+            order.push_back (p);
+    std::stable_sort (order.begin(), order.end(), [&pm] (int a, int b) { return pm.bodyDecay (a) < pm.bodyDecay (b); });
+    numPoles = (int) order.size();
+    numGroups = (numPoles + kLanes - 1) / kLanes;
+    const size_t padded = (size_t) numGroups * kLanes;
+    poleIndex.assign (padded, -1);
+    for (auto* v : { &gZr, &gZi, &gCr, &gCi, &gLr, &gLi, &gRr, &gRi, &gAlpha })
+        v->assign (padded, 0.0f);
+    gSigma.assign (padded, 0.0);
+    gOmega.assign (padded, 0.0);
+    for (int i = 0; i < numPoles; ++i)
+    {
+        const int p = order[(size_t) i];
+        poleIndex[(size_t) i] = p;
+        gSigma[(size_t) i] = (double) pm.bodyDecay (p);
+        gOmega[(size_t) i] = kTwoPiD * (double) pm.bodyFreq (p);
+        gAlpha[(size_t) i] = atmos::absorptionCoefficient (pm.bodyFreq (p));
+        makePole (gSigma[(size_t) i], gOmega[(size_t) i], fs, gZr[(size_t) i], gZi[(size_t) i], gCr[(size_t) i], gCi[(size_t) i]);
+    }
+    bandGains.assign ((size_t) std::max (1, pm.bodyBands()), 0.0f);
+    pending.assign ((size_t) kMaxPending, Pending{});
+
+    // Class K pool and the strike staging (one anchor's modes x the hammer's taps).
+    for (auto* v : { &kZr, &kZi, &kCr, &kCi, &kLr, &kLi, &kRr, &kRi, &kInjLr, &kInjLi, &kInjRr, &kInjRi })
+        v->assign ((size_t) kPoolSlots, 0.0f);
+    kStart.assign ((size_t) kPoolSlots, -1);
+    staged.assign ((size_t) std::max (1, pm.maxStrikeModes() * BodyStrike::kMaxTaps), Staged{});
+    rankEnergy.assign ((size_t) kPoolSlots + staged.size(), 0.0f);
+    rankIndex.assign (rankEnergy.size(), 0);
+    dropped.assign (rankEnergy.size(), 0);
+
+    clear();
+}
+
+void PianoBody::clear() noexcept
+{
+    std::fill (gLr.begin(), gLr.end(), 0.0f);
+    std::fill (gLi.begin(), gLi.end(), 0.0f);
+    std::fill (gRr.begin(), gRr.end(), 0.0f);
+    std::fill (gRi.begin(), gRi.end(), 0.0f);
+    activeGroups = 0;
+    pendingCount = 0;
+    for (auto* v : { &kZr, &kZi, &kCr, &kCi, &kLr, &kLi, &kRr, &kRi, &kInjLr, &kInjLi, &kInjRr, &kInjRi })
+        std::fill (v->begin(), v->end(), 0.0f);
+    std::fill (kStart.begin(), kStart.end(), -1);
+    poolCount = 0;
+}
+
+void PianoBody::setStereoWidth (float w) noexcept
+{
+    width = clampf (w, 0.0f, 1.0f) / kRecordedWidth;
+}
+
+//==============================================================================
+void PianoBody::tapFactor (const BodyStrike& s, int k, double sigma, double omega, double& logRe, double& logIm) const noexcept
+{
+    // g_k: the tap's share of the contact force (1 for a single contact).
+    logRe = std::log (std::max ((double) s.tapGain[k], 1.0e-30));
+    logIm = 0.0;
+    // H_k(z) = a / (1 - (1 - a) z^-1): the one-pole low-pass that darkens a re-contact, at the pole z = e^(lambda / fs).
+    const double a = (double) s.tapCoef[k];
+    if (a < 1.0)
+    {
+        const std::complex<double> zInv = std::polar (std::exp (sigma / fs), -omega / fs);
+        const std::complex<double> h = std::max (a, 1.0e-12) / (1.0 - (1.0 - a) * zInv);
+        logRe += std::log (std::abs (h));
+        logIm += std::arg (h);
+    }
+    // F_cur / F_meas of the two gamma pulses at the mode's frequency: (imp_c / imp_m) ((1 + j w th_m) / (1 + j w th_c))^kappa.
+    if (s.impulseRatio != 1.0f || s.thetaCur != s.thetaMeas)
+    {
+        const double xm = omega * (double) s.thetaMeas, xc = omega * (double) s.thetaCur, kappa = (double) s.order;
+        logRe += std::log (std::max ((double) s.impulseRatio, 1.0e-30)) + 0.5 * kappa * (std::log1p (xm * xm) - std::log1p (xc * xc));
+        logIm += kappa * (std::atan (xm) - std::atan (xc));
+    }
+}
+
+void PianoBody::strike (const BodyStrike& in) noexcept
+{
+    const auto& pm = PianoModel::instance();
+    if (! in.valid || ! (in.gain > 0.0f) || in.anchor < 0 || in.anchor >= pm.numAnchors())
+        return;
+    BodyStrike s = in;
+    s.taps = std::clamp (s.taps, 0, BodyStrike::kMaxTaps);
+    if (s.taps == 0)
+    {
+        s.taps = 1;                                  // no contact recorded: one contact, as measured
+        s.tapDelay[0] = 0;
+        s.tapGain[0] = 1.0f;
+        s.tapCoef[0] = 1.0f;
+    }
+    const int taps = s.taps;
+
+    // Class G: one injection per contact, each at its own sample.
+    if (playGlobal && numPoles > 0)
+        for (int k = 0; k < taps; ++k)
+        {
+            Pending e;
+            e.when = now + (int64_t) std::max (0, s.delaySamples + s.tapDelay[k]);
+            e.tap = k;
+            e.s = s;
+            if (pendingCount < kMaxPending)
+                pending[(size_t) pendingCount++] = e;
+            else
+                inject (e);    // more than kMaxPending contacts in flight: this one lands at once
+        }
+
+    // Class K: every strike mode (x contact) staged with its exact first sample and its value there.
+    const int a = s.anchor;
+    const int modes = pm.strikeModeCount (a);
+    if (! playStrike || modes <= 0)
+        return;
+    const auto blend = pm.strikeBlend (s.velocity);
+    const double pre = pm.strikePre(), step = pm.strikeStep();
+    const double dist = (double) std::max (s.absorbingDistance, 0.0f);
+    int count = 0;
+    for (int i = 0; i < modes; ++i)
+    {
+        const double f = (double) pm.strikeFreq (a, i);
+        if (! (f < 0.49 * fs))
+            continue;
+        const std::complex<float> ampL = pm.strikeAmplitudeAt (a, i, blend, 0);
+        const std::complex<float> ampR = pm.strikeAmplitudeAt (a, i, blend, 1);
+        if (std::norm (ampL) + std::norm (ampR) <= 0.0f)
+            continue;
+        const double sigma = (double) pm.strikeDecay (a, i), omega = kTwoPiD * f;
+        // Its start t_i in the anchor's frame and its first sample, relative to the strings' (model.synth's rule).
+        const double ti = s.onsetSeconds - pre + (double) pm.strikeDelaySteps (a, i) * step;
+        const double ki = std::ceil (ti * fs - 1.0e-9);
+        double offset = (double) s.delaySamples + (ki - s.onsetSample);
+        double dt = ki / fs - ti;                    // first sample - t_i, in [0, 1 / fs)
+        if (offset < 0.0)
+        {
+            dt -= offset / fs;                       // earlier than the strike itself: starts late, on its own curve
+            offset = 0.0;
+        }
+        float zr, zi, cr, ci;
+        makePole (sigma, omega, fs, zr, zi, cr, ci);
+        const double baseLog = std::log ((double) s.gain) - sigma * dt - (double) atmos::absorptionCoefficient ((float) f) * dist;
+        for (int k = 0; k < taps && count < (int) staged.size(); ++k)
+        {
+            double lr, li;
+            tapFactor (s, k, sigma, omega, lr, li);
+            const std::complex<float> c = (std::complex<float>) std::polar (std::exp (baseLog + lr), std::fmod (omega * dt + li, kTwoPiD));
+            const std::complex<float> l = ampL * c, r = ampR * c;
+            auto& st = staged[(size_t) count++];
+            st.zr = zr; st.zi = zi; st.cr = cr; st.ci = ci;
+            st.lr = l.real(); st.li = l.imag(); st.rr = r.real(); st.ri = r.imag();
+            st.start = (int) offset + s.tapDelay[k];
+            st.energy = std::norm (l) + std::norm (r);
+        }
+    }
+    if (count == 0)
+        return;
+
+    // A full pool recycles its quietest slots: the current energy of a sounding slot, the start energy of a
+    // waiting one, ranked together with the new modes.
+    const int excess = poolCount + count - kPoolSlots;
+    if (excess > 0)
+    {
+        const int total = poolCount + count;
+        for (int j = 0; j < poolCount; ++j)
+            rankEnergy[(size_t) j] = kStart[(size_t) j] < 0
+                ? kLr[(size_t) j] * kLr[(size_t) j] + kLi[(size_t) j] * kLi[(size_t) j] + kRr[(size_t) j] * kRr[(size_t) j] + kRi[(size_t) j] * kRi[(size_t) j]
+                : kInjLr[(size_t) j] * kInjLr[(size_t) j] + kInjLi[(size_t) j] * kInjLi[(size_t) j]
+                  + kInjRr[(size_t) j] * kInjRr[(size_t) j] + kInjRi[(size_t) j] * kInjRi[(size_t) j];
+        for (int j = 0; j < count; ++j)
+            rankEnergy[(size_t) (poolCount + j)] = staged[(size_t) j].energy;
+        std::iota (rankIndex.begin(), rankIndex.begin() + total, 0);
+        std::nth_element (rankIndex.begin(), rankIndex.begin() + (excess - 1), rankIndex.begin() + total,
+                          [this] (int x, int y) { return rankEnergy[(size_t) x] < rankEnergy[(size_t) y]; });
+        std::fill (dropped.begin(), dropped.begin() + total, (unsigned char) 0);
+        for (int j = 0; j < excess; ++j)
+            dropped[(size_t) rankIndex[(size_t) j]] = 1;
+
+        int write = 0;
+        for (int j = 0; j < poolCount; ++j)
+        {
+            if (dropped[(size_t) j])
+                continue;
+            if (write != j)
+            {
+                const size_t w = (size_t) write, r = (size_t) j;
+                kZr[w] = kZr[r]; kZi[w] = kZi[r]; kCr[w] = kCr[r]; kCi[w] = kCi[r];
+                kLr[w] = kLr[r]; kLi[w] = kLi[r]; kRr[w] = kRr[r]; kRi[w] = kRi[r];
+                kInjLr[w] = kInjLr[r]; kInjLi[w] = kInjLi[r]; kInjRr[w] = kInjRr[r]; kInjRi[w] = kInjRi[r];
+                kStart[w] = kStart[r];
+            }
+            ++write;
+        }
+        for (int j = write; j < poolCount; ++j)
+        {
+            const size_t w = (size_t) j;
+            kZr[w] = kZi[w] = kCr[w] = kCi[w] = kLr[w] = kLi[w] = kRr[w] = kRi[w] = 0.0f;
+            kInjLr[w] = kInjLi[w] = kInjRr[w] = kInjRi[w] = 0.0f;
+            kStart[w] = -1;
+        }
+        poolCount = write;
+    }
+    for (int j = 0; j < count; ++j)
+    {
+        if (excess > 0 && dropped[(size_t) (poolCount + j)] != 0)
+            continue;
+        if (poolCount >= kPoolSlots)
+            break;
+        const auto& st = staged[(size_t) j];
+        const size_t w = (size_t) poolCount++;
+        kZr[w] = st.zr; kZi[w] = st.zi; kCr[w] = st.cr; kCi[w] = st.ci;
+        kLr[w] = kLi[w] = kRr[w] = kRi[w] = 0.0f;
+        kInjLr[w] = st.lr; kInjLi[w] = st.li; kInjRr[w] = st.rr; kInjRi[w] = st.ri;
+        kStart[w] = std::max (0, st.start);
+    }
+}
+
+//==============================================================================
+void PianoBody::inject (const Pending& e) noexcept
+{
+    const auto& pm = PianoModel::instance();
+    const BodyStrike& s = e.s;
+    const int a = s.anchor;
+    const auto blend = pm.bodyBlend (s.velocity);
+    const float* gains = nullptr;
+    if (pm.bodyForm() == PianoModel::kBodyRank1)
+    {
+        pm.bodyGainsDb (a, blend, bandGains.data());
+        gains = bandGains.data();
+    }
+    // Each pole's value at the strings' first sample, t_on = onsetSample / fs in the anchor's frame:
+    // A e^(lambda t_on) x e^(-alpha(f) x) x tap factor x gain, added to the state that is output next.
+    const double tOn = s.onsetSample / fs;
+    const double dist = (double) std::max (s.absorbingDistance, 0.0f);
+    const double gainLog = std::log ((double) s.gain);
+    for (int i = 0; i < numPoles; ++i)
+    {
+        const int p = poleIndex[(size_t) i];
+        float lmL, phL, lmR, phR;
+        const bool okL = pm.bodyLogAmplitude (a, p, 0, blend, gains, lmL, phL);
+        const bool okR = pm.bodyLogAmplitude (a, p, 1, blend, gains, lmR, phR);
+        if (! okL && ! okR)
+            continue;
+        const double sigma = gSigma[(size_t) i], omega = gOmega[(size_t) i];
+        double lr, li;
+        tapFactor (s, e.tap, sigma, omega, lr, li);
+        const double common = gainLog - sigma * tOn - (double) gAlpha[(size_t) i] * dist + lr;
+        const double turn = std::fmod (omega * tOn + li, kTwoPiD);
+        if (okL)
+        {
+            const double m = std::exp ((double) lmL + common), ph = (double) phL + turn;
+            gLr[(size_t) i] += (float) (m * std::cos (ph));
+            gLi[(size_t) i] += (float) (m * std::sin (ph));
+        }
+        if (okR)
+        {
+            const double m = std::exp ((double) lmR + common), ph = (double) phR + turn;
+            gRr[(size_t) i] += (float) (m * std::cos (ph));
+            gRi[(size_t) i] += (float) (m * std::sin (ph));
+        }
+    }
+    activeGroups = numGroups;
+}
+
+//==============================================================================
+void PianoBody::render (float* left, float* right, int numSamples) noexcept
+{
+    int done = 0;
+    while (done < numSamples)
+    {
+        const int n = std::min (kChunk, numSamples - done);
+        renderChunk (left + done, right + done, n);
+        done += n;
+    }
+}
+
+void PianoBody::renderChunk (float* left, float* right, int n) noexcept
+{
+    if (isIdle())
+    {
+        std::fill (left, left + n, 0.0f);
+        std::fill (right, right + n, 0.0f);
+        now += n;
+        return;
+    }
+
+    for (int t = 0; t < n; ++t)
+        for (int j = 0; j < kLanes; ++j)
+            accL[t][j] = accR[t][j] = 0.0f;
+
+    // Class G, split at the samples where pending contacts land.
+    int from = 0;
+    while (pendingCount > 0)
+    {
+        int64_t next = pending[0].when;
+        for (int i = 1; i < pendingCount; ++i)
+            next = std::min (next, pending[(size_t) i].when);
+        if (next >= now + n)
+            break;
+        const int at = std::max (from, (int) (next - now));
+        renderGlobal (from, at);
+        from = at;
+        for (int i = 0; i < pendingCount;)
+        {
+            if (pending[(size_t) i].when <= now + at)
+            {
+                inject (pending[(size_t) i]);
+                pending[(size_t) i] = pending[(size_t) --pendingCount];
+            }
+            else
+                ++i;
+        }
+    }
+    renderGlobal (from, n);
+
+    // I: pull each pole from its float value back onto the model's exact one, once per chunk.
+    {
+        const float fn = (float) n;
+        for (int i = 0, end = activeGroups * kLanes; i < end; ++i)
+        {
+            const float er = fn * gCr[(size_t) i], ei = fn * gCi[(size_t) i];
+            float r = gLr[(size_t) i], q = gLi[(size_t) i];
+            gLr[(size_t) i] = r + (r * er - q * ei);
+            gLi[(size_t) i] = q + (r * ei + q * er);
+            r = gRr[(size_t) i]; q = gRi[(size_t) i];
+            gRr[(size_t) i] = r + (r * er - q * ei);
+            gRi[(size_t) i] = q + (r * ei + q * er);
+        }
+    }
+
+    // Class K.
+    if (poolCount > 0)
+        renderPool (n);
+
+    for (int t = 0; t < n; ++t)
+    {
+        const float* aL = accL[t];
+        const float* aR = accR[t];
+        const float yL = ((aL[0] + aL[2]) + (aL[4] + aL[6])) + ((aL[1] + aL[3]) + (aL[5] + aL[7]));
+        const float yR = ((aR[0] + aR[2]) + (aR[4] + aR[6])) + ((aR[1] + aR[3]) + (aR[5] + aR[7]));
+        if (width == 1.0f)
+        {
+            left[t] = yL;
+            right[t] = yR;
+        }
+        else
+        {
+            const float mid = 0.5f * (yL + yR), side = 0.5f * width * (yL - yR);
+            left[t] = mid + side;
+            right[t] = mid - side;
+        }
+    }
+    now += n;
+}
+
+void PianoBody::renderGlobal (int from, int to) noexcept
+{
+    if (from >= to)
+        return;
+    // Lane group outer, samples inner; each state is output, then advanced (an injection lands on the state
+    // that is output next).
+    for (int base = 0, end = activeGroups * kLanes; base < end; base += kLanes)
+    {
+        alignas (32) float lr[kLanes], li[kLanes], rr[kLanes], ri[kLanes], ar[kLanes], ai[kLanes];
+        for (int j = 0; j < kLanes; ++j)
+        {
+            const size_t i = (size_t) (base + j);
+            lr[j] = gLr[i]; li[j] = gLi[i]; rr[j] = gRr[i]; ri[j] = gRi[i];
+            ar[j] = gZr[i]; ai[j] = gZi[i];
+        }
+        for (int t = from; t < to; ++t)
+        {
+            float* aL = accL[t];
+            float* aR = accR[t];
+            PETRICHOR_LANE_LOOP
+            for (int j = 0; j < kLanes; ++j)
+            {
+                aL[j] += lr[j];
+                aR[j] += rr[j];
+                const float nlr = lr[j] * ar[j] - li[j] * ai[j], nli = lr[j] * ai[j] + li[j] * ar[j];
+                const float nrr = rr[j] * ar[j] - ri[j] * ai[j], nri = rr[j] * ai[j] + ri[j] * ar[j];
+                lr[j] = nlr; li[j] = nli; rr[j] = nrr; ri[j] = nri;
+            }
+        }
+        for (int j = 0; j < kLanes; ++j)
+        {
+            const size_t i = (size_t) (base + j);
+            gLr[i] = lr[j]; gLi[i] = li[j]; gRr[i] = rr[j]; gRi[i] = ri[j];
+        }
+    }
+}
+
+void PianoBody::renderPool (int n) noexcept
+{
+    const int end = ((poolCount + kLanes - 1) / kLanes) * kLanes;
+    for (int base = 0; base < end; base += kLanes)
+    {
+        alignas (32) float lr[kLanes], li[kLanes], rr[kLanes], ri[kLanes], ar[kLanes], ai[kLanes];
+        alignas (32) int start[kLanes];
+        bool starting = false;
+        for (int j = 0; j < kLanes; ++j)
+        {
+            const size_t i = (size_t) (base + j);
+            lr[j] = kLr[i]; li[j] = kLi[i]; rr[j] = kRr[i]; ri[j] = kRi[i];
+            ar[j] = kZr[i]; ai[j] = kZi[i];
+            start[j] = kStart[i];
+            starting |= start[j] >= 0 && start[j] < n;
+        }
+        // A mode that begins inside this chunk gets its first value on its own sample, just before it is output.
+        alignas (32) unsigned char hits[kChunk] = {};
+        if (starting)
+            for (int j = 0; j < kLanes; ++j)
+                if (start[j] >= 0 && start[j] < n)
+                    hits[start[j]] = 1;
+        for (int t = 0; t < n; ++t)
+        {
+            if (hits[t] != 0)
+                for (int j = 0; j < kLanes; ++j)
+                    if (start[j] == t)
+                    {
+                        const size_t i = (size_t) (base + j);
+                        lr[j] += kInjLr[i]; li[j] += kInjLi[i]; rr[j] += kInjRr[i]; ri[j] += kInjRi[i];
+                    }
+            float* aL = accL[t];
+            float* aR = accR[t];
+            PETRICHOR_LANE_LOOP
+            for (int j = 0; j < kLanes; ++j)
+            {
+                aL[j] += lr[j];
+                aR[j] += rr[j];
+                const float nlr = lr[j] * ar[j] - li[j] * ai[j], nli = lr[j] * ai[j] + li[j] * ar[j];
+                const float nrr = rr[j] * ar[j] - ri[j] * ai[j], nri = rr[j] * ai[j] + ri[j] * ar[j];
+                lr[j] = nlr; li[j] = nli; rr[j] = nrr; ri[j] = nri;
+            }
+        }
+        const float fn = (float) n;
+        for (int j = 0; j < kLanes; ++j)
+        {
+            const size_t i = (size_t) (base + j);
+            // The pole correction, once per chunk (as the bank's).
+            const float er = fn * kCr[i], ei = fn * kCi[i];
+            kLr[i] = lr[j] + (lr[j] * er - li[j] * ei);
+            kLi[i] = li[j] + (lr[j] * ei + li[j] * er);
+            kRr[i] = rr[j] + (rr[j] * er - ri[j] * ei);
+            kRi[i] = ri[j] + (rr[j] * ei + ri[j] * er);
+            kStart[i] = start[j] >= n ? start[j] - n : -1;
+        }
+    }
+}
+
+//==============================================================================
+void PianoBody::controlTick() noexcept
+{
+    // Class G: the fastest poles sit at the end; drop silent lane groups from there.
+    while (activeGroups > 0)
+    {
+        const size_t base = (size_t) (activeGroups - 1) * kLanes;
+        float peak = 0.0f;
+        for (size_t i = base; i < base + kLanes; ++i)
+            peak = std::max (peak, gLr[i] * gLr[i] + gLi[i] * gLi[i] + gRr[i] * gRr[i] + gRi[i] * gRi[i]);
+        if (peak > kSilence)
+            break;
+        for (size_t i = base; i < base + kLanes; ++i)
+            gLr[i] = gLi[i] = gRr[i] = gRi[i] = 0.0f;
+        --activeGroups;
+    }
+
+    // Class K: free the slots that have started and fallen silent (the last slot moves into the gap).
+    for (int j = 0; j < poolCount;)
+    {
+        const size_t i = (size_t) j;
+        const float e = kLr[i] * kLr[i] + kLi[i] * kLi[i] + kRr[i] * kRr[i] + kRi[i] * kRi[i];
+        if (kStart[i] >= 0 || e > kSilence)
+        {
+            ++j;
+            continue;
+        }
+        const size_t last = (size_t) (poolCount - 1);
+        kZr[i] = kZr[last]; kZi[i] = kZi[last]; kCr[i] = kCr[last]; kCi[i] = kCi[last];
+        kLr[i] = kLr[last]; kLi[i] = kLi[last]; kRr[i] = kRr[last]; kRi[i] = kRi[last];
+        kInjLr[i] = kInjLr[last]; kInjLi[i] = kInjLi[last]; kInjRr[i] = kInjRr[last]; kInjRi[i] = kInjRi[last];
+        kStart[i] = kStart[last];
+        kZr[last] = kZi[last] = kCr[last] = kCi[last] = kLr[last] = kLi[last] = kRr[last] = kRi[last] = 0.0f;
+        kInjLr[last] = kInjLi[last] = kInjRr[last] = kInjRi[last] = 0.0f;
+        kStart[last] = -1;
+        --poolCount;
+    }
+}
+
+} // namespace petrichor
