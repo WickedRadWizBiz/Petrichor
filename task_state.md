@@ -80,6 +80,9 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   peak, per-segment order selection, time-domain layer alignment, integer layer centres; ESTER unused).
   Open for later items: A0 soft-layer onsets (B12), bass near the 320 cap, attack 0-50 ms (B6), v1->v2 6 dB step (B12).
 
+- B4 started (Opus 5.5 high; code, large, script) and B7 started (Sonnet 5.5 medium; code, normal, script). B7 reads a
+  frozen model snapshot (scratchpad/model-snapshot, 19 anchors) so B4's regeneration cannot change its input; B7 adds
+  PianoModel beside PianoHybrid (engine unchanged until B8).
+
 ## Next action
-- B4 (Opus 5.5 high, treble + late tail, all 30 anchors) beside B7 (Sonnet 5.5 medium, blob v2 + C++ loader added
-  beside PianoHybrid so the engine keeps building until B8).
+- Wait for B4 and B7; then B5 (Opus, body bank).
