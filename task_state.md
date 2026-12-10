@@ -292,6 +292,12 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   recording (6.1 dB at 1 s, 14 dB at 3 s) to B19/B13; --calibrate 0 spread -45.5 to -24.8 dB to B13. Merged
   (958b8e3). B19 to merge main; if its refit changes G, re-splice RELS/PEDL (pole indices) and re-run R1/R2.
 
+- B18 (Opus 5.5 high, own worktree from fcbb825) started. Plan item written: the reference is the SFZ's release
+  protocol (the note's 1 s ampeg_release, or 4-5 s from key 89, plus rel<n> plus harm* by rule), not harmL alone.
+  Model: harm* as modal tables in a HARM blob section under the 2 % rule, injected through KeyRelease; the damper
+  rates are re-measured if they double-count harm. Pass: R3 mean <= 3.0 dB, worst <= 4.5 dB. Runs beside B19 at one
+  heavy job.
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
