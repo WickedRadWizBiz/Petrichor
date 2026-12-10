@@ -46,7 +46,8 @@ STRK       class K, the strike modes (resynth/strike.py); u32 strike modes total
              per anchor in KEYS order (its count is the KEYS strike-mode field), per mode, by delay then frequency
              (10 + S x 8 bytes, 138 for S = 16):
                f32 frequency (Hz), f32 decay (1/s), u8 delay (in delay steps), u8 kind (0 ESPRIT mode of the
-               residual, 1 build-up companion of a string partial), then S layers x 2 channels (L, R), layer-major:
+               residual, 1 build-up companion of a string partial or, since B6 r2, of a class G pole; information only, the
+               renderer treats both alike), then S layers x 2 channels (L, R), layer-major:
                i16 log-magnitude, i16 phase (the units and the silent value of STRG; the silent floor is re the
                anchor's largest class K |A|)
            Mode i of an anchor at velocity v: x_ch(t) = Re A_ch,i(v) exp((-decay_i + j 2 pi f_i)(t - t_i)) for t >= t_i,

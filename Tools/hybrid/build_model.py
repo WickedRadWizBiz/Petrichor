@@ -150,7 +150,8 @@ def body_hash(model_dir, notes, opts):
 
 # class G options that only the final amplitudes and band gains read (not the pole selection)
 BODY_FINAL_OPTS = ("velocity", "reference_layer", "gain_t0", "gain_attack", "gain_iterations", "floor",
-                   "gain_piano_only", "gain_hiss", "hiss_margin_db", "gain_excess", "margin_seconds", "env_seconds")
+                   "gain_piano_only", "gain_hiss", "hiss_margin_db", "gain_excess", "excess_hold", "margin_seconds",
+                   "env_seconds")
 # the functions of resynth/body.py the pole selection (steps 1-4) runs through
 BODY_POLE_FUNCS = ("band_geometry", "band_of", "anchor_length", "layer_residual", "AnchorTracks", "hankel_cov",
                    "hankel_len", "esprit_segment", "covariances", "max_order", "esprit_poles", "band_columns",
@@ -220,7 +221,8 @@ def _strike_job(a):
 
 
 def strike_hash(model_dir, notes, opts):
-    """Code, options, the strings fits and the body bank the strike stage depends on."""
+    """Code, options, the strings fits and the body bank the strike stage depends on (B6 r2: also each anchor's class G
+    amplitudes, which the joint stage changes after a strike pass: K is fitted on the S + G residual)."""
     h = hashlib.sha256()
     for name in ("io.py", "esprit.py", "strings.py", "model.py", "body.py", "room.py", "strike.py"):
         with open(os.path.join(HERE, "resynth", name), "rb") as f:
@@ -232,6 +234,8 @@ def strike_hash(model_dir, notes, opts):
     for n in notes:
         km = mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz"))
         h.update(f"{n}:{km.meta.get('strings_hash')}".encode())
+        if "amp" in km.body:
+            h.update(np.ascontiguousarray(np.asarray(km.body["amp"])).tobytes())
     return h.hexdigest()[:16]
 
 

@@ -136,9 +136,8 @@ DEFAULTS = dict(
                             # weighted like a gated cell of its window); a band nothing constrains keeps gain 1
     min_decay=0.05,         # 1/s: bounds of a pole's decay
     max_decay=2000.0,
-    joint_ls=False,         # B6 r2, joint stage (free4): G's LS amplitudes are refitted on the recording minus S AND K
-                            # (the strike's fast attack no longer shapes G's decay fit; A7 had G 3-4 dB hot at 0.25-1 s
-                            # in 0.8-2.5 kHz and 2-4 dB cold after 1 s), then the band gains on them
+    excess_hold=3,          # B6 r2: frames (21 ms hop): the excess term skips unscored cells within this many frames
+                            # of a scored one (a noisy band's momentary dips; see GateFrames)
 )
 
 
@@ -168,27 +167,24 @@ def anchor_length(note, km, opts):
     return int(round(min(gate_seconds(note) + opts["pad_seconds"], avail) * FS))
 
 
-def layer_residual(samples, note, km, layer, n, strike=False):
-    """Recording minus the strings model (strike: and minus class K), (n, 2), layer's own frame (sample 0 = the gate
-    onset)."""
+def layer_residual(samples, note, km, layer, n):
+    """Recording minus the strings model, (n, 2), layer's own frame (sample 0 = the gate onset)."""
     x, on = rio.load_layer(samples, note, layer)
     n = min(n, x.shape[0] - on)
     rec = x[on:on + n]
     s = km.strings
     d = float(km.onset[layer - 1])
     y = mdl.synth(s["freq"], s["decay"], s["amp"][layer - 1], n, t_start=d, t0=-d)
-    if strike:
-        y = y + mdl.render_strike(km, rio.layer_centre_velocity(layer), n, -d)
     return rec - y
 
 
 class AnchorTracks:
     """Band tracks of one anchor's residual for a set of layers: tracks[b] (L, M_b, 2) complex, bands[b] Band."""
 
-    def __init__(self, samples, note, km, layers, opts, strike=False):
+    def __init__(self, samples, note, km, layers, opts):
         self.note, self.layers, self.opts = note, list(layers), opts
         n = anchor_length(note, km, opts)
-        res = [layer_residual(samples, note, km, l, n, strike) for l in self.layers]
+        res = [layer_residual(samples, note, km, l, n) for l in self.layers]
         self.n = n = min(r.shape[0] for r in res)
         self.N = N = rio.fast_len(max(int(round(opts["fft_seconds"] * FS)), n + int(0.2 * FS)))
         assert N == rio.fast_len(int(round(opts["fft_seconds"] * FS))), "residual longer than fft_seconds"
@@ -955,6 +951,13 @@ class GateFrames:
                 w = np.zeros(R.shape)
                 wx = np.zeros(R.shape)
                 gate_m = (R > R.max(axis=0, keepdims=True) - 50) & (R > gfloor[:, None] + 10)
+                if opts.get("excess_hold", 0) > 0:
+                    # a cell counts as unscored only when the recording stays under the gate's threshold for
+                    # +-excess_hold frames: a momentary dip of a noisy band inside its scored span is not the
+                    # recording's end, and charging the model there for not following the dip cut G in low bands
+                    from scipy.ndimage import maximum_filter1d
+                    k = int(opts["excess_hold"])
+                    gate_m = gate_m | maximum_filter1d(gate_m.astype(np.uint8), 2 * k + 1, axis=1).astype(bool)
                 wins = ((0.0, opts["gain_t0"]),) if opts.get("gain_attack", False) else ()
                 for t0, t1 in wins + ((opts["gain_t0"], 1.0), (1.0, 1e9)):
                     sel = (t >= t0) & (t < t1)
@@ -1098,23 +1101,6 @@ def joint_gains(samples, note, km, glob, opts):
         return dict(gain_db=gdb), (e0, gate_error(gf, terms, 10 ** (gdb / 20), F0))
     amp = np.array(km.body["amp"])
     pb = np.asarray(glob["band"]).astype(int)
-    fields = {}
-    e_prev = None
-    if opts.get("joint_ls", False):
-        e_prev = gate_error(gf, [gf.body_terms(li, poles, amp[l - 1][:, sel]) for li, l in enumerate(layers)],
-                            np.ones((len(layers), NB)), F0)
-        # B6 r2: the LS amplitudes of the played layers refitted on the recording minus S and K (block coordinate);
-        # the gains below are then fitted on them (the other layers' amp_ls are kept; free4 does not read them)
-        pc = dict(freq=poles["freq"], decay=poles["decay"], band=poles["band"])
-        at = AnchorTracks(samples, note, km, layers, opts, strike=True)
-        fit = fit_anchor_bands(at, pc, opts)
-        del at
-        A = to_common(fit["a"], pc, np.asarray(km.onset)[np.array(layers) - 1])
-        ls = np.array(km.body["amp_ls"] if "amp_ls" in km.body else amp)
-        for li, l in enumerate(layers):
-            ls[l - 1][:, sel] = A[li]
-        km.body["amp_ls"] = ls
-        fields["amp_ls"] = ls
     if "amp_ls" in km.body:
         # B6 r2: the gains are refitted on the plain LS amplitudes (absolute, bounded by the gain grid), not multiplied
         # onto the previous pass's (the compounding put up to +40 dB into bands the gate does not score)
@@ -1139,8 +1125,7 @@ def joint_gains(samples, note, km, glob, opts):
     for li, l in enumerate(layers):
         g = np.where(sel, gains[li][np.clip(pb, 0, NB - 1)], 1.0)
         amp[l - 1] = base[l - 1] * g[None, :]
-    fields["amp"] = amp
-    return fields, (e0 if e_prev is None else e_prev, e1)
+    return dict(amp=amp), (e0, e1)
 
 
 def gate_error(gf, terms, gains, F):
