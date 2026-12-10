@@ -117,6 +117,73 @@ def level_gain(rec, syn):
     return float(np.median(a[sel] - b[sel]))
 
 
+def load_recording(samples, note, layer):
+    """The trimmed recording of one note and layer, and each band's noise floor (its quietest part of the
+    whole recording: the 5th-percentile band level, per channel)."""
+    full, _ = sf.read(os.path.join(samples, f"{note}v{layer}.flac"), dtype="float64", always_2d=True)
+    full = trimmed(full)
+    floors = []
+    for ch in range(2):
+        _, F = band_levels(full[:, ch])
+        floors.append(np.percentile(F, 5, axis=1))
+    return full, floors
+
+
+def layer_velocity(layer):
+    lo, hi = LAYER_RANGES[layer - 1]
+    return int(round(0.5 * (lo + hi)))
+
+
+def score_note(samples, renderer, note, layer, seconds, character, resonance, tmp):
+    """The gate's metrics for one note and layer: renders with `renderer` into the directory `tmp` and returns the row."""
+    key = note_key(note)
+    velocity = layer_velocity(layer)
+    full, floors = load_recording(samples, note, layer)
+    rec = full[: int(seconds * FS)]
+    out = os.path.join(tmp, "n.wav")
+    subprocess.run([renderer, "--note", str(key), str(velocity), str(seconds + 0.1), out, str(character), str(resonance)], check=True)
+    syn, _ = sf.read(out, dtype="float64", always_2d=True)
+    syn = trimmed(syn)[: len(rec)]
+    return score_pair(rec, syn, floors, note, layer)
+
+
+def score_pair(rec, syn, floors, note, layer):
+    """The gate's metrics between a recording and a synthesis (both trimmed stereo arrays, same start); returns the row."""
+    n = min(len(rec), len(syn))
+    rec, syn = rec[:n], syn[:n]
+    key = note_key(note)
+    g = level_gain(rec, syn)
+    third = third_octave(rec, syn, g, floors)
+    perr = partial_error(rec, syn, g, key)
+    return dict(note=note, layer=layer, velocity=layer_velocity(layer), gain_db=g, partials=perr, **third)
+
+
+def format_row(row):
+    nan = float("nan")
+    return (f"{row['note']:>3} v{row['layer']:<2} (V {row['velocity']:3d}): 1/3-oct attack {row.get('attack', nan):5.2f} early {row.get('early', nan):5.2f} "
+            f"late {row.get('late', nan):5.2f} dB | partials {row['partials']:5.2f} dB | level offset {row['gain_db']:+6.1f} dB")
+
+
+def summarize(rows, notes):
+    """Means over the rows: dict of attack, early, late, third_octave (all), partials, velocity_spread."""
+    def mean(k):
+        v = [r[k] for r in rows if k in r and not math.isnan(r[k])]
+        return float(np.mean(v)) if v else float("nan")
+    third_all = float(np.mean([np.mean([r[k] for k in ("attack", "early", "late") if k in r]) for r in rows]))
+    spreads = []
+    for note in notes:
+        g = [r["gain_db"] for r in rows if r["note"] == note]
+        if g:
+            spreads.append(max(g) - min(g))
+    return dict(attack=mean("attack"), early=mean("early"), late=mean("late"), third_octave=third_all,
+                partials=mean("partials"), velocity_spread=float(np.mean(spreads)))
+
+
+def format_summary(m):
+    return (f"MEAN 1/3-oct attack {m['attack']:.2f} early {m['early']:.2f} late {m['late']:.2f} (all {m['third_octave']:.2f}) dB | "
+            f"partials {m['partials']:.2f} dB | velocity-curve spread {m['velocity_spread']:.1f} dB   [targets: 1/3-oct <= 2.0, partials <= 1.5]")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("samples")
@@ -129,45 +196,16 @@ def main():
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         for note, seconds in NOTES:
-            key = note_key(note)
             for layer in LAYERS:
-                lo, hi = LAYER_RANGES[layer - 1]
-                velocity = int(round(0.5 * (lo + hi)))
-                full, _ = sf.read(os.path.join(args.samples, f"{note}v{layer}.flac"), dtype="float64", always_2d=True)
-                full = trimmed(full)
-                # Each band's noise floor: its quietest second in the whole recording.
-                floors = []
-                for ch in range(2):
-                    _, F = band_levels(full[:, ch])
-                    floors.append(np.percentile(F, 5, axis=1))
-                rec = full[: int(seconds * FS)]
-                out = os.path.join(tmp, "n.wav")
-                subprocess.run([args.renderer, "--note", str(key), str(velocity), str(seconds + 0.1), out, str(args.character), str(args.resonance)], check=True)
-                syn, _ = sf.read(out, dtype="float64", always_2d=True)
-                syn = trimmed(syn)[: len(rec)]
-                rec = rec[: len(syn)]
-                g = level_gain(rec, syn)
-                third = third_octave(rec, syn, g, floors)
-                perr = partial_error(rec, syn, g, key)
-                row = dict(note=note, layer=layer, velocity=velocity, gain_db=g, partials=perr, **third)
+                row = score_note(args.samples, args.renderer, note, layer, seconds, args.character, args.resonance, tmp)
                 rows.append(row)
-                print(f"{note:>3} v{layer:<2} (V {velocity:3d}): 1/3-oct attack {third.get('attack', float('nan')):5.2f} early {third.get('early', float('nan')):5.2f} "
-                      f"late {third.get('late', float('nan')):5.2f} dB | partials {perr:5.2f} dB | level offset {g:+6.1f} dB", flush=True)
+                print(format_row(row), flush=True)
 
-    def mean(k):
-        v = [r[k] for r in rows if k in r and not math.isnan(r[k])]
-        return float(np.mean(v)) if v else float("nan")
-    third_all = float(np.mean([np.mean([r[k] for k in ("attack", "early", "late") if k in r]) for r in rows]))
-    spreads = []
-    for note, _ in NOTES:
-        g = [r["gain_db"] for r in rows if r["note"] == note]
-        spreads.append(max(g) - min(g))
-    velocity_spread = float(np.mean(spreads))
-    print(f"\nMEAN 1/3-oct attack {mean('attack'):.2f} early {mean('early'):.2f} late {mean('late'):.2f} (all {third_all:.2f}) dB | "
-          f"partials {mean('partials'):.2f} dB | velocity-curve spread {velocity_spread:.1f} dB   [targets: 1/3-oct <= 2.0, partials <= 1.5]")
+    m = summarize(rows, [n for n, _ in NOTES])
+    print("\n" + format_summary(m))
     if args.json:
         with open(args.json, "w") as f:
-            json.dump(dict(rows=rows, third_octave=third_all, partials=mean("partials"), velocity_spread=velocity_spread), f, indent=1)
+            json.dump(dict(rows=rows, third_octave=m["third_octave"], partials=m["partials"], velocity_spread=m["velocity_spread"]), f, indent=1)
 
 
 if __name__ == "__main__":
