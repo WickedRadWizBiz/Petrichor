@@ -262,6 +262,14 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   4/8/12/16 only, so it never saw them. B19 (Opus 5.5 high, own worktree from ea2b126) started; B12 told to leave the
   velocity blend rule to B19 and add an all-anchor velocity scan script.
 
+- B12 (Sonnet 5.5 medium, own worktree). Off-anchor keys: partials vs the SFZ-resampled reference A#0 0.38, C#2 0.38,
+  G3 0.39, C#4 0.33, A#4 0.35, B6 0.78 dB (limit 2.0; third-octave 0.99-7.35, no worse than the anchors', room noise);
+  K untransposed measured better than transposed (first 50 ms 1.39 vs 1.91 dB): stays. Velocity test as specified
+  fails on the current tree (8 failures; 6.02 dB at V1->2 from the plan's own taper; K-G rotation swings +-7 dB per
+  step); not committed; moved to B19 with the scan tool, the strict test and the spec change below layer 1 (follow
+  the SFZ's amp_veltrack 73 % relative to the layer-1 centre). Verdict: checks 1 and 3 pass; check 2 transferred.
+  Merged the two tools (e319ad0).
+
 ## Next action
 - B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
   re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
