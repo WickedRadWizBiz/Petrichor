@@ -101,14 +101,12 @@ void RainTexture::controlTick (const WindState& wind, const RainSettings& s, con
     hissGain.setTarget (0.025f * density * overlay * std::sqrt (followFactor), std::max (1, (int) (dt * fs)));
 
     //==========================================================================
-    // Fused amounts, all relative to the piano's own sound.
-    fusedHiss   = 0.3f * fuse * level * std::min (density, 2.0f);
-    patterDepth = 1.5f * fuse * level;
-
-    // Drops on strings: the injected power (fraction of the strike's energy per second) is set by
-    // the texture amount, not by how many drops fall - more rain means more, smaller taps.
-    const float injectedPower = 2.0f * fuse * level * std::min (density, 2.0f);
-    fusedDropGain = grainRate > 0.0f ? std::sqrt (injectedPower / grainRate) : 0.0f;
+    // Fused: drops on the strings detune their partials for a moment. The kick's mean-square rate
+    // (kicks per second x kick^2) is set by the texture amount, not by how many drops fall - more rain
+    // means more, smaller kicks; heavier, faster rain (density) shimmers a little deeper.
+    const float shimmerPower = fuse * level * std::min (density, 2.0f);
+    fusedKickCents = (grainRate > 0.0f && shimmerPower > 0.0f)
+                   ? std::min (kKickScaleCents * std::sqrt (shimmerPower / grainRate), 20.0f) : 0.0f;
 }
 
 int RainTexture::beginBlock (int numSamples) noexcept
@@ -129,7 +127,7 @@ int RainTexture::beginBlock (int numSamples) noexcept
 
         pending[numEvents] = { d, speed, atmos::slantSine (vt, windSpeed), amp };
         events[numEvents] = { std::max (0, (int) samplesToNextDrop), amp,
-                              clampf (impactCentreHz (speed) * (0.8f + 0.4f * rng.uniform()), 200.0f, 0.42f * fs) };
+                              clampf (impactCentreHz (speed) * (0.8f + 0.4f * rng.uniform()), 200.0f, 0.42f * fs), d };
         ++numEvents;
 
         samplesToNextDrop += -std::log (rng.uniformOpen()) * fs / grainRate;
@@ -158,8 +156,7 @@ void RainTexture::spawnGrain (const PendingDrop& drop) noexcept
     g.attackEnv = g.decayEnv;
     g.decayMul  = std::exp (-1.0f / (tau * fs));
     g.attackMul = std::exp (-1.0f / (attackTau * fs));
-    g.sign = rng.uniform() < 0.5f ? -1.0f : 1.0f;
-    g.patterGain = 1.0f / distanceGain; // fused patter: drops land on the piano, not out in the garden
+    rng.uniform(); // was the fused patter's polarity: kept, so the overlay's random sequence is unchanged
 
     // Overlay: louder piano -> denser, louder rain (thinning by the follow factor).
     g.audible = (overlay > 0.0f && rng.uniform() < followFactor) ? overlay * std::sqrt (std::max (followFactor, 1.0f)) : 0.0f;
@@ -208,7 +205,7 @@ void RainTexture::spawnGrain (const PendingDrop& drop) noexcept
     g.samplesLeft = (int) (life * fs) + 1;
 }
 
-void RainTexture::render (float* left, float* right, float* patterLeft, float* patterRight, int numSamples) noexcept
+void RainTexture::render (float* left, float* right, int numSamples) noexcept
 {
     const float outGain = 3.15f * level * std::sqrt (level);
     int nextEvent = 0;
@@ -218,7 +215,7 @@ void RainTexture::render (float* left, float* right, float* patterLeft, float* p
         while (nextEvent < numEvents && events[nextEvent].offset <= i)
             spawnGrain (pending[nextEvent++]);
 
-        float l = 0.0f, r = 0.0f, pl = 0.0f, pr = 0.0f;
+        float l = 0.0f, r = 0.0f;
 
         for (int k = 0; k < numGrains;)
         {
@@ -226,12 +223,6 @@ void RainTexture::render (float* left, float* right, float* patterLeft, float* p
             const float env = g.decayEnv - g.attackEnv;
             g.decayEnv  *= g.decayMul;
             g.attackEnv *= g.attackMul;
-
-            // Fused patter: the impact envelope as if the drop hit the piano itself (compressed,
-            // ~0.1 for a typical drop), random polarity, panned like the grain.
-            const float patter = g.sign * 0.1f * std::min (env * g.patterGain * (1.0f / kTypicalDropAmp), 3.0f);
-            pl += patter * g.gainL;
-            pr += patter * g.gainR;
 
             if (g.audible > 0.0f)
             {
@@ -273,8 +264,6 @@ void RainTexture::render (float* left, float* right, float* patterLeft, float* p
 
         left[i]  += l * outGain;
         right[i] += r * outGain;
-        patterLeft[i]  = pl;
-        patterRight[i] = pr;
     }
 }
 
