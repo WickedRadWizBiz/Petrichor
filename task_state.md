@@ -84,5 +84,12 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   frozen model snapshot (scratchpad/model-snapshot, 19 anchors) so B4's regeneration cannot change its input; B7 adds
   PianoModel beside PianoHybrid (engine unchanged until B8).
 
+- B7 round 1 (Sonnet 5.5 medium): pass after a director fix. Director verified: build clean, 1149 checks 0 failures,
+  audit PASS (0.55 MB, 19 anchors), --calibrate 0 and 1 byte-identical to the baseline build. The builder could not run
+  the web build (wasm32 libc++ missing in this container); the director installed the Ubuntu packages (wasi-libc,
+  libc++-18-dev-wasm32, libc++abi-18-dev-wasm32, libclang-rt-18-dev-wasm32) and found a real defect: PianoModel.cpp
+  used try/catch, which the web build (-fno-exceptions) rejects. Removed (it only guarded the one-time load's
+  allocation, as PianoHybrid does not); web build now passes (2.6 MB page).
+
 ## Next action
-- Wait for B4 and B7; then B5 (Opus, body bank).
+- Wait for B4; then B5 (Opus, body bank). Regenerate the blob from B4's model (blob.py write + audit_blob.py).

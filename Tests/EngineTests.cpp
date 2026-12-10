@@ -3,12 +3,21 @@
 
 #define _USE_MATH_DEFINES // M_PI on MSVC
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <complex>
 #include <cstdio>
 #include <functional>
 #include <vector>
 
 #include "../Source/DSP/PetrichorEngine.h"
+#include "../Source/DSP/PianoModel.h"
+
+// The embedded Piano I model blob (Tools/BinToCpp.cpp), read by the PianoModel tests.
+namespace petrichor { namespace data { extern const std::uint32_t pianoModelWords[]; extern const std::size_t pianoModelBytes; } }
 
 using namespace petrichor;
 
@@ -850,6 +859,222 @@ void testStabilityAndSilence()
     }
 }
 
+//==============================================================================
+// PianoModel (blob version 2): decoded values against Python's decoder, corrupt blobs, zone and layer helpers.
+
+std::vector<std::uint8_t> embeddedModelBytes()
+{
+    std::vector<std::uint8_t> b (data::pianoModelBytes);
+    for (size_t i = 0; i < b.size(); ++i)
+        b[i] = (std::uint8_t) ((data::pianoModelWords[i >> 2] >> (8u * (unsigned) (i & 3u))) & 0xFFu);
+    return b;
+}
+
+void testPianoModelRoundTrip()
+{
+    std::printf ("PianoModel round trip (Python decode vs C++ decode)\n");
+    const auto& pm = PianoModel::instance();
+    CHECK (pm.isValid(), "the embedded blob must parse");
+    CHECK (std::string (pm.credit()).find ("Alexander Holm") != std::string::npos, "credit '%s'", pm.credit());
+#ifdef PETRICHOR_MODEL_DUMP
+    // Tests/../build/generated/piano_model_dump.txt: Tools/hybrid/resynth/blob.py dump --keys 21 60 75 --text (A0, C4, D#5)
+    std::ifstream in (PETRICHOR_MODEL_DUMP);
+    std::string word;
+    int anchorsInDump = 0;
+    if (! (in >> word >> anchorsInDump) || word != "anchors")
+    {
+        CHECK (false, "cannot read %s", PETRICHOR_MODEL_DUMP);
+        return;
+    }
+    CHECK (anchorsInDump == 3, "dump holds %d anchors", anchorsInDump);
+    double worstRel = 0, worstDb = 0, worstDeg = 0;
+    long values = 0;
+    for (int n = 0; n < anchorsInDump; ++n)
+    {
+        int key = 0, modes = 0;
+        double f1 = 0, level = 0;
+        in >> word >> key >> f1 >> level >> modes;
+        int semis = 0;
+        const int a = pm.nearestAnchor (key, semis);
+        CHECK (a >= 0 && semis == 0 && pm.anchorKey (a) == key, "anchor %d", key);
+        CHECK (pm.modeCount (a) == modes, "key %d: %d modes vs %d", key, pm.modeCount (a), modes);
+        CHECK (std::abs (pm.f1 (a) / f1 - 1.0) < 1e-6 && std::abs (pm.levelDb (a) - level) < 1e-4, "key %d f1/level", key);
+        for (int m = 0; m < modes && in; ++m)
+        {
+            int partial = 0, flags = 0;
+            double ratio = 0, decay = 0;
+            in >> partial >> flags >> ratio >> decay;
+            CHECK (pm.partial (a, m) == partial && pm.flags (a, m) == flags, "key %d mode %d partial/flags", key, m);
+            worstRel = std::max ({ worstRel, std::abs (pm.ratio (a, m) / ratio - 1.0),
+                                   decay > 0 ? std::abs (pm.decay (a, m) / decay - 1.0) : std::abs (pm.decay (a, m)) });
+            for (int layer = 0; layer < PianoModel::kLayers; ++layer)
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    std::string dbText;
+                    double deg = 0;
+                    in >> dbText >> deg;
+                    const std::complex<double> c = pm.amplitude (a, m, layer, ch);
+                    ++values;
+                    if (dbText == "-inf")
+                    {
+                        CHECK (std::abs (c) == 0.0, "key %d mode %d silent value is %g", key, m, std::abs (c));
+                        continue;
+                    }
+                    const double db = std::stod (dbText);
+                    worstDb = std::max (worstDb, std::abs (20.0 * std::log10 (std::abs (c)) - db));
+                    double d = std::abs (std::arg (c) * 180.0 / M_PI - deg);
+                    worstDeg = std::max (worstDeg, std::min (d, 360.0 - d));
+                }
+        }
+    }
+    CHECK (in.good() || in.eof(), "dump parse error");
+    std::printf ("  %ld amplitudes: worst f/f1 & decay relative %.2e, magnitude %.5f dB, phase %.5f deg\n", values, worstRel, worstDb, worstDeg);
+    CHECK (worstRel <= 1e-4, "frequency/decay relative %g", worstRel);
+    CHECK (worstDb <= 0.01, "magnitude %g dB", worstDb);
+    CHECK (worstDeg <= 0.01, "phase %g deg", worstDeg);
+#else
+    std::printf ("  SKIPPED: no Python at configure time, so no reference dump (the checks above still ran)\n");
+#endif
+}
+
+void testPianoModelCorrupt()
+{
+    std::printf ("PianoModel corrupt blobs\n");
+    const std::vector<std::uint8_t> good = embeddedModelBytes();
+    PianoModel ok;
+    ok.load (good.data(), good.size());
+    CHECK (ok.isValid(), "unmodified copy must parse");
+
+    // Touches every lookup, including out-of-range ones; must neither crash nor read outside the model.
+    auto probe = [] (const PianoModel& pm)
+    {
+        double sink = 0;
+        for (int a = -2; a < pm.numAnchors() + 2; ++a)
+            for (int m = -1; m < pm.modeCount (a) + 1; m += 7)
+            {
+                sink += pm.ratio (a, m) + pm.decay (a, m) + pm.partial (a, m) + pm.f1 (a) + pm.levelDb (a);
+                for (int l = -1; l < 17; l += 5)
+                    sink += std::abs (pm.amplitude (a, m, l, 0)) + std::abs (pm.amplitude (a, m, l, 3));
+                sink += std::abs (pm.amplitudeAt (a, m, pm.layerBlend (50.5f), 1));
+            }
+        int d = 0;
+        sink += pm.nearestAnchor (60, d);
+        return std::isfinite (sink);
+    };
+    CHECK (probe (ok), "probe on the good model");
+
+    auto rejected = [&] (const char* what, std::vector<std::uint8_t> b)
+    {
+        PianoModel pm;
+        pm.load (b.data(), b.size());
+        CHECK (! pm.isValid(), "%s must be rejected", what);
+        CHECK (pm.numAnchors() == 0 && probe (pm), "%s: lookups on the invalid model", what);
+    };
+    auto put32 = [] (std::vector<std::uint8_t>& b, size_t at, std::uint32_t v) { for (int i = 0; i < 4; ++i) b[at + (size_t) i] = (std::uint8_t) (v >> (8 * i)); };
+
+    for (size_t n : { (size_t) 0, (size_t) 3, (size_t) 7, (size_t) 8, (size_t) 11, (size_t) 47, (size_t) 100, good.size() / 2, good.size() - 1 })
+        rejected ("a truncated blob", std::vector<std::uint8_t> (good.begin(), good.begin() + (long) n));
+    { auto b = good; b[0] = 'X'; rejected ("a wrong magic", b); }
+    { auto b = good; b[8] = 'H'; b[9] = 'E'; b[10] = 'A'; b[11] = 'X'; rejected ("a wrong HEAD tag (HEAD missing)", b); }
+    { auto b = good; put32 (b, 12, 0xFFFFFFFFu); rejected ("an absurd HEAD length", b); }
+    { auto b = good; put32 (b, 4, (std::uint32_t) b.size() + 4); rejected ("a wrong total length", b); }
+    { auto b = good; b.push_back (0); rejected ("trailing bytes", b); }
+    { auto b = good; put32 (b, 8 + 8 + 40 + 8, 0x7FFFFFFFu); rejected ("an absurd anchor count in KEYS", b); }
+    { auto b = good; b[8 + 8 + 4] = 7; rejected ("a wrong layer count", b); }
+    {   // KEYS: first anchor claims one mode more than STRG holds
+        auto b = good;
+        const size_t keys = 8 + 8 + 40 + 8 + 4;
+        b[keys + 2] = (std::uint8_t) (b[keys + 2] + 1);
+        rejected ("a mode count that disagrees with STRG", b);
+    }
+
+    // Seeded byte flips over the whole file: valid or not, never a crash, and valid models stay probe-safe.
+    std::uint32_t rng = 12345u;
+    auto next = [&] { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+    int stillValid = 0;
+    for (int trial = 0; trial < 300; ++trial)
+    {
+        auto b = good;
+        for (int k = 0; k < 1 + trial % 4; ++k)
+            b[(trial % 3 == 0 ? next() % 1700 : next()) % b.size()] ^= (std::uint8_t) (1u << (next() % 8));
+        PianoModel pm;
+        pm.load (b.data(), b.size());
+        stillValid += pm.isValid() ? 1 : 0;
+        CHECK (probe (pm) || ! pm.isValid(), "trial %d probe", trial);
+    }
+    std::printf ("  300 random corruptions: %d still parse (data bytes), none crashed\n", stillValid);
+    PianoModel none;
+    none.load (nullptr, 0);
+    CHECK (! none.isValid() && probe (none), "null blob");
+}
+
+void testPianoModelHelpers()
+{
+    std::printf ("PianoModel zones and layers\n");
+    const auto& pm = PianoModel::instance();
+    if (! pm.isValid()) { CHECK (false, "model invalid"); return; }
+
+    // zones: every anchor serves itself and +-1 semitone; the middle of two anchors goes to the nearer one.
+    for (int a = 0; a < pm.numAnchors(); ++a)
+    {
+        const int key = pm.anchorKey (a);
+        int d = 99;
+        CHECK (pm.nearestAnchor (key, d) == a && d == 0, "anchor %d itself", key);
+        CHECK (pm.nearestAnchor (key + 1, d) == a && d == 1, "key %d -> anchor %d, d=%d", key + 1, key, d);
+        CHECK (pm.nearestAnchor (key - 1, d) == a && d == -1, "key %d -> anchor %d, d=%d", key - 1, key, d);
+        if (a + 1 < pm.numAnchors())
+        {
+            const int gap = pm.anchorKey (a + 1) - key;
+            if (gap == 3)
+                CHECK (pm.nearestAnchor (key + 2, d) == a + 1 && d == -1, "key %d -> next anchor", key + 2);
+            if (gap % 2 == 0)   // a tie goes to the lower anchor
+                CHECK (pm.nearestAnchor (key + gap / 2, d) == a && d == gap / 2, "tie at %d", key + gap / 2);
+        }
+    }
+    int d = 0;
+    CHECK (pm.nearestAnchor (0, d) == 0 && d == -pm.anchorKey (0), "below the lowest anchor");
+    CHECK (pm.nearestAnchor (127, d) == pm.numAnchors() - 1 && d == 127 - pm.anchorKey (pm.numAnchors() - 1), "above the highest");
+    CHECK (std::abs (PianoModel::transposeRatio (12) - 2.0f) < 1e-6f && std::abs (PianoModel::transposeRatio (-1) - 0.943874f) < 1e-5f, "transposition ratio");
+
+    // layer centres: the gate's integer layer velocities
+    const int expect[16] = { 14, 30, 36, 40, 45, 48, 54, 60, 68, 76, 84, 92, 100, 108, 116, 124 };
+    for (int l = 0; l < 16; ++l)
+        CHECK (pm.layerCentre (l) == expect[l], "centre %d = %d", l, pm.layerCentre (l));
+
+    auto b = pm.layerBlend (60.0f);                       // exactly a centre
+    CHECK (b.count == 1 && b.layer[0] == 7 && b.scale == 1.0f, "centre 60");
+    b = pm.layerBlend (64.0f);                            // between 60 (layer 7) and 68 (layer 8): half way
+    CHECK (b.count == 2 && b.layer[0] == 7 && b.layer[1] == 8 && std::abs (b.weight[0] - 0.5f) < 1e-6f && std::abs (b.weight[1] - 0.5f) < 1e-6f, "v 64");
+    b = pm.layerBlend (31.0f);                            // 30 -> 36: a = 1/6
+    CHECK (b.count == 2 && b.layer[0] == 1 && b.layer[1] == 2 && std::abs (b.weight[1] - 1.0f / 6.0f) < 1e-6f, "v 31");
+    b = pm.layerBlend (7.0f);                             // below layer 1: v / 14
+    CHECK (b.count == 1 && b.layer[0] == 0 && std::abs (b.scale - 0.5f) < 1e-6f, "v 7 scale %f", b.scale);
+    b = pm.layerBlend (127.0f);
+    CHECK (b.count == 1 && b.layer[0] == 15 && b.scale == 1.0f, "v 127");
+    b = pm.layerBlend (124.0f);
+    CHECK (b.count == 1 && b.layer[0] == 15, "v 124");
+
+    // blending: at a centre the layer's own value; between, log-magnitude linear (the dB mean at the middle)
+    int a = pm.nearestAnchor (60, d);
+    double worst = 0;
+    for (int m = 0; m < pm.modeCount (a); m += 3)
+    {
+        const auto c = pm.amplitudeAt (a, m, pm.layerBlend (60.0f), 0);
+        const auto own = pm.amplitude (a, m, 7, 0);
+        worst = std::max (worst, (double) std::abs (c - own));
+        const auto lo = pm.amplitude (a, m, 7, 1), hi = pm.amplitude (a, m, 8, 1);
+        const auto mid = pm.amplitudeAt (a, m, pm.layerBlend (64.0f), 1);
+        if (std::abs (lo) > 0 && std::abs (hi) > 0)
+        {
+            const double expectDb = 0.5 * (20 * std::log10 (std::abs (lo)) + 20 * std::log10 (std::abs (hi)));
+            CHECK (std::abs (20 * std::log10 (std::abs (mid)) - expectDb) < 1e-3, "mode %d log-magnitude blend", m);
+        }
+    }
+    CHECK (worst == 0.0, "a centre returns the layer's own fit (diff %g)", worst);
+    const float on = pm.onsetAt (a, pm.layerBlend (64.0f));
+    CHECK (std::abs (on - 0.5f * (pm.onset (a, 7) + pm.onset (a, 8))) < 1e-9f, "onset blend");
+}
+
 void testPerformance()
 {
     std::printf ("Performance\n");
@@ -889,6 +1114,9 @@ int main()
     testWindFuse();
     testRainOverlayAndFuse();
     testPianoCharacter();
+    testPianoModelRoundTrip();
+    testPianoModelCorrupt();
+    testPianoModelHelpers();
     testStabilityAndSilence();
     testPerformance();
 

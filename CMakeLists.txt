@@ -29,8 +29,21 @@ add_custom_command(
     VERBATIM
 )
 
+# Piano I's synthesis model (poles and complex amplitudes, Tools/hybrid/resynth/blob.py), same mechanism.
+set(PETRICHOR_MODEL_BIN ${CMAKE_CURRENT_SOURCE_DIR}/Source/DSP/Data/piano_model.bin)
+set(PETRICHOR_MODEL_CPP ${CMAKE_CURRENT_BINARY_DIR}/generated/PianoModelBlob.cpp)
+add_custom_command(
+    OUTPUT  ${PETRICHOR_MODEL_CPP}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
+    COMMAND petrichor_bin2cpp ${PETRICHOR_MODEL_BIN} ${PETRICHOR_MODEL_CPP} pianoModel
+    DEPENDS petrichor_bin2cpp ${PETRICHOR_MODEL_BIN}
+    COMMENT "Embedding the Piano I synthesis model"
+    VERBATIM
+)
+
 add_library(petrichor_engine STATIC
     ${PETRICHOR_HYBRID_CPP}
+    ${PETRICHOR_MODEL_CPP}
     Source/DSP/Atmosphere.h
     Source/DSP/DspCore.h
     Source/DSP/KolmogorovNoise.cpp
@@ -39,6 +52,8 @@ add_library(petrichor_engine STATIC
     Source/DSP/PetrichorEngine.h
     Source/DSP/PianoHybrid.cpp
     Source/DSP/PianoHybrid.h
+    Source/DSP/PianoModel.cpp
+    Source/DSP/PianoModel.h
     Source/DSP/PianoVoice.cpp
     Source/DSP/PianoVoice.h
     Source/DSP/RainTexture.cpp
@@ -62,6 +77,24 @@ if(PETRICHOR_BUILD_TESTS)
     enable_testing()
 
     add_executable(PetrichorTests Tests/EngineTests.cpp)
+    # Round-trip test data: the blob decoded by Python (independent of the C++ reader), regenerated whenever the
+    # blob or blob.py changes. Without Python the test reports itself skipped.
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    set(PETRICHOR_MODEL_DUMP ${CMAKE_CURRENT_BINARY_DIR}/generated/piano_model_dump.txt)
+    if(Python3_Interpreter_FOUND)
+        add_custom_command(
+            OUTPUT  ${PETRICHOR_MODEL_DUMP}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/Tools/hybrid/resynth/blob.py dump
+                    --blob ${PETRICHOR_MODEL_BIN} --keys 21 60 75 --text > ${PETRICHOR_MODEL_DUMP}
+            DEPENDS ${PETRICHOR_MODEL_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/Tools/hybrid/resynth/blob.py
+            COMMENT "Decoding piano_model.bin for the round-trip test"
+            VERBATIM
+        )
+        add_custom_target(petrichor_model_dump DEPENDS ${PETRICHOR_MODEL_DUMP})
+        add_dependencies(PetrichorTests petrichor_model_dump)
+        target_compile_definitions(PetrichorTests PRIVATE PETRICHOR_MODEL_DUMP="${PETRICHOR_MODEL_DUMP}")
+    endif()
     target_link_libraries(PetrichorTests PRIVATE petrichor_engine)
     add_test(NAME PetrichorEngineTests COMMAND PetrichorTests)
 
