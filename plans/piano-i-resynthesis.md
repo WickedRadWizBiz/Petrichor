@@ -699,6 +699,15 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   then 8.87 vs 8.62 s (+2.9 %). audit_blob PASS (3,028,431 bytes, 2.89 MB; largest HARM share 2.000 %, harmV3 zone
   87); blob.py verify passes against B19's model_final with B18's release/. Demos bit-identical across two runs.
 
+**B21 Note decay against the recordings (treble and soft layers).** Opus. Depends: B20. [director, 2026-12-10]
+- Evidence: C7 V100 against C7v13 is -5.9 dB at 2 s and -13.5 dB at 3 s (equal at 0.5 s); C6 (key 84) held at V40 is
+  about 10 dB under the recording 2 s in (B18's decomposition, b18/diag/decomp.py: the note's level, not the
+  release's); the gate's late window, which is not in its pass line, reads 11.4-16.7 dB on C6, 6.8-7.7 on A7 and
+  5.6-7.7 on D#5. Suspects: S's decay fit in the treble, B19's T60 cap (min(2 x the loud layers' T60, 10 x the
+  analysed length)) on soft layers, and the room floor in the recordings.
+- Check: per anchor and layer, the note's 0.5 / 1 / 2 / 3 s levels within 1.5 dB of the recording, scored against the
+  recording's noise floor where it is within 6 dB of it; the gate not worse; B18's R3 and B20's checks still pass.
+
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the
   instrument itself never plays a recording.
