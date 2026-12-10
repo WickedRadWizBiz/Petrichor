@@ -38,7 +38,7 @@ Steps:
     frames after the active span (at least margin_seconds), so a soft layer's short fit cannot ring on past it.
  7. Band gains in the gate's own domain: plain LS projects only the coherent part of the residual and leaves every
     band 1-10 dB under the recording's band level (the measured lesson), so a real gain per layer and band (shared by
-    the channels; 0 allowed) is fitted by grid search on the gate's mean |dB| error over its early (from gain_t0) and
+    the channels; 0 allowed) is fitted by grid search on the gate's mean |dB| error over its attack, early and
     late windows and masked cells, with the strings model in the same STFT frames (power = P0 + g P1 + g^2 P2).
  8. The room's noise floor: the gate's floor is the 5th percentile of the whole file, which the recordings' fade-out
     puts 13-17 dB under their stationary room noise, so the gate scores cells that hold only that noise (C4's 62-157
@@ -46,9 +46,21 @@ Steps:
     geometric centre, kind 2, decay 0) carries it; its band power is fitted jointly with the gains (start: the
     residual's stationary level). It belongs to the note, not the strike: the engine must play it as a background
     that does not add up per strike.
+    B6: off by default (`floor`; undamped cosines on the gate's own bins, and the instrument is clean). The gain
+    fit of 7 instead compares model + the recording's measured stationary hiss (room.hiss_levels, not rendered)
+    with the recording (`gain_hiss`), over the attack window too (`gain_attack`).
  9. Velocity, both forms are stored: free complex amplitudes per layer (amp, all 16, gains applied) and the rank-1
     form (amp_ref: layer v12's LS amplitudes, x a real gain per layer and band, gain_db, fitted as in 7 on them). The
-    renderer uses the form named in the global file (`velocity`), chosen by measurement (plan 2.3's rule).
+    renderer uses the form named in the global file (`velocity`), chosen by measurement (plan 2.3's rule): free4
+    since B6.
+10. B6, the room and the T60 cap (room_and_cap, resynth/room.py), right after the candidates are merged: spectral
+    lines standing in the 2 s tails before the fade of most recordings (mains hum and machine lines) and long-lived
+    candidates (T60 >= room_test_t60) whose line is present in >= 25 tails without following the strike (level
+    slope vs the layer's level < room_slope) are the room: they become stationary nuisance columns in every fit and
+    are never counted or stored. Every other pole's T60 is clipped to the strings' own late T60 envelope per band
+    (room.t60_cap_table: nothing in the piano rings longer than its strings).
+11. B6, the joint re-solve (joint_gains, build_model --stage joint): after class K, the band gains are refitted as in
+    7 with the strings and K fixed; then K is fitted again.
 
 Everything is in track units inside (a real sinusoid of amplitude A has |track| = A / 2); the stored amplitudes are
 real-signal amplitudes in the anchor's common frame, as the strings (x = Re sum A exp(lambda t)).
@@ -101,10 +113,23 @@ DEFAULTS = dict(
     registers=(),           # key bounds of extra per-register ESPRIT passes (same bands, new poles only); () none    # also seed the +-1 semitone neighbours (unsampled undamped keys)
     ridge=1e-6,
     reference_layer=12,
-    velocity="rank1",       # the form the renderer plays: 'rank1' or 'free4' (both are stored per anchor)
-    gain_t0=0.25,           # band gains: the gate's early (from gain_t0) and late windows are fitted
+    velocity="free4",       # the form the renderer plays: 'rank1' or 'free4' (both are stored per anchor); B6: free4 by
+                            # measurement (gate8 with K: attack 1.89 vs 2.17, early 1.90 vs 2.36 for rank1)
+    gain_t0=0.25,           # band gains: the gate's early (from gain_t0) and late windows are fitted ...
+    gain_attack=True,       # ... and its attack window (0 - gain_t0) too, each window weighted alike as the gate
+                            # does (B6: without it a gain fitted where a fast band has decayed blew its attack up by
+                            # 30-60 dB at 5-12 kHz)
     gain_iterations=2,      # gains <-> floors alternations
-    floor=True,             # one noise-floor pole per gate band (the recordings' room noise, see finalize)
+    floor=False,            # one noise-floor pole per gate band (B5, rejected: undamped cosines on the gate's own
+                            # bins; the instrument is clean). The code path is kept for experiments only.
+    room=True,              # room lines and room poles (resynth/room.py) are stationary nuisance columns, dropped
+    room_test_t60=3.0,      # s: candidates slower than this are tested for the room
+    room_slope=0.35,        # dB/dB: a line whose level grows slower than this with the strike is the room's
+    t60_cap=True,           # clip every pole's T60 to the strings' measured T60 envelope (room.t60_cap_table)
+    gain_piano_only=False,  # band gains: only the cells where the recording is >= hiss_margin_db above its room hiss
+    gain_hiss=True,         # band gains: the objective compares model + the recording's measured stationary hiss
+                            # (room.hiss_levels; not rendered) with the recording, in every gated cell
+    hiss_margin_db=6.0,
     min_decay=0.05,         # 1/s: bounds of a pole's decay
     max_decay=2000.0,
 )
@@ -436,8 +461,8 @@ def novel(extra, base):
 
 
 def counted(poles, opts):
-    """Poles counted against the budget: T60 >= min_t60."""
-    return poles["decay"] <= 6.908 / opts["min_t60"]
+    """Poles counted against the budget: T60 >= min_t60, not a room pole (origin 2)."""
+    return (poles["decay"] <= 6.908 / opts["min_t60"]) & (poles["origin"] != 2)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -613,6 +638,47 @@ def candidate_poles(cov_sum, rates, opts, log=print):
     return poles_dict(np.concatenate(dec), np.concatenate(fr))
 
 
+def room_and_cap(poles, notes, samples, models, opts, info, jobs, log):
+    """The room (resynth/room.py): room lines and long-lived candidates whose line does not follow the strike become
+    stationary nuisance poles (origin 2, decay 0: fitted, never counted, never stored); then every other pole's T60
+    is clipped to the strings' measured T60 envelope."""
+    from . import room
+    if opts.get("room", False):
+        levels = {km.note: km.meta["strings_info"]["layer_level_db"] for km in models}
+        tails = room.tail_spectra(samples, notes, levels, jobs)
+        lines = room.room_lines(tails)
+        is_room, why = room.room_poles(poles["freq"], poles["decay"], tails, lines, opts["room_test_t60"],
+                                       opts["room_slope"])
+        log("room lines (Hz): " + " ".join(f"{f:.2f}" for f in lines))
+        for f, t, w in why:
+            log(f"room pole {f:8.2f} Hz T60 {t:6.1f} s: {w}")
+        info["room_lines"] = [float(f) for f in lines]
+        info["room_poles"] = [dict(freq=f, t60=t, why=w) for f, t, w in why]
+        rf = np.sort(np.concatenate([lines, poles["freq"][is_room]]))
+        keep_f = []
+        for f in rf:
+            if not keep_f or f - keep_f[-1] > 0.3:
+                keep_f.append(f)
+        rp = poles_dict(np.zeros(len(keep_f)), np.array(keep_f), np.full(len(keep_f), 2))
+        rp = take(rp, np.nonzero(rp["band"] >= 0)[0])
+        poles = concat(take(poles, np.nonzero(~is_room)[0]), rp)
+    if opts.get("t60_cap", False):
+        table = room.t60_cap_table(models)
+        cap = room.cap_of(table, poles["freq"])
+        real = poles["origin"] != 2
+        before = 6.908 / np.maximum(poles["decay"], 1e-9)
+        d = poles["decay"].copy()
+        d[real] = np.maximum(d[real], 6.908 / cap[real])
+        n = int(np.sum(real & (d > poles["decay"])))
+        poles = dict(poles, decay=d)
+        info["t60_cap_table"] = [float(v) for v in table]
+        info["t60_capped"] = n
+        log(f"T60 cap (s) per band: " + " ".join(f"{v:.1f}" for v in table) + f"; {n} poles clipped (longest "
+            f"before {before[real].max():.1f} s)")
+    order = np.argsort(poles["freq"], kind="stable")
+    return take(poles, order)
+
+
 def run(notes, samples, model_dir, opts, jobs=4, log=print):
     """The whole class G analysis over `notes` (normally all 30 anchors). Returns (poles, per-anchor results, info)."""
     import time
@@ -663,6 +729,8 @@ def run(notes, samples, model_dir, opts, jobs=4, log=print):
     seeds = poles_dict(sd, sf, np.ones(len(sf)))
     seeds = take(seeds, np.nonzero(seeds["band"] >= 0)[0])
     poles = merge_poles(concat(poles, seeds), opts["merge_hz"])
+    if opts.get("room", False) or opts.get("t60_cap", False):
+        poles = room_and_cap(poles, notes, samples, models, opts, info, jobs, log)
     info["candidates"] = int(len(poles["freq"]))
     info["seeds_offered"] = int(len(sf))
     log(f"candidates {len(poles['freq'])} ({int(counted(poles, opts).sum())} counted, {int((poles['origin'] == 1).sum())} "
@@ -816,7 +884,7 @@ class GateFrames:
     the gate's mask and cell weights (early and late windows, each window's cells weighted 1 / count, per layer
     and channel), and the strings model in the same frames."""
 
-    def __init__(self, samples, note, km, layers, opts):
+    def __init__(self, samples, note, km, layers, opts, strike=False):
         self.layers = list(layers)
         n = int(round(gate_seconds(note) * FS))
         self.n = n
@@ -824,6 +892,11 @@ class GateFrames:
         self.R, self.mask, self.wt, self.recs, self.offs = [], [], [], [], []
         self.ZS = []
         s = km.strings
+        hiss = None
+        if opts.get("gain_piano_only", False) or opts.get("gain_hiss", False):
+            from . import room
+            hiss = room.hiss_levels(samples, note)                             # (16, 2, NB) dB
+        self.H = []                                                             # (L) x (2, NB) linear hiss power
         for l in self.layers:
             x, on = rio.load_layer(samples, note, l)
             start = max(0, on - pre)
@@ -834,6 +907,8 @@ class GateFrames:
             d = float(km.onset[l - 1])
             off = (on - start) / FS                                             # onset within the trimmed file (s)
             y = mdl.synth(s["freq"], s["decay"], s["amp"][l - 1], n, t_start=d, t0=off - d)
+            if strike:                                                          # class K in the fixed part (B6)
+                y = y + mdl.render_strike(km, rio.layer_centre_velocity(l), n, off - d)
             Rl, Ml, Wl, ZSl = [], [], [], []
             for ch in range(2):
                 _, F = gate_band_levels(full[:, ch])
@@ -841,8 +916,12 @@ class GateFrames:
                 t, zr = _stft_bands(rec[:, ch])
                 R = 10 * np.log10(_band_power(zr) + 1e-14)
                 m = (R > R.max(axis=0, keepdims=True) - 50) & (R > gfloor[:, None] + 10)
+                if hiss is not None and opts.get("gain_piano_only", False):
+                    h = hiss[l - 1, ch]
+                    m &= R >= np.where(np.isfinite(h), h, -1e9)[:, None] + opts["hiss_margin_db"]
                 w = np.zeros(R.shape)
-                for t0, t1 in ((opts["gain_t0"], 1.0), (1.0, 1e9)):
+                wins = ((0.0, opts["gain_t0"]),) if opts.get("gain_attack", False) else ()
+                for t0, t1 in wins + ((opts["gain_t0"], 1.0), (1.0, 1e9)):
                     sel = (t >= t0) & (t < t1)
                     cnt = (m[:, sel]).sum()
                     if cnt:
@@ -850,6 +929,11 @@ class GateFrames:
                 _, zs = _stft_bands(y[:, ch])
                 Rl.append(R), Ml.append(m), Wl.append(w), ZSl.append(zs)
             self.t = t
+            if hiss is not None and opts.get("gain_hiss", False):
+                h = hiss[l - 1]
+                self.H.append(np.where(np.isfinite(h), 10 ** (np.nan_to_num(h, nan=-300.0) / 10), 0.0))
+            else:
+                self.H.append(np.zeros((2, NB)))
             self.R.append(Rl), self.mask.append(Ml), self.wt.append(Wl), self.ZS.append(ZSl)
             self.offs.append(off)
         self.onset = np.asarray(km.onset)
@@ -912,7 +996,8 @@ def fit_gate_gains(gf, terms, floor_init, opts):
                 obj = np.zeros(len(g_lin))
                 for ch in range(2):
                     P0, P1, P2 = terms[li][ch]
-                    obj += _objective(P0[b], P1[b], P2[b], F[ch, b], gf.R[li][ch][b], gf.wt[li][ch][b], g_lin)
+                    obj += _objective(P0[b], P1[b], P2[b], F[ch, b] + gf.H[li][ch, b], gf.R[li][ch][b],
+                                      gf.wt[li][ch][b], g_lin)
                 gains[li, b] = g_lin[int(np.argmin(obj))]
         for ch in range(2):
             for b in range(NB):
@@ -926,12 +1011,47 @@ def fit_gate_gains(gf, terms, floor_init, opts):
                     P0, P1, P2 = terms[li][ch]
                     g = gains[li, b]
                     base = P0[b] + g * P1[b] + g * g * P2[b]
-                    Pm = base[None] + cand[:, None]
+                    Pm = base[None] + cand[:, None] + gf.H[li][ch, b]
                     obj += np.sum(gf.wt[li][ch][b][None] * np.abs(10 * np.log10(np.maximum(Pm, 1e-14))
                                                                    - gf.R[li][ch][b][None]), axis=-1)
                 if obj.any():
                     F[ch, b] = cand[int(np.argmin(obj))]
     return gains, F
+
+
+def joint_gains(samples, note, km, glob, opts):
+    """B6's joint re-solve, the class G half (block coordinate): the band gains refitted in the gate's domain
+    (fit_gate_gains: attack, early and late windows, hiss-aware) with the strings AND class K fixed, on the stored
+    amplitudes and poles, in the form the renderer plays. rank1: new gain_db (16, NB) on amp_ref; free4: a gain per
+    band on each of the layers 4, 8, 12, 16 of amp, applied to them (the other layers keep theirs; free4 does not
+    read them). Returns (dict of the updated body fields, (objective before, after))."""
+    opts = dict(DEFAULTS, **(opts or {}))
+    form = str(glob["velocity"])
+    layers = list(range(1, mdl.LAYERS + 1)) if form == "rank1" else [4, 8, 12, 16]
+    gf = GateFrames(samples, note, km, layers, opts, strike=True)
+    sel = np.asarray(glob["kind"]) != 2
+    poles = dict(freq=np.asarray(glob["freq"])[sel], decay=np.asarray(glob["decay"])[sel],
+                 band=np.asarray(glob["band"])[sel].astype(int))
+    F0 = np.zeros((2, NB))
+    if form == "rank1":
+        A = np.asarray(km.body["amp_ref"])[:, sel]
+        terms = [gf.body_terms(li, poles, A) for li in range(len(layers))]
+        e0 = gate_error(gf, terms, 10 ** (np.asarray(km.body["gain_db"]) / 20), F0)
+        gains, _ = fit_gate_gains(gf, terms, F0, opts)
+        level = np.asarray(km.meta["strings_info"]["layer_level_db"], float)
+        gdb = _fill_gains(gains, level, int(glob["ref_layer"]) - 1)
+        return dict(gain_db=gdb), (e0, gate_error(gf, terms, 10 ** (gdb / 20), F0))
+    amp = np.array(km.body["amp"])
+    terms = [gf.body_terms(li, poles, amp[l - 1][:, sel]) for li, l in enumerate(layers)]
+    e0 = gate_error(gf, terms, np.ones((len(layers), NB)), F0)
+    gains, _ = fit_gate_gains(gf, terms, F0, opts)
+    gains = np.where(np.isfinite(gains), gains, 1.0)                           # no gated cell: unchanged
+    e1 = gate_error(gf, terms, gains, F0)
+    pb = np.asarray(glob["band"]).astype(int)
+    for li, l in enumerate(layers):
+        g = np.where(sel, gains[li][np.clip(pb, 0, NB - 1)], 1.0)
+        amp[l - 1] = amp[l - 1] * g[None, :]
+    return dict(amp=amp), (e0, e1)
 
 
 def gate_error(gf, terms, gains, F):
@@ -941,6 +1061,6 @@ def gate_error(gf, terms, gains, F):
         for ch in range(2):
             P0, P1, P2 = terms[li][ch]
             g = np.nan_to_num(gains[li], nan=1.0)[:, None]
-            P = P0 + g * P1 + g * g * P2 + F[ch][:, None]
+            P = P0 + g * P1 + g * g * P2 + (F[ch] + gf.H[li][ch])[:, None]
             tot += float(np.sum(gf.wt[li][ch] * np.abs(10 * np.log10(np.maximum(P, 1e-14)) - gf.R[li][ch])))
     return tot / max(1, 2 * len(gf.layers))

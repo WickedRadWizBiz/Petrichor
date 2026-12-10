@@ -10,7 +10,8 @@ Every sound is x_ch(t) = Re sum_i A_ch,i exp((-s_i + j 2 pi f_i) t) for t >= t_o
     S strings   per anchor: poles shared by its 16 layers and 2 channels; complex amplitudes per layer and channel
     G global    poles shared by every key (body, case, room, undamped strings, the room's noise floor); amplitudes
                 per anchor (B5, resynth/body.py)
-    K strike    per anchor: poles, onset delay per mode, amplitudes at 4 layers (B6)
+    K strike    per anchor: poles, onset delay per mode, amplitudes at 4 layers (B6, resynth/strike.py): mode i
+                starts at onset(v) - pre + delay_i (pre = meta strike_pre, 2 ms), its amplitude is given at its start
     R release   damper rates, release and pedal modes (B11)
 
 Time base: the common onset frame of the anchor. Layer l's own onset (the gate's 1 % rule) lies at `onset[l]`
@@ -178,6 +179,20 @@ class KeyModel:
             return self.body["amp_ref"]
         return self.body["amp"][ref]
 
+    def strike_modes(self, velocity):
+        """(freq, decay, amp (2, K) complex at each mode's own start, start time (K,) in the common frame) of class K
+        at a velocity: amplitudes complex-linear in velocity over the stored layers 4, 8, 12, 16 (strike_weights);
+        mode i starts at onset(v) - pre + delay_i. Not transposed (plan 2.5: the strike and body do not change with
+        the key)."""
+        k = self.strike
+        if len(k.get("freq", ())) == 0:
+            return np.zeros(0), np.zeros(0), np.zeros((2, 0), complex), np.zeros(0)
+        w = strike_weights(velocity, [int(x) for x in k["layers"]])
+        amp = np.tensordot(w, np.asarray(k["amp"]), axes=(0, 0))
+        pre = float(self.meta.get("strike_pre", 0.002))
+        start = self.onset_at(velocity) - pre + np.asarray(k["delay"], float)
+        return np.asarray(k["freq"], float), np.asarray(k["decay"], float), amp, start
+
     def string_modes(self, velocity, semitones=0.0):
         """(freq, decay, amp (2, K), onset) of the string modes at a velocity, transposed by `semitones`."""
         r = 2.0 ** (semitones / 12.0)
@@ -264,9 +279,10 @@ class Model:
         a = int(ks[np.argmin(d)])
         return self.keys[a], key - a
 
-    def render(self, key, velocity, seconds, pre=0.010, body=True, floor=True, form=None):
+    def render(self, key, velocity, seconds, pre=0.010, body=True, floor=True, form=None, strike=None):
         """Stereo render (n, 2) of the strings and (when present and asked for) class G, without the noise-floor
-        poles if not `floor`: the common onset frame's t = 0 at `pre` seconds."""
+        poles if not `floor`, and class K (`strike`, default: as `body`; body=False is the strings alone): the
+        common onset frame's t = 0 at `pre` seconds."""
         km, d = self.anchor_for(int(key))
         f, s, A, onset = km.string_modes(velocity, d)
         ok = f < 0.49 * FS                     # a far transposition must not alias
@@ -277,7 +293,42 @@ class Model:
             Ab, onset_b = km.body_amplitudes(g, velocity, form)
             sel = np.ones(len(g["freq"]), bool) if floor else np.asarray(g["kind"]) != 2
             y += synth(np.asarray(g["freq"])[sel], np.asarray(g["decay"])[sel], Ab[:, sel], n, t_start=onset_b, t0=pre)
+        if body if strike is None else strike:
+            y += render_strike(km, velocity, n, pre)
         return y
+
+
+def strike_weights(velocity, layers=(4, 8, 12, 16)):
+    """(S,) real weights of class K's stored layers at a velocity: complex-linear in velocity between their layer
+    centres (A = (1 - a) A_j + a A_j+1), below the first: the first x v / v_first, above the last: the last. Linear,
+    so strike.joint_solve fits every layer through it."""
+    c = CENTRES[np.asarray(layers, int) - 1]
+    v = float(velocity)
+    w = np.zeros(len(c))
+    if v <= c[0]:
+        w[0] = max(v, 1e-3) / c[0]
+    elif v >= c[-1]:
+        w[-1] = 1.0
+    else:
+        j = int(np.searchsorted(c, v, side="right")) - 1
+        a = (v - c[j]) / (c[j + 1] - c[j])
+        w[j] = 1.0 - a
+        if a > 0:
+            w[j + 1] = a
+    return w
+
+
+def render_strike(km, velocity, n, pre):
+    """Class K of an anchor at a velocity, (n, 2): each start-time group synthesised from its own start."""
+    f, s, A, start = km.strike_modes(velocity)
+    y = np.zeros((n, 2))
+    if not len(f):
+        return y
+    lam = -s + 2j * np.pi * f
+    for t in np.unique(start):
+        sel = start == t
+        y += synth(f[sel], s[sel], A[:, sel] * np.exp(-lam[sel] * t)[None, :], n, t_start=t, t0=pre)
+    return y
 
 
 def synth(freq, decay, amp, n, t_start=0.0, t0=0.0, block=4096):

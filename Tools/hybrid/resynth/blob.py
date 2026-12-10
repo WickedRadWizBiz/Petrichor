@@ -40,7 +40,21 @@ GLOB       class G, the global body bank (resynth/body.py); u32 poles P, and if 
            between layer centres, below layer 1: gain(layer 1) + 20 log10(v / v1); free4 = log-magnitude linear and
            phase by shortest arc between layers 4, 8, 12, 16, below v4: layer 4 x v / v4. Noise-floor poles (kind 2)
            ignore velocity and the band gains: the reference layer's amplitude at every velocity.
-STRK       u32 strike modes total (0 for now), later per anchor: f, decay, delay u8, 4 layers x 2 channels x (i16, i16)
+STRK       class K, the strike modes (resynth/strike.py); u32 strike modes total M, and if M > 0:
+             u8 stored layers S (16 since B6), u8 stored layer numbers [S] (1-based: 1 .. 16), u16 0,
+             f32 pre (s: K's clock starts this long before the layer onset; 0.002), f32 delay step (s; 0.00025)
+             per anchor in KEYS order (its count is the KEYS strike-mode field), per mode, by delay then frequency
+             (10 + S x 8 bytes, 138 for S = 16):
+               f32 frequency (Hz), f32 decay (1/s), u8 delay (in delay steps), u8 kind (0 ESPRIT mode of the
+               residual, 1 build-up companion of a string partial), then S layers x 2 channels (L, R), layer-major:
+               i16 log-magnitude, i16 phase (the units and the silent value of STRG; the silent floor is re the
+               anchor's largest class K |A|)
+           Mode i of an anchor at velocity v: x_ch(t) = Re A_ch,i(v) exp((-decay_i + j 2 pi f_i)(t - t_i)) for t >= t_i,
+           t_i = onset(v) - pre + delay_i x step in the anchor's common frame (onset(v): the KEYS onsets interpolated as
+           the strings'), and nothing before t_i. A is the amplitude AT the mode's own start. Velocity: complex-linear
+           in velocity between the stored layers' centres, A(v) = (1 - a) A_j + a A_j+1 (NOT log-magnitude/phase:
+           the analysis fits every layer through this linear rule), below the first stored layer: that layer
+           x v / v_first, above the last: the last (model.strike_weights). Not transposed (plan 2.5).
 RELS       u32 count (0 for now): damper rates, release modes
 PEDL       u32 count (0 for now): pedal mode tables, harm* fits
 META       u32 length + credit string (UTF-8), then u32 anchors, per anchor in KEYS order:
@@ -50,9 +64,11 @@ META       u32 length + credit string (UTF-8), then u32 anchors, per anchor in K
 Deviations from plan 2.8: HEAD/KEYS gained the layer-centre velocities and per-layer onsets (the engine needs them
 for the interpolation rule of 2.5), STRG stores the log-magnitude absolutely rather than relative to a per-key peak
 (so no offset field is needed), the file has a 8-byte preamble for truncation detection, and the empty later
-sections carry a u32 count so they can grow without a version bump. GLOB (B5): 27 bands (the gate's third-octave
-bands to 16 kHz, not 24 to 8 kHz), band gains as i16 in 0.01 dB (soft layers sit more than 32 dB under the reference,
-beyond i8 at 0.25 dB), a pole kind (noise-floor poles), and the free4 alternative in the same section.
+sections carry a u32 count so they can grow without a version bump. STRK (B6): the stored layers, K's clock
+offset and the delay step in its header, a mode kind, the delay in 0.25 ms steps (up to 63.75 ms), and all 16 layers
+(the plan said 4; measured too few, see resynth/strike.py), complex-linear in velocity. GLOB (B5):
+27 bands (the gate's third-octave bands to 16 kHz, not 24 to 8 kHz), band gains as i16 in 0.01 dB (soft layers
+sit more than 32 dB under the reference, beyond i8 at 0.25 dB), a pole kind (noise-floor poles), and the free4 alternative in the same section.
 
 Velocity rule and nearest anchor are in resynth/model.py (layer_weights, anchor_for); PianoModel.cpp mirrors them.
 """
@@ -139,9 +155,113 @@ def build(model_dir):
     meta = struct.pack("<I", len(credit)) + credit + b"".join(mb)
     body = b"".join([
         section("HEAD", head), section("KEYS", b"".join(kb)), section("STRG", b"".join(sb)),
-        section("GLOB", build_glob(m, keys)), section("STRK", struct.pack("<I", 0)),
+        section("GLOB", build_glob(m, keys)), section("STRK", build_strk(m, keys)),
         section("RELS", struct.pack("<I", 0)), section("PEDL", struct.pack("<I", 0)), section("META", meta)])
     return MAGIC + struct.pack("<I", 8 + len(body)) + body
+
+
+STRK_STEP = 0.00025
+
+
+def strk_length(M, S):
+    """STRK payload bytes for M modes at S stored layers."""
+    return 4 if M == 0 else 4 + 1 + S + 10 + M * (10 + S * 8)
+
+
+def build_strk(m, keys):
+    import numpy as np
+    tabs = [m.keys[k].strike for k in keys]
+    M = sum(len(t.get("freq", ())) for t in tabs)
+    if M == 0:
+        return struct.pack("<I", 0)
+    layers = None
+    pres = set()
+    for k, t in zip(keys, tabs):
+        if len(t.get("freq", ())):
+            lt = tuple(int(x) for x in t["layers"])
+            assert layers is None or lt == layers, "every anchor's class K must store the same layers"
+            layers = lt
+            pres.add(round(float(m.keys[k].meta.get("strike_pre", 0.002)), 9))
+    assert len(pres) == 1, "one K clock offset for every anchor"
+    pre = pres.pop()
+    out = [struct.pack("<IB", M, len(layers)), bytes(layers), struct.pack("<Hff", 0, pre, STRK_STEP)]
+    for t in tabs:
+        K = len(t.get("freq", ()))
+        if K == 0:
+            continue
+        steps = np.rint(np.asarray(t["delay"], float) / STRK_STEP)
+        assert np.all(np.abs(steps * STRK_STEP - np.asarray(t["delay"], float)) < 1e-9), "delay off the 0.25 ms grid"
+        assert steps.min() >= 0 and steps.max() <= 255
+        q, ph = quantise(np.asarray(t["amp"]))                     # (S, 2, K)
+        kind = np.asarray(t.get("kind", np.zeros(K)), int)
+        for i in range(K):
+            out.append(struct.pack("<ffBB", float(t["freq"][i]), float(t["decay"][i]), int(steps[i]), int(kind[i])))
+            out.append(np.stack([q[:, :, i], ph[:, :, i]], axis=-1).astype("<i2").tobytes())
+    payload = b"".join(out)
+    assert len(payload) == strk_length(M, len(layers))
+    return payload
+
+
+def decode_strk(payload, counts):
+    """-> None (empty) or dict(layers, pre, step, anchors: [[dict(freq, decay, delay (s), kind, amp: [S][2] of
+    (dB or None, rad))]]) with counts[i] modes for anchor i."""
+    M = struct.unpack_from("<I", payload, 0)[0]
+    if M == 0:
+        return None
+    S = payload[4]
+    layers = list(payload[5:5 + S])
+    _z, pre, step = struct.unpack_from("<Hff", payload, 5 + S)
+    pos = 5 + S + 10
+    assert sum(counts) == M, "KEYS strike counts do not add up to STRK's total"
+    rec = 10 + S * 8
+    anchors = []
+    for c in counts:
+        modes = []
+        for _i in range(c):
+            f, dec, dl, kind = struct.unpack_from("<ffBB", payload, pos)
+            vals = struct.unpack_from(f"<{4 * S}h", payload, pos + 10)
+            amp = [[(None if vals[4 * l + 2 * ch] == SILENT else vals[4 * l + 2 * ch] * MAG_STEP_DB,
+                     vals[4 * l + 2 * ch + 1] * math.pi / 32768.0) for ch in range(2)] for l in range(S)]
+            modes.append(dict(freq=f, decay=dec, delay=dl * step, steps=dl, kind=kind, amp=amp))
+            pos += rec
+        anchors.append(modes)
+    return dict(layers=layers, pre=pre, step=step, anchors=anchors)
+
+
+def verify_strk(data, m):
+    """(worst dB, worst degrees, worst relative pole error, modes) of STRK against the model's class K (the delay
+    steps must match exactly)."""
+    import numpy as np
+    sec = parse(data)
+    keys = sorted(m.keys)
+    counts = [len(m.keys[k].strike.get("freq", ())) for k in keys]
+    st = decode_strk(sec["STRK"], counts)
+    if st is None:
+        assert sum(counts) == 0
+        return 0.0, 0.0, 0.0, 0
+    wdb = wdeg = wr = 0.0
+    for k, modes in zip(keys, st["anchors"]):
+        if not modes:
+            continue
+        t = m.keys[k].strike
+        amp = np.asarray(t["amp"])
+        peak = np.abs(amp).max()
+        assert list(t["layers"]) == st["layers"]
+        for i, mo in enumerate(modes):
+            wr = max(wr, abs(mo["freq"] / t["freq"][i] - 1), abs(mo["decay"] / t["decay"][i] - 1))
+            assert mo["steps"] == int(round(t["delay"][i] / STRK_STEP)), "delay step mismatch"
+            assert mo["kind"] == int(t["kind"][i])
+            for l in range(len(st["layers"])):
+                for ch in range(2):
+                    db, ph = mo["amp"][l][ch]
+                    ref = amp[l, ch, i]
+                    if db is None:
+                        assert abs(ref) < peak * 10 ** (SILENT_FLOOR_DB / 20) * (1 + 1e-9)
+                        continue
+                    wdb = max(wdb, abs(db - 20 * math.log10(abs(ref))))
+                    dphi = abs(math.degrees(ph - np.angle(ref)))
+                    wdeg = max(wdeg, min(dphi, 360 - dphi))
+    return wdb, wdeg, wr, sum(counts)
 
 
 GLOB_FORMS = ("rank1", "free4")
@@ -362,9 +482,11 @@ def cmd_verify(a):
                 dphi = abs(math.degrees(ph - np.angle(ref)))
                 worst_deg = max(worst_deg, min(dphi, 360 - dphi))
     gw = verify_glob(open(a.blob, "rb").read(), m)
-    worst_db, worst_deg, worst_rel = max(worst_db, gw[0]), max(worst_deg, gw[1]), max(worst_rel, gw[2])
+    kw = verify_strk(open(a.blob, "rb").read(), m)
+    worst_db, worst_deg = max(worst_db, gw[0], kw[0]), max(worst_deg, gw[1], kw[1])
+    worst_rel = max(worst_rel, gw[2], kw[2])
     print(f"verify: {len(d['anchors'])} anchors, worst magnitude error {worst_db:.5f} dB, phase {worst_deg:.5f} deg, "
-          f"frequency/decay relative {worst_rel:.2e} (GLOB: {gw[3]} poles)")
+          f"frequency/decay relative {worst_rel:.2e} (GLOB: {gw[3]} poles, STRK: {kw[3]} modes, delays exact)")
     if worst_db > 0.0051 or worst_deg > 0.0052 or worst_rel > 1e-6:
         sys.exit("verify: quantisation error above spec")
 

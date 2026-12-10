@@ -95,6 +95,17 @@ def main():
                 fails.append("GLOB: bad header")
             elif len(sec[t]) != want:
                 fails.append(f"GLOB holds {len(sec[t])} bytes but its records account for {want}")
+        if t == "STRK" and cnt > 0:
+            n_layers = sec[t][4]
+            want = B.strk_length(cnt, n_layers)
+            kcounts = [struct.unpack_from("<H", sec["KEYS"], 4 + i * B.KEY_RECORD + 4)[0] for i in range(keys_n)]
+            print(f"  STRK: {n_layers} stored layer(s), per anchor max {max(kcounts)} modes")
+            if len(sec[t]) != want:
+                fails.append(f"STRK holds {len(sec[t])} bytes but its records account for {want}")
+            if sum(kcounts) != cnt:
+                fails.append(f"STRK: KEYS strike counts add to {sum(kcounts)}, the section says {cnt}")
+            if max(kcounts) > BUDGET["strike"]:
+                fails.append(f"STRK: an anchor holds {max(kcounts)} modes, above the {BUDGET['strike']} limit")
     # META: source seconds
     m = sec["META"]
     nc = struct.unpack_from("<I", m, 0)[0]

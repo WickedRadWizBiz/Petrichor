@@ -18,10 +18,13 @@ bloom, plan 2.6). What is rendered, from build-analysis/model (or $PETRICHOR_MOD
   * absolute amplitudes, no normalisation; the model's t = 0 (common onset frame) at 10 ms into the file.
   * class G (the global body bank, resynth/body.py) when the model has global.npz: the nearest anchor's
     amplitudes on the fixed global poles, NOT transposed (plan 2.5), in the velocity form the model names.
-Classes K and R join as later items add them (B6, B11).
+  * class K (the strike modes, resynth/strike.py) when the anchor has them: amplitudes interpolated over layers 4,
+    8, 12, 16, each mode starting at onset(v) - 2 ms + its delay, NOT transposed.
+Class R joins with B11.
 
 Experiment switches (environment; the defaults are the model as built):
-  PETRICHOR_BODY=off | nofloor        strings only | class G without its noise-floor poles
+  PETRICHOR_BODY=off | nofloor        no class G | class G without noise-floor poles (models built before B6)
+  PETRICHOR_STRIKE=off                no class K
   PETRICHOR_BODY_FORM=rank1 | free4 | free16    override the class G velocity form
 """
 
@@ -53,8 +56,9 @@ def main(argv):
     model_dir = os.environ.get("PETRICHOR_MODEL_DIR", os.path.join(ROOT, "build-analysis", "model"))
     m = mdl.Model.load_nearest(model_dir, key)
     body = os.environ.get("PETRICHOR_BODY", "on")
+    strike = os.environ.get("PETRICHOR_STRIKE", "on")
     y = m.render(key, velocity, seconds, body=body != "off", floor=body != "nofloor",
-                 form=os.environ.get("PETRICHOR_BODY_FORM") or None)
+                 form=os.environ.get("PETRICHOR_BODY_FORM") or None, strike=strike != "off")
     mdl.write_wav24(path, y)
     return 0
 

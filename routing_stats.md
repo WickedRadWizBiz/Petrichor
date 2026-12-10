@@ -12,3 +12,4 @@
 | B4 treble + late tail analysis | code, large, script | Opus 5.5 high | Opus 5.5 high | 1 | director re-ran checks; engine integration found 2 failures (separate fix round) |
 | B10 rumble aftertouch (+ B4xB8 integration) | code, large, script | Opus 5.5 high | Opus 5.5 high | 2 | director verified; round 2 for key scaling (user intent) |
 | B5 global body bank | code, large, script | Opus 5.5 high | Opus 5.5 high | 1 | director re-ran gate + null test; rejected metric-shaped floor poles; check 2 carried to B6 |
+| B6 strike modes + joint refit | code, large, script | Opus 5.5 high | Opus 5.5 high | 1 | director re-ran gate, C4, budgets, audit; diagnosed late misses as room noise; round 2 for C4 + A7 |

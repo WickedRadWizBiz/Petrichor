@@ -13,7 +13,10 @@ Stages:
               use: all 30 anchors, since the poles are shared); needs the strings stage first. Writes
               <out>/model/global.npz and the g_ fields of every anchor; skipped when global.npz was built from
               the same code, options and strings fits (--force recomputes). About 13 minutes on 4 cores.
-    strike    class K (B6)            - not implemented yet
+    strike    class K (B6, resynth/strike.py): strike modes per anchor on the residual of S + G; needs the strings
+              and body stages; per-anchor results in the k_ fields (skipped when up to date, --force recomputes)
+    joint     B6's joint re-solve, the class G half: every anchor's band gains refitted in the gate's domain
+              with the strings and class K fixed (resynth/body.joint_gains); then the strike stage again
     report    recording-minus-model residual per time window, in the prototype's (research/prototype/hrfit.py) table
               format, dB re the recording in that window; plus the mode counts per key
 
@@ -48,6 +51,7 @@ sys.path.insert(0, HERE)
 from resynth import io as rio  # noqa: E402
 from resynth import model as mdl  # noqa: E402
 from resynth import body  # noqa: E402
+from resynth import strike  # noqa: E402
 from resynth import strings  # noqa: E402
 
 B3_KEYS = [n for n in rio.anchor_notes() if rio.note_key(n) <= rio.note_key("D#5")]
@@ -134,7 +138,7 @@ def stage_strings(args, notes, opts):
 def body_hash(model_dir, notes, opts):
     """Code, options and the strings fits the body stage depends on."""
     h = hashlib.sha256()
-    for name in ("io.py", "esprit.py", "strings.py", "model.py", "body.py"):
+    for name in ("io.py", "esprit.py", "strings.py", "model.py", "body.py", "room.py"):
         with open(os.path.join(HERE, "resynth", name), "rb") as f:
             h.update(f.read())
     h.update(json.dumps(opts, sort_keys=True).encode())
@@ -172,6 +176,91 @@ def stage_body(args, notes, opts):
                                     source="Salamander Grand Piano V3 (Alexander Holm, CC-BY 3.0)"))
     print(f"body stage: {info['poles']} poles (counted {info['poles']['body'] + info['poles']['seed']}), "
           f"per band {info['per_band']}, velocity form {opts['velocity']}, {info['wall_s']:.0f} s wall")
+
+
+def _strike_job(a):
+    note, samples, model_dir, opts = a
+    km = mdl.KeyModel.load(os.path.join(model_dir, f"{note}.npz"))
+    gpath = os.path.join(model_dir, "global.npz")
+    glob = dict(np.load(gpath, allow_pickle=False)) if os.path.exists(gpath) else None
+    out, info = strike.analyse(samples, note, km, glob, opts)
+    return note, out, info
+
+
+def strike_hash(model_dir, notes, opts):
+    """Code, options, the strings fits and the body bank the strike stage depends on."""
+    h = hashlib.sha256()
+    for name in ("io.py", "esprit.py", "strings.py", "model.py", "body.py", "room.py", "strike.py"):
+        with open(os.path.join(HERE, "resynth", name), "rb") as f:
+            h.update(f.read())
+    h.update(json.dumps(opts, sort_keys=True).encode())
+    gpath = os.path.join(model_dir, "global.npz")
+    if os.path.exists(gpath):
+        h.update(str(json.loads(str(np.load(gpath, allow_pickle=False)["meta"])).get("body_hash")).encode())
+    for n in notes:
+        km = mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz"))
+        h.update(f"{n}:{km.meta.get('strings_hash')}".encode())
+    return h.hexdigest()[:16]
+
+
+def stage_strike(args, notes, opts):
+    """Class K per anchor (resynth/strike.py); needs the strings and (normally) the body stage first."""
+    model_dir = os.path.join(args.out, "model")
+    for n in notes:
+        if not os.path.exists(os.path.join(model_dir, f"{n}.npz")):
+            sys.exit(f"{n}: no strings model; run --stage strings first")
+    tag = strike_hash(model_dir, notes, opts)
+    todo = []
+    for n in notes:
+        km = mdl.KeyModel.load(os.path.join(model_dir, f"{n}.npz"))
+        if args.force or km.meta.get("strike_hash") != tag:
+            todo.append(n)
+    t0 = time.time()
+    # the keys with the most candidates (bass: many partials) first, for load balance
+    todo.sort(key=lambda n: (rio.note_key(n) >= 60, rio.note_key(n)))
+    with Pool(max(1, min(args.jobs, max(1, len(todo))))) as pool:
+        for note, out, info in pool.imap_unordered(_strike_job, [(n, args.samples, model_dir, opts) for n in todo]):
+            path = os.path.join(model_dir, f"{note}.npz")
+            km = mdl.KeyModel.load(path)
+            km.strike = {k: np.asarray(v) for k, v in out.items()}
+            km.meta.update(strike_hash=tag, strike_info=info, strike_pre=opts["pre"])
+            km.save(path)
+            print(f"{note:>3}: K {info['modes']:3d}/{info['budget']} ({info['companions_kept']} companions; "
+                  f"{info['candidates']} candidates), groups {', '.join(f'{g:+.2f}' for g in info['groups_ms'])} ms, "
+                  f"weighted residual {info['rel_err_db']:6.1f} dB, {info['wall_s']:5.0f} s", flush=True)
+    m = mdl.Model.load(model_dir)
+    m.save_manifest(model_dir, dict(classes=dict(strings=True, body=m.global_modes is not None, strike=True,
+                                                 release=False),
+                                    source="Salamander Grand Piano V3 (Alexander Holm, CC-BY 3.0)"))
+    print(f"strike stage: {len(todo)} keys analysed ({len(notes) - len(todo)} up to date) in {time.time() - t0:.0f} s")
+
+
+def _joint_job(a):
+    note, samples, model_dir, opts = a
+    km = mdl.KeyModel.load(os.path.join(model_dir, f"{note}.npz"))
+    glob = dict(np.load(os.path.join(model_dir, "global.npz"), allow_pickle=False))
+    t0 = time.time()
+    fields, err = body.joint_gains(samples, note, km, glob, opts)
+    return note, fields, err, time.time() - t0
+
+
+def stage_joint(args, notes, opts):
+    """B6 joint re-solve, class G half: the band gains of every anchor (in the velocity form the model plays)
+    refitted with S and K fixed (resynth/body.joint_gains); run after the strike stage, then the strike stage again
+    (block coordinate)."""
+    model_dir = os.path.join(args.out, "model")
+    t0 = time.time()
+    with Pool(max(1, min(args.jobs, len(notes)))) as pool:
+        for note, fields, err, wall in pool.imap_unordered(_joint_job, [(n, args.samples, model_dir, opts) for n in notes]):
+            path = os.path.join(model_dir, f"{note}.npz")
+            km = mdl.KeyModel.load(path)
+            km.body.update(fields)
+            km.meta["joint_info"] = dict(objective_before=float(err[0]), objective_after=float(err[1]),
+                                         passes=int(km.meta.get("joint_info", {}).get("passes", 0)) + 1)
+            km.save(path)
+            print(f"{note:>3}: G gains refitted with S + K fixed, gate objective {err[0]:.3f} -> {err[1]:.3f}, "
+                  f"{wall:.0f} s", flush=True)
+    print(f"joint stage: {len(notes)} keys in {time.time() - t0:.0f} s")
 
 
 def third_oct_distance(a, b, t0, t1):
@@ -239,7 +328,7 @@ def stage_report(args, notes):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", default="strings", choices=["strings", "body", "strike", "report"])
+    ap.add_argument("--stage", default="strings", choices=["strings", "body", "strike", "joint", "report"])
     ap.add_argument("--keys", default="all", help="comma-separated anchors (A0,C2,...), 'b3' (A0..D#5) or 'all'")
     ap.add_argument("--samples", default=rio.DEFAULT_SAMPLES)
     ap.add_argument("--out", default=os.path.join(ROOT, "build-analysis"))
@@ -286,8 +375,18 @@ def main():
                 (v if isinstance(opts[k], str) else type(opts[k])(json.loads(v)))
         opts = {k: list(v) if isinstance(v, tuple) else v for k, v in opts.items()}
         stage_body(args, notes, opts)
-    else:
-        sys.exit(f"stage '{args.stage}' is not implemented yet (B6: strike)")
+    elif args.stage == "strike":
+        opts = dict(strike.DEFAULTS)
+        for o in args.opt:
+            k, v = o.split("=", 1)
+            if k not in opts:
+                sys.exit(f"unknown option {k}")
+            opts[k] = json.loads(v) if isinstance(opts[k], (tuple, list)) else type(opts[k])(json.loads(v))
+        opts = {k: list(v) if isinstance(v, tuple) else v for k, v in opts.items()}
+        stage_strike(args, notes, opts)
+    elif args.stage == "joint":
+        opts = dict(body.DEFAULTS)
+        stage_joint(args, notes, opts)
 
 
 if __name__ == "__main__":

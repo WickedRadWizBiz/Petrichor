@@ -170,7 +170,25 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   room-noise-only cells vs cells where the piano is >= 6 dB above the room; inspect/cap the 6 poles with T60 > 20 s
   (63.9/66.6/72.6/120.5/144.8 Hz look like room hum excited per strike; 9166 Hz at 138 s is unphysical).
 
+- B6 round 1 (Opus 5.5 high): class K strike modes (ESPRIT + build-up companions, band-domain weighted LS, 16 stored
+  layers, <= 64 per key, 128 from F#5), G refit without floor poles (room lines removed, T60 cap per band from the
+  strings' late T60, 9166 Hz pole clipped), free4 G velocity form (measured better than rank-1: attack 1.89 vs 2.17),
+  block-coordinate joint step, STRK blob section (2.15 MB, audit PASS). Director re-ran: gate8 attack 1.86 early 1.89
+  late 6.04 (all 3.26), partials 0.56, spread 0.2 (reproduces); C4 9/16 (reproduces: A7 v12 RMS +3.7/+4.1 dB, A4 v12/16
+  +1.9/+2.0, C6, C2 v12 peaks); budgets and caps OK; audit PASS.
+  Director diagnosis of the late window (band levels over time, model vs recording, A4/C6/A7 v8): every band that holds
+  a partial matches within about 1 dB to 4 s; the misses are bands without partials, where the recording sits flat at
+  its room level (e.g. C6 v8 79-200 Hz at -70..-80 dB from 1.2 to 5 s, then the fade-out drops it 10-15 dB, which is
+  where the gate's 5th-percentile floor lands). So late-window and C5 failures are room noise, not piano. C5 retired
+  (it chases room noise). B6's piano/hiss split uses a minimum-statistic hiss level, which counts noise as piano in
+  narrow low bands: to be redone with a mean room level.
+  Verdict: C1, C6 pass; C2/C3 late = room (verified); C4 is a real miss (attack level in the first 50 ms) and A7
+  early/attack (between-partial bands 3-7 dB hot at 0.5 s) is a real miss -> round 2 on those. The official gate
+  <= 2.0 cannot be reached by any honest model (clean: room cells ~11 dB off; seeded hiss: ~5 dB off, 2.18 on gate8)
+  -> acceptance criterion goes to the user with the room-tone decision.
+
 ## Next action
-- B6 (Opus 5.5 high): strike modes + attack build-up + joint re-solve without floor poles; then the Sonnet 5.5 high
-  critic on the analysis code; then B9 (engine body). Pending user decisions: room tone (clean by default), key balance
-  (recorded by default), rumble level (pure w by default).
+- B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then the Sonnet 5.5 high
+  critic on the analysis code. In parallel B9 (Opus 5.5 high, own worktree, frozen inputs piano_model_b6.bin and
+  b6/model_final): engine body G + strike pool K. User decisions pending: acceptance measure (official gate vs
+  piano-only cells) and room tone; key balance (recorded by default); rumble level (pure w by default).
