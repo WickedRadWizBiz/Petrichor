@@ -20,7 +20,9 @@ Lists every section with its size and record count, and FAILS when
      rel<n> recording, which the key record stores in ms) and every pedal table (PEDL: its 12-byte header and 18 bytes
      per mode, against its pedalD/U recording's seconds, stored in the header), all as 16-bit stereo at 48 kHz. A
      table that names no source length while holding records fails as well;
-  3. the blob exceeds 4 MB (the budget; target 3 MB).
+  3. the blob exceeds 4 MB (the budget; target 3 MB);
+  4. GLOB or STRK is empty, or an anchor has no strike modes (Piano I needs both classes everywhere; an empty table
+     means a stage failed or was skipped).
 """
 
 import argparse
@@ -96,6 +98,8 @@ def main():
             fails.append(f"{t}: {cnt} records exceed {lim}")
         if t in ("GLOB", "STRK", "RELS", "PEDL") and cnt == 0 and len(sec[t]) != 4:
             fails.append(f"{t}: empty table with a payload")
+        if t in ("GLOB", "STRK") and cnt == 0:
+            fails.append(f"{t}: empty (Piano I needs class {'G' if t == 'GLOB' else 'K'}; a stale or failed stage)")
         if t == "GLOB" and cnt > 0:
             _, nb, form, _ref, n_layers = struct.unpack_from("<IIBBH", sec[t], 0)
             want = B.glob_length(cnt, nb, n_layers, keys_n, form)
@@ -116,6 +120,8 @@ def main():
                 fails.append(f"STRK: KEYS strike counts add to {sum(kcounts)}, the section says {cnt}")
             if max(kcounts) > BUDGET["strike"]:
                 fails.append(f"STRK: an anchor holds {max(kcounts)} modes, above the {BUDGET['strike']} limit")
+            if min(kcounts) == 0:
+                fails.append(f"STRK: {kcounts.count(0)} anchor(s) without strike modes")
         if t == "RELS" and cnt > 0:
             try:
                 r = B.decode_rels(sec[t])                   # raises unless the length is exactly its records

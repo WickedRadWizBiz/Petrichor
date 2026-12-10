@@ -36,6 +36,17 @@ Steps per anchor:
     if removing it costs < 3 % both over all frames and over the early segment (a strong short-lived prompt component
     is never traded for the tail's many frames). Amplitudes: weighted least squares per layer and channel; a track
     too short to count gets its amplitude from its first 0.25 s, so every layer has a finite level to interpolate.
+    B19 bounds, all measured on the partial's own recording:
+      - decay floor (a T60 cap): T60 <= min(t60_cap_factor x the partial's late T60 on the loud layers' track
+        (v10-v16 power slope over the second half of its active span, >= 0.3 s), t60_measurable x the analysed
+        length); the 0.02 1/s floor alone let components reach T60 345 s, far beyond anything the record measures;
+      - amplitude bound: per layer and channel the fitted track's magnitude from the onset on may not exceed amp_bound
+        x the recorded track's peak; when it does, the least squares is ridged (x10 per step) until it holds (a soft
+        layer with near-collinear components blew up to +56 dB at A1 v14);
+      - room lines (opts room_lines: resynth/room.py over all anchors' tails, 50/100 Hz hum and its kin): a component
+        within room_near_hz of a line and not on the partial's own frequency (max(1 Hz, room_partial_tol x f)) is
+        dropped, and the band's room lines are solved as stationary nuisance columns, so the hum is not fitted into S
+        (Piano I stays clean: no room tone).
  6. Pruning to the key's budget (default 320) by the larger relative cost of removing each mode, times the square root
     of its partial's level re the strongest; the pruned partials' amplitudes are re-solved.
  7. Layer onsets in the common frame (io.align_onsets); amplitudes moved there; modes ordered by lifetime at v10.
@@ -85,7 +96,18 @@ DEFAULTS = dict(
     floor_mode_treble="hybrid",
     elim_nfev=0,           # refinement steps after each elimination (0: max_nfev)
     joint_early=True,      # also fit with the early order chosen beside the late segment's poles; keep the better
+    # B19: every layer's amplitudes are bounded and no component is slower than the strings measure
+    amp_bound=2.0,         # a partial's fitted track (any layer, channel, time from the onset) may not exceed this
+                           # times the recorded track's own peak; above it the amplitude LS is ridge-regularised more
+                           # (x10 per step) until it holds (the soft layers' unregularised fits reached 10^3-10^4)
+    t60_cap_factor=2.0,    # a component's T60 <= this x its partial's measured late T60 (the loud layers' track) ...
+    t60_measurable=10.0,   # ... and <= this x the analysed length (slower decays are not measurable: < 6 dB over it)
+    room_lines=(),         # Hz: the room's stationary lines (resynth/room.room_lines, set by build_model)
+    room_near_hz=0.5,      # a component this close to a room line is the room, unless it is the partial itself:
+    room_partial_tol=0.01,  # within max(1 Hz, this x f) of the partial's measured frequency
 )
+
+ROOM_DECAY = 1e-3          # 1/s: the stationary nuisance column a room line gets in the amplitude fit
 
 
 # ------------------------------------------------------------------------------------------------
@@ -396,21 +418,71 @@ class PartialFit:
         # Amplitude-only weights: tracks too short to count (a partial at its floor in a soft layer) still get an
         # amplitude, from the first 0.25 s, so every layer has a finite level to interpolate in log-magnitude.
         self.w_amp = self.w.copy()
+        self.track_peak = np.abs(np.where(valid[None, :, None], tracks, 0.0)).max(axis=1)     # (L, C)
+        self.s_min = self._decay_floor(mag, valid, rate)
+        self.bounded = 0
         short = self.n_active < 12
         if short.any():
             early = (t >= t0) & (t < t0 + max(0.25, 12.0 / rate)) & valid
             for l, ch in zip(*np.nonzero(short)):
                 self.w_amp[l, :, ch] = np.where(early, 1.0 / (env[l, :, ch] + wfloor[l, :, ch] + 1e-30), 0.0)
 
-    def amplitudes(self, s, f):
-        """Final amplitudes (L, C, K) with the amplitude-only weights."""
-        w_fit = self.w
-        self.w = self.w_amp
-        try:
-            a, _ = self.solve(s, f)
-        finally:
-            self.w = w_fit
-        return a
+    def _decay_floor(self, mag, valid, rate):
+        """The smallest decay rate (1/s) a component of this partial may have (B19, the physical T60 cap): T60 <=
+        t60_cap_factor x the partial's late T60 measured on its recorded track (power of the loud layers v10-v16, both
+        channels, slope over the second half of their active span, at least 0.3 s long) and <= t60_measurable x the
+        analysed length (a component that falls less than 6 dB over the whole recording cannot be told from a
+        stationary line: the room's hum lines sat in S at the 0.02 1/s bound, T60 345 s)."""
+        T = self.band.NT / FS
+        cap = self.opts["t60_measurable"] * T
+        L = mag.shape[0]
+        loud = list(range(min(9, L - 1), L))
+        t = self.band.t
+        tb = float(np.median(self.t_end[loud])) if hasattr(self, "t_end") else 0.0
+        ta = max(self.opts["t0"], 0.5 * tb)
+        sel = valid & (t >= ta) & (t <= tb)
+        if tb - ta >= 0.3 and sel.sum() >= 8:
+            P = (mag[loud][:, sel] ** 2).sum(axis=(0, 2))
+            from scipy.ndimage import uniform_filter1d
+            P = uniform_filter1d(P, max(1, int(round(0.1 * rate))), mode="nearest")
+            slope = np.polyfit(t[sel], 10 * np.log10(P + 1e-300), 1)[0]          # dB/s
+            if slope < 0:
+                cap = min(cap, self.opts["t60_cap_factor"] * 60.0 / -slope)
+        return float(np.clip(6.908 / cap, 0.02, 50.0))
+
+    def amplitudes(self, s, f, room=()):
+        """Final amplitudes (L, C, K) with the amplitude-only weights (B19): room lines in the band are stationary
+        nuisance columns (fitted, not returned), and each layer and channel is bounded: the partial's model, from the
+        onset to the end, may not exceed amp_bound x the recorded track's peak (else the ridge grows x10 per step)."""
+        K = len(s)
+        room = np.asarray(room, float)
+        ss = np.concatenate([np.asarray(s, float), np.full(len(room), ROOM_DECAY)])
+        ff = np.concatenate([np.asarray(f, float), room])
+        B = self.band.basis(ss, ff)                                         # (M, K + R)
+        w2 = self.w_amp ** 2
+        G = np.einsum("mk,lmc,mj->lckj", B.conj(), w2, B, optimize=True)
+        r = np.einsum("mk,lmc->lck", B.conj(), w2 * self.c, optimize=True)
+        Kt = B.shape[1]
+        tr = np.real(np.trace(G, axis1=2, axis2=3)) / Kt
+        empty = tr <= 0
+        valid = self.band.t < self.band.NT / FS
+        Bv = B[valid][:, :K]
+        rho = np.full(tr.shape, float(self.opts["ridge"]))
+        limit = self.opts["amp_bound"] * self.track_peak
+        for _ in range(16):
+            H = G + (rho * tr)[..., None, None] * np.eye(Kt)
+            H[empty] = np.eye(Kt)
+            a = np.linalg.solve(H, r[..., None])[..., 0]
+            peak = np.abs(np.einsum("mk,lck->lcm", Bv, a[..., :K], optimize=True)).max(axis=2)
+            bad = (peak > limit) & ~empty
+            if not bad.any():
+                break
+            self.bounded += int(bad.sum())
+            rho = np.where(bad, rho * 10.0, rho)
+        else:
+            scale = np.where(bad, limit / np.maximum(peak, 1e-300), 1.0)
+            a = a * scale[..., None]
+        return a[..., :K]
 
     # --- amplitudes for given poles
     def solve(self, s, f, B=None, return_resid=False):
@@ -474,7 +546,7 @@ class PartialFit:
 
     def _to_sf(self, p):
         lam = np.log(p.astype(complex) + 1e-300) * self.band.rate
-        s = np.clip(-lam.real, 0.02, 400.0)
+        s = np.clip(-lam.real, self.s_min, 400.0)
         f = self.band.f_carrier + np.clip(lam.imag / (2 * np.pi), -self.band.h, self.band.h)
         return s, f
 
@@ -505,8 +577,8 @@ class PartialFit:
         K = len(s)
         h = self.band.h
         fc = self.band.f_carrier
-        x0 = np.concatenate([np.log(np.clip(s, 0.021, 399.0)), np.clip(f - fc, -h * 0.999, h * 0.999)])
-        lo = np.concatenate([np.full(K, math.log(0.02)), np.full(K, -h)])
+        x0 = np.concatenate([np.log(np.clip(s, self.s_min * 1.05, 399.0)), np.clip(f - fc, -h * 0.999, h * 0.999)])
+        lo = np.concatenate([np.full(K, math.log(self.s_min)), np.full(K, -h)])
         hi = np.concatenate([np.full(K, math.log(400.0)), np.full(K, h)])
         mask = self.w > 0
         cache = {}
@@ -704,6 +776,11 @@ def analyse(audio, opts=None, log=None):
         r = fit_partial(pf, n, o)
         if r is None:
             continue
+        r = _without_room(pf, r, p["fc"], band, opts)
+        if r is None:
+            continue
+        r["bounded"] = pf.bounded
+        r["t60_cap"] = 6.908 / pf.s_min
         r["h"] = band.h
         r["found"] = p["found"]
         r["off_law"] = p["off_law"]
@@ -713,6 +790,32 @@ def analyse(audio, opts=None, log=None):
             log(f"  {audio.note} n{n:3d} f {p['fc']:8.2f} h {band.h:6.1f} K {len(r['s'])} err {10 * math.log10(r['err'] + 1e-30):6.1f} dB"
                 f" ({time.time() - t1:4.1f} s)")
     return dict(partials=parts, f0=f0, B=B, fits=fits, N=N, NT=NT, X=X, opts=opts, peak=peak, treble=treble)
+
+
+def room_in_band(band, opts):
+    """The room lines (opts room_lines) inside a partial's band."""
+    lines = np.asarray(opts.get("room_lines", ()), float)
+    return lines[np.abs(lines - band.fc) <= band.h]
+
+
+def _without_room(pf, r, fp, band, opts):
+    """B19: a component within room_near_hz of a room line that is not the partial itself (more than
+    max(1 Hz, room_partial_tol x fp) from the partial's measured frequency fp) is the room's hum, not the string: it is
+    dropped, and the amplitudes are re-solved with every room line of the band as a stationary nuisance column."""
+    room = room_in_band(band, opts)
+    r["room_dropped"] = 0
+    if not len(room):
+        return r
+    near = np.array([np.min(np.abs(room - f)) < opts["room_near_hz"] for f in r["f"]])
+    genuine = np.abs(r["f"] - fp) <= max(1.0, opts["room_partial_tol"] * fp)
+    drop = near & ~genuine
+    if drop.all():
+        return None
+    keep = ~drop
+    r["s"], r["f"], r["inc"] = r["s"][keep], r["f"][keep], r["inc"][keep]
+    r["a"] = pf.amplitudes(r["s"], r["f"], room)
+    r["room_dropped"] = int(drop.sum())
+    return r
 
 
 def layer_peaks(audio):
@@ -730,7 +833,7 @@ def resolve_amplitudes(res, keep):
         tr = np.stack([band.extract(Xl) for Xl in X])
         pf = PartialFit(band, tr, opts, res["peak"])
         r["s"], r["f"], r["inc"] = r["s"][k], r["f"][k], r["inc"][k]
-        r["a"] = pf.amplitudes(r["s"], r["f"])
+        r["a"] = pf.amplitudes(r["s"], r["f"], room_in_band(band, opts))
 
 
 def prune(res, budget):
@@ -774,7 +877,10 @@ def assemble(res, audio, budget=320):
     order = np.lexsort((f, -life))
     strings = dict(partial=part[order], flags=flags[order], freq=f[order], decay=s[order], amp=A[:, :, order],
                    lifetime=life[order])
-    info = dict(f0=float(res["f0"]), B=float(res["B"]), pruned=int(pruned), modes=int(len(s)), treble=bool(res["treble"]),
+    info = dict(bounded_blocks=int(sum(r.get("bounded", 0) for r in fits)),
+                room_dropped=int(sum(r.get("room_dropped", 0) for r in fits)),
+                t60_max=float(np.max(6.908 / s)) if len(s) else 0.0,
+                f0=float(res["f0"]), B=float(res["B"]), pruned=int(pruned), modes=int(len(s)), treble=bool(res["treble"]),
                 partials=int(len(fits)), seconds=float(audio.seconds),
                 err_db_median=float(10 * np.log10(np.median([r["err"] for r in fits]) + 1e-30)))
     p1 = [r for r in fits if r["n"] == 1]

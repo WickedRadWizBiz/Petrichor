@@ -855,7 +855,7 @@ void testPianoBody()
         return;
 
     // Velocity: the body's stored layers and the strike modes' layers blend between their centres; below the
-    // first, its values x v / v_first.
+    // first, its values x v / v_first down to layer 1's centre, then the SFZ's velocity gain re that centre (B19).
     for (int i = 0; i < pm.bodyStoredLayers(); ++i)
     {
         const float c = (float) pm.layerCentre (pm.bodyStoredLayer (i) - 1);
@@ -873,7 +873,10 @@ void testPianoBody()
         CHECK (b.count == 1 && b.index[0] == 0 && std::abs (b.scale - 0.5f) < 1e-6f, "body below its first layer: scale %f", b.scale);
         const float firstK = (float) pm.layerCentre (pm.strikeStoredLayer (0) - 1);
         const auto k = pm.strikeBlend (0.5f * firstK);
-        CHECK (k.count == 1 && k.index[0] == 0 && std::abs (k.weight[0] - 0.5f) < 1e-6f, "strike modes below their first layer");
+        auto sfz = [] (double v) { return 1.0 + 0.73 * ((v / 127.0) * (v / 127.0) - 1.0); };
+        const double wantK = sfz (0.5 * firstK) / sfz (firstK);
+        CHECK (k.count == 1 && k.index[0] == 0 && std::abs (k.weight[0] - wantK) < 1e-6, "strike modes below their first layer (%f, SFZ %f)",
+               k.weight[0], wantK);
         const auto top = pm.strikeBlend (127.0f);
         CHECK (top.count == 1 && top.index[0] == pm.strikeStoredLayers() - 1 && top.weight[0] == 1.0f, "strike modes above the last");
     }
@@ -2123,8 +2126,12 @@ void testPianoModelHelpers()
     CHECK (b.count == 2 && b.layer[0] == 7 && b.layer[1] == 8 && std::abs (b.weight[0] - 0.5f) < 1e-6f && std::abs (b.weight[1] - 0.5f) < 1e-6f, "v 64");
     b = pm.layerBlend (31.0f);                            // 30 -> 36: a = 1/6
     CHECK (b.count == 2 && b.layer[0] == 1 && b.layer[1] == 2 && std::abs (b.weight[1] - 1.0f / 6.0f) < 1e-6f, "v 31");
-    b = pm.layerBlend (7.0f);                             // below layer 1: v / 14
-    CHECK (b.count == 1 && b.layer[0] == 0 && std::abs (b.scale - 0.5f) < 1e-6f, "v 7 scale %f", b.scale);
+    b = pm.layerBlend (7.0f);                             // below layer 1: the SFZ's gain (amp_veltrack 73 %) re V 14
+    {
+        auto sfz = [] (double v) { return 1.0 + 0.73 * ((v / 127.0) * (v / 127.0) - 1.0); };
+        const double want = sfz (7.0) / sfz (14.0);
+        CHECK (b.count == 1 && b.layer[0] == 0 && std::abs (b.scale - want) < 1e-6, "v 7 scale %f (SFZ %f)", b.scale, want);
+    }
     b = pm.layerBlend (127.0f);
     CHECK (b.count == 1 && b.layer[0] == 15 && b.scale == 1.0f, "v 127");
     b = pm.layerBlend (124.0f);
