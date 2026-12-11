@@ -666,6 +666,56 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   passes, with windows whose render is under -100 dBFS scored against that floor instead of their own level; B12's
   off-anchor partials <= 2.0 dB; R1 and R2 pass; Piano II bit-identical; k1v <= 1.0 / 2.0 dB; CPU no worse than
   +10 % of B19 on the 64-voice benchmark, measured back to back; audit PASS; deterministic.
+- [builder B20] Rule (two attempts of the three allowed; 1fec5d8). Between two layer centres the voice plays the
+  crossfade of the two layers' whole models (strings, body bank and strike modes, each from its own onset in the
+  anchor's frame), with a weight per third-octave band (27 bands from 31.25 Hz; a mode's band from its frequency
+  in the anchor's frame): w_b = (r_b^a - 1) / (r_b - 1), r_b = the layers' amplitude ratio in the band over the
+  first 0.5 s (incoherent mode energies, computed at load, PianoModel::derive). Attempt 1 had one weight for all
+  bands (r from the total energy): every level rule passed, but a band whose layers differ more than the total
+  rose up to 1.6 x its share of the segment in the first step (A1 1587 Hz 3.61 dB against a forced 2.22). The
+  later layer's strings are masked until its own onset (PianoVoice::renderMask, exact per channel). Off the
+  anchors the strike modes that are not class G companions (245 of 2624: a frequency within 1e-6 of a GLOB pole's
+  stay with the body) are transposed with the strings, and both parts of a crossfade are resampled about one pivot,
+  the earliest part's onset: each part about its own onset turned the two parts apart by omega (1 - r) dt and G#7
+  dipped 7 dB between centres (V57: 0.35 dB against 6.54 / 8.05 at V54 / V60). Also fixed: PianoBody::admitStaged
+  indexed its dropped list after compaction (only when the pool overflowed). No blob change.
+- Strict test (director's level rule, key 104 added; research/b20-velocity/strict_velocity_test.patch): not in the
+  suite. Levels pass on all six keys (worst step 0.95 dB against a forced 0.65, A7), no bad decrease, below layer 1
+  within 0.00 dB of the SFZ gain, centres exact (0.000 dB, null -67.2 dB). Band steps fail on 4 keys: A0 1 step
+  (1587 Hz V36->37 1.91 against a limit of 1.89), A1 1 (1587 Hz V30->31 2.84 / 2.72), G#7 11, A7 7 (C4 and C7
+  pass). B19's rule left 8 failures on 33, 60, 96, 105; attempt 1 left 28 band steps on 21, 33, 60, 104, 105.
+  Two causes: (1) the test renders with dryParams, unison 0: the unison pairs then sound as one mode, which moves
+  a layer's band ratio by up to 11 dB (A7 6350 Hz, layers 1 -> 2: 23.2 dB in the test, 12.0 dB at the recorded
+  unison, engine and model alike); at the recorded unison (a scratch copy of the test, unison 1.2 ct) the 6350 Hz
+  failures go and 21: 1, 33: 1, 104: 8, 105: 5 remain; (2) the weights come from incoherent energies, while the
+  test's bands are coherent (A1 1587 Hz, layers 2 -> 3: 8.2 dB incoherent, 11.9 coherent, 13.7 in the test's
+  Hann-windowed mono) and the A7 bands below 800 Hz (body and strike modes) mix coherent and incoherent parts.
+  A third attempt (each band's weight solving its coherent energy, cross terms included, log-linear in velocity)
+  would address (2) only; (1) stays with the test's unison.
+- V1 (check_velocity.py --engine, 30 anchors + 32, 34, 104, 106): between centres within 1.5 dB everywhere (worst
+  A7 1.10), peaks within +1.0 dB of the loudest layer (worst F#2 +0.9; G#7 -0.0 and A#7 +0.1, from +7.4 / +7.5).
+  Three keys fail as on B19: C4's drop 0.50 dB at V124 (the recordings fall 0.58 dB from layer 14 to 16; the
+  engine is within 0.07 dB of both centres), F#7 and C8 at layer 1 (-2.55 / -3.08 dB, open: B21 or a K refit;
+  STRK refit with energy bound 16 fixed C8 to -0.08 dB but not F#7, -1.69).
+  The Python reference (--python) gives the same figures within 0.01 dB and the same three failures.
+- null_test (Piano I): every case and window <= -40 dB (worst -41.9; A7 / G#7 at V14 / V22 now scored against
+  the -100 dBFS floor in their late windows), G#7 V124 peak 0.831 under its ceiling 0.836 (B19 1.956). Four layer
+  centres still peak over the recordings' ceiling at V124, the fit's own overshoot, unchanged since B19 (A0 0.843
+  / 0.832, C2 0.899 / 0.837, D#5 0.861 / 0.835, C6 0.849 / 0.841, +0.1 to +0.6 dB): the check fails on them.
+- V2 gate: attack 1.71, early 1.90, partials 0.57, spread 0.2 (= B19; layer centres play their layer as before).
+  Piano cells, gate8: attack 1.66, early 1.35, late 1.25. All 16 layers of the 8 gate keys: attack 2.06 (as
+  B19); 1.86 without C6 v1-v2 and A7 v1. Those are the gate's level fit: their late frames are 91-98 % room
+  cells, the gate's gain comes out 7-11 dB above the gain of their own attack piano cells (C6 v1 +18.2 against
+  +7.0 dB), and with that gain their attack reads 2.90 / 3.07 / 2.59 (C6 v1-v3) and 5.46 (A7 v1) instead of
+  10.51 / 10.19 / 6.89 / 10.55; the 16-layer attack is then 1.87.
+- Also: B12's off-anchor partials 0.32-0.86 dB, PASS; R1 2.75, R2 2.93, R3 2.87 / worst 4.36 (= B18), PASS;
+  Piano II bit-identical to main (9 keys x 4 velocities x resonance 0 / 0.5, and a passage of releases and the
+  pedal); k1v 0.67 / 0.73 dB; tests 1871 checks, 0 failures; audit PASS (blob unchanged, 3,028,431 bytes);
+  demos bit-identical across two runs; --calibrate 0 within 0.3 dB of main at every key; CPU on the 64-voice benchmark, back to back (main / B19 / B20):
+  7.77 / 7.99 / 7.33 s, then 7.32 / 7.79 / 7.06 s (B20 -8 % against B19).
+- Director decisions asked: the strict test's render (dryParams' unison 0, or the recorded unison) and whether
+  a third attempt (coherent band energies) is wanted; the null test's peak ceiling at layer centres (the V1 margin
+  of +1.0 dB for the fit's overshoot, or a refit); V1's drop rule where the recordings themselves fall (C4).
 
 **B18 Release string resonance (harm\*).** Opus. Depends: B11. [director, 2026-12-10]
 - The SFZ's release protocol is the reference. At note-off the note sample fades with ampeg_release
