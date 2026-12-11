@@ -21,7 +21,8 @@ Steps per anchor:
     their exact band-limited image: no bias from the band edges, the onset smear or the record end.
  3. Frames and weights: a frame is used when the track's 0.2 s moving average is 6 dB above the track's floor (the
     smallest 15 %-window median; 20 dB lower if the track still decays at the record end; from A4 up not below the
-    floor of the layers whose track did reach the noise, _hybrid_floor). Weight 1 / (envelope + w0), envelope = 0.2 s
+    floor of the layers whose track did reach the noise, i.e. is flat at its end within 6 dB of the lowest level any
+    layer reaches, _hybrid_floor). Weight 1 / (envelope + w0), envelope = 0.2 s
     running max then mean, w0 = max(floor, layer peak - 75 dB): relative-error weighting (each frame counts in
     proportion to its error in dB), saturating 75 dB under the note so a fast partial's deep tail cannot outweigh the
     part that is heard.
@@ -51,6 +52,11 @@ Steps per anchor:
     of its partial's level re the strongest; the pruned partials' amplitudes are re-solved.
  7. Layer onsets in the common frame (io.align_onsets); amplitudes moved there; modes ordered by lifetime at v10.
     Mode flags: bit 0 the partial's peak was found, bit 1 a picked line more than 2.5 % off the inharmonicity law.
+ 8. B21b, the onset hold (onset_hold): a partial whose floors the 6 dB noise rule of point 3 changes is also fitted
+    under the rule before it (every flat track the noise), and after its own fit its amplitudes are solved again so
+    that, per layer and channel, their sum (the partial's complex value at the layer's onset) is that fit's after its
+    pruning; so is any partial the budget then prunes differently. A partial's model starts with a step, whose
+    spectrum reaches far bands, and the body and strike fits are built around it (hold_onsets).
 
 Deterministic: no random numbers (run with single-threaded BLAS for bit-identical results, as build_model.py does).
 """
@@ -94,6 +100,8 @@ DEFAULTS = dict(
     kmax_treble=6,         # components per treble band (order selection as in the bass)
     order_fixed_treble=10, # ... or, if > 0, this ESPRIT order in both segments, then refinement and elimination
     floor_mode_treble="hybrid",
+    noise_tol_db=6.0,      # B21b: hybrid floor, a flat track is at its noise only within this of the lowest level
+    onset_hold=True,       # B21b: a partial whose floors that changes keeps the onset of its fit under the old rule
     elim_nfev=0,           # refinement steps after each elimination (0: max_nfev)
     joint_early=True,      # also fit with the early order chosen beside the late segment's poles; keep the better
     # B19: every layer's amplitudes are bounded and no component is slower than the strings measure
@@ -359,18 +367,30 @@ def _floor(mag, rate):
     return np.where(decaying, best * 0.1, best)
 
 
-def _hybrid_floor(mag, rate):
-    """Per-layer floors (L, C): a layer whose track has reached its noise keeps its own floor; a layer still decaying
-    at its end gets 20 dB under its own minimum, but not under the lowest floor of the layers that did reach the noise
-    (the room and microphone noise is the same in every layer): such a layer must not fit the noise below it."""
+def _hybrid_floor(mag, rate, tol_db=6.0):
+    """Per-layer floors (L, C): a layer whose track no longer decays at its end keeps its own floor (its minimum); a
+    layer still decaying at its end gets 20 dB under its own minimum, but not under the noise, the lowest minimum of
+    the flat tracks that have reached it (the room and microphone noise is the same in every layer): such a layer must
+    not fit the noise below it.
+    B21b: a flat track has reached the noise only when its minimum lies within tol_db of the lowest minimum any layer's
+    track reaches (an upper bound of the noise in that band and channel; the noise minima of the 16 takes lie within
+    5.9 dB of each other in 99 % of the treble bands). A track that is flat at its end far above that is a slow tail
+    (an aftersound decaying < 3 dB over 15 % of the record), not noise: it rises with velocity (F#6's fundamental,
+    R channel: v16 flat at -66 dB, v1 down to -89.5 dB), and taking it for the noise cut every softer layer's track off
+    up to 43.6 dB above its own floor (F#6 v1 rang 12.9 dB over its recording 0.5 s in). Only that bound changes: the
+    flat track itself keeps its own minimum as before (B21 also put such a track's floor 20 dB under its minimum; that
+    moved the fits of D#7, C7, D#6, A4, A7 and C6, whose decaying layers it never cut, and their refitted body and
+    strike modes lost up to 9 dB in single bands: D#7 at 3.2 kHz, F#5 and A4 at 39-62 Hz late, A7 at 5.3-6.7 kHz)."""
     parts = [_floor_parts(m, rate) for m in mag]
     mins = np.array([p[0] for p in parts])                                  # (L, C)
     dec = np.array([p[1] for p in parts])
     out = np.where(dec, 0.1 * mins, mins)
     for ch in range(mins.shape[1]):
-        nd = ~dec[:, ch]
-        if nd.any():
-            out[:, ch] = np.where(dec[:, ch], np.maximum(out[:, ch], mins[nd, ch].min()), out[:, ch])
+        noise = ~dec[:, ch]
+        if tol_db is not None:                                              # None: every flat track (before B21b)
+            noise &= mins[:, ch] <= mins[:, ch].min() * 10 ** (tol_db / 20)
+        if noise.any():
+            out[:, ch] = np.where(dec[:, ch], np.maximum(out[:, ch], mins[noise, ch].min()), out[:, ch])
     return out
 
 
@@ -394,7 +414,7 @@ class PartialFit:
         t0 = max(opts["t0"], 0.0)
         valid = t < band.NT / FS                                            # the zero padding is not data
         if opts.get("floor_mode") == "hybrid":
-            floor = _hybrid_floor(mag[:, valid], rate)                      # (L, C)
+            floor = _hybrid_floor(mag[:, valid], rate, opts.get("noise_tol_db", 6.0))   # (L, C)
         else:
             floor = np.array([_floor(mag[l][valid], rate) for l in range(L)])
         self.env, self.floor = env, floor
@@ -421,6 +441,7 @@ class PartialFit:
         self.track_peak = np.abs(np.where(valid[None, :, None], tracks, 0.0)).max(axis=1)     # (L, C)
         self.s_min = self._decay_floor(mag, valid, rate)
         self.bounded = 0
+        self.onset = None                     # (L, C) complex: the held onset, sum of the amplitudes (onset_hold)
         short = self.n_active < 12
         if short.any():
             early = (t >= t0) & (t < t0 + max(0.25, 12.0 / rate)) & valid
@@ -453,7 +474,10 @@ class PartialFit:
     def amplitudes(self, s, f, room=()):
         """Final amplitudes (L, C, K) with the amplitude-only weights (B19): room lines in the band are stationary
         nuisance columns (fitted, not returned), and each layer and channel is bounded: the partial's model, from the
-        onset to the end, may not exceed amp_bound x the recorded track's peak (else the ridge grows x10 per step)."""
+        onset to the end, may not exceed amp_bound x the recorded track's peak (else the ridge grows x10 per step).
+        B21b (onset_hold): with self.onset set, each layer's and channel's amplitudes sum to it (the partial's value at
+        the layer's onset, x(0) = Re 2 sum a, and its quadrature): the weighted least squares under that one complex
+        equality (a Lagrange multiplier per layer and channel)."""
         K = len(s)
         room = np.asarray(room, float)
         ss = np.concatenate([np.asarray(s, float), np.full(len(room), ROOM_DECAY)])
@@ -469,10 +493,20 @@ class PartialFit:
         Bv = B[valid][:, :K]
         rho = np.full(tr.shape, float(self.opts["ridge"]))
         limit = self.opts["amp_bound"] * self.track_peak
+        if self.onset is not None:
+            u = np.zeros(Kt)
+            u[:K] = 1.0                                                     # the string columns (not the room's)
+            rhs = np.concatenate([r[..., None], np.broadcast_to(u, r.shape)[..., None].astype(complex)], axis=-1)
         for _ in range(16):
             H = G + (rho * tr)[..., None, None] * np.eye(Kt)
             H[empty] = np.eye(Kt)
-            a = np.linalg.solve(H, r[..., None])[..., 0]
+            if self.onset is None:
+                a = np.linalg.solve(H, r[..., None])[..., 0]
+            else:
+                x = np.linalg.solve(H, rhs)                                 # H^-1 r, H^-1 u
+                xr, xu = x[..., 0], x[..., 1]
+                mu = (self.onset - xr[..., :K].sum(axis=-1)) / np.maximum(np.real(xu[..., :K].sum(axis=-1)), 1e-300)
+                a = xr + mu[..., None] * xu
             peak = np.abs(np.einsum("mk,lck->lcm", Bv, a[..., :K], optimize=True)).max(axis=2)
             bad = (peak > limit) & ~empty
             if not bad.any():
@@ -769,16 +803,28 @@ def analyse(audio, opts=None, log=None):
         opts = dict(opts, floor_mode=opts["floor_mode_treble"])
     o = dict(opts, kmax=opts["kmax_treble"], kmax_low=opts["kmax_treble"], order_fixed=opts["order_fixed_treble"]) \
         if treble else opts
+    held = {}
+    hold = opts.get("floor_mode") == "hybrid" and opts.get("onset_hold", False) and opts.get("noise_tol_db") is not None
     for j, p, band, tr in _bands_for(parts, f0, N, NT, X):
         t1 = time.time()
         pf = PartialFit(band, tr, opts, peak)
         n = p["n"]
+        if hold:
+            pf_old = PartialFit(band, tr, dict(opts, noise_tol_db=None), peak)
+            if not np.array_equal(pf_old.floor, pf.floor):
+                r_old = fit_partial(pf_old, n, o)
+                if r_old is not None:
+                    r_old = _without_room(pf_old, r_old, p["fc"], band, dict(opts, noise_tol_db=None))
+                held[j] = r_old
+                if r_old is not None:
+                    r_old.update(j=j, n=n, h=band.h, fp=p["fc"], found=p["found"], off_law=p["off_law"])
         r = fit_partial(pf, n, o)
         if r is None:
             continue
         r = _without_room(pf, r, p["fc"], band, opts)
         if r is None:
             continue
+        r["j"] = j
         r["bounded"] = pf.bounded
         r["t60_cap"] = 6.908 / pf.s_min
         r["h"] = band.h
@@ -789,7 +835,8 @@ def analyse(audio, opts=None, log=None):
         if log:
             log(f"  {audio.note} n{n:3d} f {p['fc']:8.2f} h {band.h:6.1f} K {len(r['s'])} err {10 * math.log10(r['err'] + 1e-30):6.1f} dB"
                 f" ({time.time() - t1:4.1f} s)")
-    return dict(partials=parts, f0=f0, B=B, fits=fits, N=N, NT=NT, X=X, opts=opts, peak=peak, treble=treble)
+    return dict(partials=parts, f0=f0, B=B, fits=fits, N=N, NT=NT, X=X, opts=opts, peak=peak, treble=treble,
+                held=held)
 
 
 def room_in_band(band, opts):
@@ -832,6 +879,7 @@ def resolve_amplitudes(res, keep):
         band = Band(r["fp"], r["h"], N, NT)
         tr = np.stack([band.extract(Xl) for Xl in X])
         pf = PartialFit(band, tr, opts, res["peak"])
+        pf.onset = r.get("onset")
         r["s"], r["f"], r["inc"] = r["s"][k], r["f"][k], r["inc"][k]
         r["a"] = pf.amplitudes(r["s"], r["f"], room_in_band(band, opts))
 
@@ -859,10 +907,84 @@ def prune(res, budget):
     return total - budget
 
 
+def hold_onsets(res, budget):
+    """B21b (onset_hold): the partials whose track floors noise_tol_db changes keep, per layer and channel, the onset
+    their fit has under the old rule (noise_tol_db None), after that rule's pruning, i.e. the current model's: their
+    amplitudes are solved again on their new poles under that equality. A partial's model starts with a step (its
+    value at the layer's onset) whose spectrum reaches far bands, and the body and strike fits are built around it.
+    Refitting F#5's fundamental under the 6 dB rule moved its step's part in the 39-50 Hz band (first 100 ms, the
+    strings alone) by up to 23 dB (layer 8), and the body's 39-50 Hz poles then fell 5-10 dB from 0.5 to 2 s in layers
+    5-11; F#6's moved its 2-2.5 kHz attack by 1.7-1.9 dB, and the strike modes there went from 3 to 2 (3.4-3.6 dB
+    down in layers 7-8). The step's spectrum far from the partial is (sum a) / (j 2 pi f - lambda) for all its
+    components alike (their frequencies lie within a few per cent), so holding the complex sum (not only its real
+    part, x(0): below the partial the spectrum is about -2 Im(sum a) / omega) holds it in every far band; with the hold
+    the scan finds no band worse at the five anchors the rule changes.
+    Returns the old rule's final fits by band (j), for hold_pruned, or None."""
+    held = res.get("held") or {}
+    if not held:
+        return None
+    import copy
+    X, N, NT, opts = res["X"], res["N"], res["NT"], res["opts"]
+    old_opts = dict(opts, noise_tol_db=None)
+    old = dict(res, opts=old_opts, fits=[copy.deepcopy(held[r["j"]]) if r["j"] in held else copy.deepcopy(r)
+                                         for r in res["fits"] if r["j"] not in held or held[r["j"]] is not None])
+    old["fits"] += [copy.deepcopy(r) for j, r in held.items() if r is not None
+                    and all(f["j"] != j for f in res["fits"])]
+    prune(old, budget)
+    L, C = res["fits"][0]["a"].shape[:2] if res["fits"] else (0, 0)
+    target = {j: np.zeros((L, C), complex) for j in held}
+    for r in old["fits"]:
+        if r["j"] in held:
+            target[r["j"]] = r["a"].sum(axis=2)
+    res["held_info"] = []
+    for r in res["fits"]:
+        if r["j"] not in held:
+            continue
+        band = Band(r["fp"], r["h"], N, NT)
+        tr = np.stack([band.extract(Xl) for Xl in X])
+        pf = PartialFit(band, tr, opts, res["peak"])
+        pf.onset = r["onset"] = target[r["j"]]
+        before = r["a"].sum(axis=2)
+        r["a"] = pf.amplitudes(r["s"], r["f"], room_in_band(band, opts))
+        moved = np.abs(before - target[r["j"]]).max() / max(np.abs(target[r["j"]]).max(), 1e-300)
+        res["held_info"].append((int(r["n"]), float(moved), float(np.abs(r["a"].sum(axis=2) - target[r["j"]]).max()
+                                                               / max(np.abs(target[r["j"]]).max(), 1e-300))))
+    return {r["j"]: r for r in old["fits"]}
+
+
+def hold_pruned(res, old):
+    """B21b (onset_hold), after the pruning: a partial the held ones displaced in the key's budget (D#5: its second
+    partial keeps one mode more, its ninth one fewer) ends unlike the old rule's; it too is solved again with the old
+    rule's onset (zero for a partial that rule pruned away). Every other partial is the old rule's to the bit."""
+    if old is None:
+        return
+    X, N, NT, opts = res["X"], res["N"], res["NT"], res["opts"]
+    held = res.get("held") or {}
+    for r in res["fits"]:
+        if r["j"] in held:
+            continue
+        o = old.get(r["j"])
+        if o is not None and np.array_equal(o["s"], r["s"]) and np.array_equal(o["f"], r["f"]) \
+                and np.array_equal(o["a"], r["a"]):
+            continue
+        L, C = r["a"].shape[:2]
+        target = o["a"].sum(axis=2) if o is not None else np.zeros((L, C), complex)
+        band = Band(r["fp"], r["h"], N, NT)
+        tr = np.stack([band.extract(Xl) for Xl in X])
+        pf = PartialFit(band, tr, opts, res["peak"])
+        pf.onset = r["onset"] = target
+        before = r["a"].sum(axis=2)
+        r["a"] = pf.amplitudes(r["s"], r["f"], room_in_band(band, opts))
+        res["held_info"].append((int(r["n"]), float(np.abs(before - target).max() / max(np.abs(target).max(), 1e-300)),
+                                 float(np.abs(r["a"].sum(axis=2) - target).max() / max(np.abs(target).max(), 1e-300))))
+
+
 def assemble(res, audio, budget=320):
     """Pruned, aligned string modes of one anchor: dict for model.KeyModel.strings plus the layer onsets and info."""
     from . import model as mdl
+    old = hold_onsets(res, budget)
     pruned = prune(res, budget)
+    hold_pruned(res, old)
     fits = res["fits"]
     s = np.concatenate([r["s"] for r in fits])
     f = np.concatenate([r["f"] for r in fits])
@@ -878,6 +1000,7 @@ def assemble(res, audio, budget=320):
     strings = dict(partial=part[order], flags=flags[order], freq=f[order], decay=s[order], amp=A[:, :, order],
                    lifetime=life[order])
     info = dict(bounded_blocks=int(sum(r.get("bounded", 0) for r in fits)),
+                onset_held=[[n, round(m, 4), round(e, 6)] for n, m, e in res.get("held_info", [])],
                 room_dropped=int(sum(r.get("room_dropped", 0) for r in fits)),
                 t60_max=float(np.max(6.908 / s)) if len(s) else 0.0,
                 f0=float(res["f0"]), B=float(res["B"]), pruned=int(pruned), modes=int(len(s)), treble=bool(res["treble"]),
