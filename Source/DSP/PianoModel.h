@@ -94,13 +94,20 @@ public:
     float onsetAt (int a, const LayerBlend& blend) const noexcept;
 
     /** B20: what a velocity plays - one part (a layer centre, below layer 1 or above layer 16: the velocity itself,
-        weight 1), or the crossfade of the two neighbouring layers, each whole (strings, body and strike modes, each
-        at its own onset) at its centre's velocity, with a weight per third-octave band (crossfadeBand() of a mode's
-        frequency in the anchor's frame): 1 - w_b and w_b, w_b = (r_b^a - 1) / (r_b - 1) for the position a between
-        the centres and the layers' amplitude ratio in the band r_b = sqrt (layerEnergy (j + 1, b) / layerEnergy (j, b)).
-        resynth/model.py KeyModel.crossfade is the reference. */
+        weight 1), or the crossfade of the two neighbouring layers j and j + 1, each whole (strings, body and strike
+        modes, each at its own onset) at its centre's velocity, with a weight per third-octave band (crossfadeBand() of
+        a mode's frequency in the anchor's frame): 1 - w_b and w_b. Round 3: w_b from the band's coherent powers as the
+        strict velocity test measures them (XFAD, crossfadeGram(): the layers' powers and cross power over a Hann
+        window of the first kCrossfadeSeconds), interpolated between the windows from the two onsets at the sound's
+        first instant (position), and w_b = crossfadeArcWeight() at the position a between the centres, its w term
+        kappa = kCrossfadeKappa x the centres' distance. The sound starts at p = (1 - t) o_j + t o_j+1 between the two
+        onsets (t = position = crossfadePosition (a)): the earlier part advanced to it, the later from its own onset.
+        resynth/model.py KeyModel.crossfade and KeyModel.start_at are the reference. */
     static constexpr int kCrossfadeBands = 27;           // third octaves from 31.25 Hz to 16 kHz
     static constexpr double kCrossfadeBandLow = 31.25;   // Hz: band 0's lower edge (it also takes everything below)
+    static constexpr double kCrossfadeSeconds = 0.5;     // s: the Grams' window (the strict test's)
+    static constexpr int kCrossfadeArcSteps = 64;        // crossfadeArcWeight's steps of w
+    static constexpr double kCrossfadeKappa = 0.5;       // dB per velocity of the centres' distance: the arc's w term
     /** floor (3 log2 (f / 31.25 Hz)) in [0, kCrossfadeBands) (model.py xf_band). */
     static int crossfadeBand (double hz) noexcept
     {
@@ -113,19 +120,24 @@ public:
         int   layer[2] { 0, 0 };
         float velocity[2] { 0.0f, 0.0f };  // the velocity each part plays at (layerBlend / bodyBlend / strikeBlend)
         float weight[2][kCrossfadeBands] {};  // per crossfade band (one part: all 1)
+        double position = 0.0;             // t: the sound starts at (1 - t) onset (part 0) + t onset (part 1)
     };
     Crossfade crossfade (int a, float velocity) const noexcept;
-    /** The crossfade's upper weight for the layers' amplitude ratio r at position a in [0, 1] (a when r is ~1). */
-    static double crossfadeWeight (double r, double a) noexcept;
-    /** Layer `layer`'s energy in crossfade band `band` over the first kCrossfadeSeconds, incoherently (sum |A|^2
-        (1 - e^(-2 sigma T)) / (2 sigma) over its strings, its class G without the noise floor, at the layer's
-        centre, and its strike modes in the band, both channels, not transposed): computed once at load. */
-    static constexpr double kCrossfadeSeconds = 0.5;
-    double layerEnergy (int a, int layer, int band) const noexcept
+    /** t = a^2 / ((1 - a)^2 + a^2): where the sound starts between the two parts' onsets at the position a between
+        their centres, the dominant part's onset (model.py xf_pivot_t). */
+    static double crossfadePosition (double a) noexcept
     {
-        return inRange (a) && layer >= 0 && layer < kLayers && band >= 0 && band < kCrossfadeBands
-                 ? energies[((size_t) a * kLayers + (size_t) layer) * kCrossfadeBands + (size_t) band] : 0.0;
+        return a * a / ((1.0 - a) * (1.0 - a) + a * a);
     }
+    /** The upper weight in a band from its Grams at the position a: the point at the fraction a of the length of the
+        path (10 log10 P(w), kappa w), P(w) = (1 - w)^2 gaa + w^2 gbb + 2 w (1 - w) gab, w in kCrossfadeArcSteps
+        equal steps (linear between); a when either layer is silent in the band (model.py xf_arc_weight). */
+    static double crossfadeArcWeight (double gaa, double gbb, double gab, double a, double kappa) noexcept;
+    /** The Grams of anchor a's layers `pair` and `pair` + 1 in crossfade band `band`, over the window from the lower
+        layer's onset (window 0) or the upper's (1): their powers gaa, gbb and cross power gab (XFAD, dequantised
+        as resynth/xfade.py's dequantise). False (and zeros) without an XFAD section. */
+    bool crossfadeGram (int a, int pair, int window, int band, double& gaa, double& gbb, double& gab) const noexcept;
+    bool hasCrossfadeGrams() const noexcept { return valid && xfad.at != 0; }
     /** The crossfade band of a class G pole (crossfadeBand of its frequency). */
     int bodyCrossfadeBand (int p) const noexcept
     {
@@ -206,7 +218,7 @@ public:
     int   maxStrikeModes() const noexcept;
     /** B20: whether strike mode i is a build-up companion of a class G pole (its frequency within
         kCompanionTolerance of a GLOB pole's): it stays with the body when a key is transposed; every other strike
-        mode is transposed with the strings, as resampling about the pivot p, the earliest part's onset (frequency
+        mode is transposed with the strings, as resampling about the pivot p, the sound's first instant (frequency
         and decay x r = 2^(d / 12), start p + (t_i - p) / r, the same amplitude at its start; the strings'
         amplitudes x exp(lambda (1 - r) p); one pivot for both parts of a crossfade keeps them coherent). */
     static constexpr double kCompanionTolerance = 1.0e-6;
@@ -382,19 +394,19 @@ private:
     }
     bool parseGlob (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept;
     bool parseStrk (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept;
+    bool parseXfad (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept;
     bool inRange (int a) const noexcept { return valid && a >= 0 && a < (int) anchors.size(); }
     bool modeOk (int a, int m) const noexcept { return inRange (a) && m >= 0 && m < anchors[(size_t) a].modes; }
     std::size_t modeBase (int a, int m) const noexcept { return anchors[(size_t) a].strgOffset + (std::size_t) m * kModeRecord; }
     float readF32 (std::size_t at) const noexcept;
     std::int16_t readI16 (std::size_t at) const noexcept;
     bool parse() noexcept;
-    /** The tables derived at load (after parse): layer energies and the strike modes' companion flags. */
+    /** The tables derived at load (after parse): the poles' crossfade bands and the strike modes' companion flags. */
     void derive();
 
     bool valid = false;
     std::vector<std::uint8_t> bytes;     // the whole blob (STRG, GLOB and STRK are decoded on lookup)
     std::vector<Anchor> anchors;
-    std::vector<double> energies;          // layerEnergy, anchor-major, then layer, then band
     std::vector<std::uint8_t> poleBands;   // bodyCrossfadeBand
     std::vector<std::uint8_t> companions;  // strikeFollowsBody, per strike mode of every anchor
     int centres[kLayers] {};
@@ -404,6 +416,13 @@ private:
     Rels rels;
     Pedl pedl;
     Harm harm;
+    struct Xfad
+    {
+        std::size_t at = 0;                // byte offset of anchor 0's first record in `bytes` (0: no XFAD)
+    };
+    static constexpr int kXfadPairs = kLayers - 1, kXfadWindows = 2;
+    static constexpr std::size_t kXfadRecord = 6;   // per band: i16 Gaa, i16 Gbb (0.01 dB), i16 rho (1 / 32767)
+    Xfad xfad;
     std::vector<char> creditText;   // NUL-terminated (no std::string: the WebAssembly build has no exceptions)
 };
 

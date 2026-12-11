@@ -21,7 +21,9 @@ Lists every section with its size and record count, and FAILS when
      per mode, against its pedalD/U recording's seconds, stored in the header) and every release string resonance
      table (HARM: its 24-byte table record, 12 bytes per atom and 18 per local mode, against its harm* recording's
      length, which the table record stores in ms), all as 16-bit stereo at 48 kHz. A table that names no source
-     length while holding records fails as well;
+     length while holding records fails as well. XFAD (B20 round 3, the crossfade's band Grams) is a fixed grid per
+     anchor - (layers - 1) pairs x 2 windows x the 27 crossfade bands, 3 numbers each - that must match the KEYS
+     anchors exactly, and its bytes count in the anchor x layer total;
   3. the blob exceeds 4 MB (the budget; target 3 MB);
   4. GLOB or STRK is empty, or an anchor has no strike modes (Piano I needs both classes everywhere; an empty table
      means a stage failed or was skipped).
@@ -87,6 +89,28 @@ def audit_harm(sec, fails):
         name, tb, ms = worst[1]
         print(f"  HARM: largest share of a source: {name}, {tb} bytes against its {ms} ms recording's "
               f"{ms * FS * 4 // 1000} (16-bit stereo): {worst[0]:.3%} (limit 2 %)")
+
+
+def audit_xfad(sec, keys_n, fails):
+    """XFAD (B20 round 3): one fixed grid of band records per anchor (pairs x windows x bands), exact length; -> bytes
+    per anchor (0 when empty)."""
+    try:
+        x = B.decode_xfad(sec["XFAD"])
+    except (ValueError, struct.error) as e:
+        fails.append(f"XFAD: {e}")
+        return 0
+    if x["anchors"] == 0:
+        print("  XFAD: empty")
+        return 0
+    grid = (B.LAYERS - 1, 2, 27)
+    if x["anchors"] != keys_n or (x["pairs"], x["windows"], x["bands"]) != grid:
+        fails.append(f"XFAD: {x['anchors']} anchors x {x['pairs']} x {x['windows']} x {x['bands']}, want {keys_n} x "
+                     f"{grid[0]} x {grid[1]} x {grid[2]}")
+        return 0
+    per_anchor = grid[0] * grid[1] * grid[2] * B.XFAD_RECORD
+    print(f"  XFAD: {x['anchors']} anchors x {grid[0]} pairs x {grid[1]} windows x {grid[2]} bands, {per_anchor} bytes "
+          f"per anchor ({x['seconds']:.2f} s window from {x['band_low']:.2f} Hz)")
+    return per_anchor
 
 
 def main():
@@ -232,11 +256,14 @@ def main():
     for i in range(na):
         k, _corr, s = struct.unpack_from("<B3xff", m, pos + 4 + 12 * i)
         secs[k] = s
+    xfad_bytes = audit_xfad(sec, keys_n, fails)
     print(f"  credit: {d['credit']}")
-    print("\nparameters per note vs samples per note (bytes per anchor x layer; 48 kHz x 2 ch x seconds as 16-bit)")
+    print("\nparameters per note vs samples per note (bytes per anchor x layer, strings and XFAD; 48 kHz x 2 ch x seconds"
+          " as 16-bit)")
     print("  key  modes  bytes/layer   source samples   source bytes   ratio")
     for x in d["anchors"]:
-        per_layer = len(x["modes"]) * (B.MODE_RECORD - 10) // B.LAYERS + len(x["modes"]) * 10 // B.LAYERS
+        per_layer = (len(x["modes"]) * (B.MODE_RECORD - 10) // B.LAYERS + len(x["modes"]) * 10 // B.LAYERS
+                     + xfad_bytes // B.LAYERS)
         seconds = secs.get(x["key"], 0.0)
         samples = FS * 2 * seconds
         ratio = per_layer / (2 * samples) if samples else float("nan")

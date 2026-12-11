@@ -534,16 +534,18 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         partOnset[q] = (double) pm.onsetAt (a, blend[q]);
         partSample[q] = std::ceil (partOnset[q] * (double) fs - 1.0e-9);
     }
-    // The fitted amplitudes are referenced to the anchor's common onset frame; the sound starts at the
-    // earliest part's onset, rounded up to the sample grid (as the reference renderer does). The voice
-    // places that onset on the contact's first sample (after the hammer jitter). The strings play both
-    // parts' sum from there; the later part's share is masked until its own onset (renderMask()).
+    // The fitted amplitudes are referenced to the anchor's common onset frame. The sound starts at the instant p
+    // between the parts' onsets that the crossfade names (B20 round 3: (1 - t) o_0 + t o_1, the dominant part's
+    // onset; one part: its onset), rounded up to the sample grid (as the reference renderer does), and the voice
+    // places it on the contact's first sample (after the hammer jitter). The strings play both parts' sum from
+    // there - the earlier part advanced to p, its first milliseconds unplayed - and the later part's share is
+    // masked until its own onset (renderMask()).
     const int early = xf.count == 2 && partSample[1] < partSample[0] ? 1 : 0, late = 1 - early;
-    const double onsetSamples = partSample[early];
+    const double pivot = xf.count == 2 ? (1.0 - xf.position) * partOnset[0] + xf.position * partOnset[1] : partOnset[0];
+    const double onsetSamples = std::ceil (pivot * (double) fs - 1.0e-9);
     const double tOn = onsetSamples / (double) fs;
-    // A transposed key resamples both parts about one pivot, the earliest part's onset p (so that they stay
-    // coherent): a part's strings start at p + (o - p) / 2^(d/12).
-    const double pivot = partOnset[early];
+    // A transposed key resamples both parts about that one pivot p (so that they stay coherent): a part's strings
+    // start at p + (o - p) / 2^(d/12).
     const double lateSample = std::ceil ((pivot + (partOnset[late] - pivot) / tr) * (double) fs - 1.0e-9);
     const bool masked = xf.count == 2 && lateSample > onsetSamples && stepAt >= 0;
 
@@ -562,7 +564,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
             bodyStrike.partWeight[q][k] = xf.weight[q][k];
         bodyStrike.partOnset[q] = partOnset[q];
     }
-    bodyStrike.onsetSeconds = partOnset[early];
+    bodyStrike.onsetSeconds = pivot;
     bodyStrike.onsetSample = onsetSamples;
     bodyStrike.delaySamples = std::max (stepAt, 0);
     bodyStrike.transpose = tr;

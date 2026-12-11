@@ -716,6 +716,48 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
 - Director decisions asked: the strict test's render (dryParams' unison 0, or the recorded unison) and whether
   a third attempt (coherent band energies) is wanted; the null test's peak ceiling at layer centres (the V1 margin
   of +1.0 dB for the fit's overshoot, or a refit); V1's drop rule where the recordings themselves fall (C4).
+- [builder B20, round 3] Rule: each band's weight from coherent energies, measured as the strict test measures
+  band power. Per anchor, layer pair and band, the Gram [Gaa, Gbb, Gab] of the two parts' band signals over a Hann
+  window of 0.5 s, both channels: every string, class G (no floor) and strike mode by its frequency in the anchor's
+  frame, cross terms included, closed-form kernel (Tools/hybrid/resynth/xfade.py), from the lower layer's onset
+  (window 0) and the upper's (1). Stored in a new blob section XFAD (i16 Gaa / Gbb in 0.01 dB, i16 rho; 30 x 15 x 2
+  x 27 records, 145,816 bytes; computing them at load would take over a second). At the position a between the
+  centres the Grams are interpolated at t = a^2 / ((1 - a)^2 + a^2), and w_b is the point at the fraction a of the
+  length of the path (10 log10 P(w), kappa w), P(w) = (1 - w)^2 Gaa + w^2 Gbb + 2 w (1 - w) Gab, 64 steps,
+  kappa = 0.5 dB x the centres' distance (PianoModel::crossfadeArcWeight, model.xf_arc_weight). The sound starts at
+  the pivot (1 - t) o_j + t o_j+1 (the earlier part advanced to it, the later one held until its own onset;
+  transposed keys resample about it), and no strike mode starts before the strike's first sample. kappa 0: 60 / 96 /
+  105 failed by 0.01-0.5 dB (a band whose layers cancel moved in one step); 0.25: 96 by 0.19; 1.0: 60 by 0.02. A
+  second axis u(w) = log(1 + (r - 1) w) / log r instead of w (log-linear for an in-phase band) passed too but left
+  A1 1587 Hz at its limit (1.59 / 1.59) and raised C#4 / C6's largest level step: not kept. Pipeline: xfade.py
+  --model-dir M --jobs 2, then blob.py splice --sections XFAD (only XFAD replaced; every other
+  section byte-identical, checked). Blob 3,174,255 bytes (3.03 MB). Load is faster (no energies derived at load).
+- Strict test in the suite at the default unison 1.2 ct (decision 1) and the default stereo width 0.7 (as
+  recorded: I's side x W / 0.7; my reading of decision 1, "the sound the player hears"): 0 failures on 21, 33, 60,
+  96, 104, 105. Worst band step against its limit: A0 1.37 / 1.68 (39 Hz), A1 1.47 / 1.59 (1587 Hz), C4 1.43 / 1.50
+  (315 Hz), C7 1.75 / 1.83 (50 Hz), G#7 1.31 / 1.56, A7 1.31 / 1.50; worst level step 0.40 / 0.49 / 0.54 / 0.87 /
+  1.06 / 1.16 dB (all under max(1, forced + 0.5)); every decrease inside a falling segment and within its fall;
+  below layer 1 within 0.00 dB of the SFZ gain; centres 0.000 dB, null -67.2 dB. At width 0 (dryParams') four band
+  steps still fail: C4 397 Hz 1.59 / 1.50, C7 50 Hz 2.15 / 1.92, G#7 31 / 39 Hz 1.53 / 1.50 and 1.70 / 1.66 (the
+  Grams are the stereo sound's; the mono sum's cross terms differ).
+- Checks (after the rule; logs in the B20 scratch r3/): tests 1971 checks, 0 failures; V1 (decision 3: a drop only
+  where the recordings fall, within their fall + 0.1 dB) 32 of 34 keys pass, C4 now passes, F#7 / C8 fail only at
+  layer 1 (-2.55 / -3.08 dB, moved to B21), between centres worst 0.82 dB (F#6; was 1.10, A7), peaks <= +0.9 dB
+  (F#2), the Python reference the same; null_test PASS (decision 2: +1.0 dB at layer centres; 70 Piano I cases,
+  worst window -42.5 dB; Piano II against build-baseline -123.6 to -127.6 dB); gate 1.71 / 1.90 / 0.57 / 0.2
+  (unchanged); B12 off-anchor partials 0.32-0.86 dB; R1 2.75, R2 2.93, R3 2.87 / 4.36 (unchanged); Piano II
+  bit-identical to 8a2e991 (9 keys x 4 velocities x resonance 0 / 0.5, and the release / pedal passage); k1v 0.67 /
+  0.69 dB; audit PASS; blob.py verify: XFAD's 24,300 records exact, GLOB / STRK within spec (its RELS check fails as on
+  round 2's blob: model_final/release/ is B11's, not B18's); demos bit-identical across two runs; --calibrate 0
+  within 0.10 dB of 8a2e991 at every sampled key; CPU on the 64-voice benchmark, back to back (8a2e991 / B20):
+  7.71 / 7.55, 7.74 / 7.63, 8.84 / 7.70 s.
+- The director's 12-key scan (0.5 s RMS per velocity), largest level step per key against round 2: lower on 61, 90,
+  96, 104, 105, 106, 108 (G#7 1.27 -> 1.15, A7 1.32 -> 1.22, A#7 1.22 -> 1.13, C8 1.55 -> 1.20 dB); higher by
+  0.001-0.020 dB on 21, 22, 33, 60, 84 (A0 0.375 -> 0.394 at V15, A1 0.476 -> 0.486, C4 0.517 -> 0.525, C6 0.759 ->
+  0.760). The cause: kappa's w term gives a band whose crossfade is concave in w (an in-phase pair) larger steps at
+  the start of a segment (A0 14 -> 30: 0.394 falling to 0.296 dB per step, the Grams predict 0.406 -> 0.304). A level
+  correction from the Grams cannot fix it: their level steps differ from the rendered ones by up to 0.12 dB (C6).
+  Open for the director.
 
 **B18 Release string resonance (harm\*).** Opus. Depends: B11. [director, 2026-12-10]
 - The SFZ's release protocol is the reference. At note-off the note sample fades with ampeg_release

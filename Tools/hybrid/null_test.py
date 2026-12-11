@@ -20,7 +20,9 @@ Null tests of the engine's Piano I (plan items B8 and B9), the scripted final au
             B19: also every window after the onset - 0-50 ms (where K lives), 50-300 ms, 0.3-1 s and 1 s to the end -
             must null to <= -40 dB on its own (a whole-render figure hides a loud window beside a long quiet
             tail), and the engine's peak (recording units) must stay under the recordings' ceiling: the loudest
-            recorded layer's peak of the key's anchor. B20: a window whose reference is under WINDOW_FLOOR_DBFS in
+            recorded layer's peak of the key's anchor (B20 round 3: at a layer centre + CENTRE_PEAK_MARGIN_DB, V1's
+            margin; the centres play the fitted layers, whose attack can top the loudest recording's peak). B20: a
+            window whose reference is under WINDOW_FLOOR_DBFS in
             the engine's file (its RMS x Piano I's gain x the master's) is scored against that floor: there the
             residual is the 24-bit file's and the float states' own noise (A7 at V 14 is under -100 dBFS after 1 s),
             not the model's. The default velocities are layer centres and the midpoints
@@ -56,6 +58,7 @@ NAMES = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5, "F#": 6, "G": 7, "G#"
 
 
 BARE_PREROLL = 0.010   # s: PetrichorRender --note writes this much silence before the note (Tools/RenderDemo.cpp)
+CENTRE_PEAK_MARGIN_DB = 1.0   # the peak ceiling's margin at a layer centre (check_velocity.py's PEAK_MARGIN_DB)
 
 
 def note_key(name):
@@ -196,6 +199,8 @@ def main():
                 db, lag, att, wins = residual_db(e[pre:] / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)), on,
                                                  10 ** (WINDOW_FLOOR_DBFS / 20) / gain)
                 peak, ceil = float(np.abs(e[pre:] / gain).max()), ceiling(key)
+                if vel in set(int(c) for c in mdl.CENTRES):
+                    ceil *= 10 ** (CENTRE_PEAK_MARGIN_DB / 20)
                 worst = max(worst, db, max(wins))
                 good = db <= -40.0 and max(wins) <= -40.0 and peak <= ceil
                 ok &= good
