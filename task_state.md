@@ -382,8 +382,8 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   -1.0 -> -11.6; C8 L1 794 Hz +11.1 -> +17.2; A7 L15 5.3-6.7 kHz +2.4 -> -2.5; D#7 L14 3.2 kHz -7.3 -> -10.5:
   confirmed. Stopped at the cap; no plan fallback covers it. Merged as a net gain, no change to the sound:
   check_decay.py (D1, base 1822 / 1895), scan_band_regression.py, check_crossfade_late.py, null_test.py's alignment
-  fix (its run on the base: pending). Parked, not merged: the model changes and crossfade v2 (5682f37 on the worktree branch). Taken
-  to the user: close B21 or more rounds.
+  fix (on the base: PASS, worst -43.7 dB). Parked, not merged: the model changes and crossfade v2 (5682f37 on the
+  worktree branch). Taken to the user: close B21 or more rounds.
 
 ## Next action
 - The user decides B21 (close it, or more rounds that bisect rounds 1-2's model changes under the band scan), then B13
