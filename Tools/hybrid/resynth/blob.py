@@ -4,7 +4,8 @@ Writes the engine blob Source/DSP/Data/piano_model.bin from a model directory (p
     python3 Tools/hybrid/resynth/blob.py write [--model-dir build-analysis/model] [--out Source/DSP/Data/piano_model.bin]
     python3 Tools/hybrid/resynth/blob.py dump  [--blob ...] [--keys A0 C4 D#5] [--text]    # decoded tables
     python3 Tools/hybrid/resynth/blob.py verify [--model-dir ...] [--blob ...]             # blob vs the npz (quantisation)
-    python3 Tools/hybrid/resynth/blob.py splice [--blob in.bin] [--model-dir M] [--out out.bin]  # new RELS/PEDL, rest kept
+    python3 Tools/hybrid/resynth/blob.py splice [--blob in.bin] [--model-dir M] [--out out.bin] [--sections XFAD ...]
+                                                                       # new RELS/PEDL/HARM/XFAD (default: all four)
 
 THE FORMAT (blob version 2; this docstring is the single reference, Source/DSP/PianoModel.cpp mirrors it).
 Little endian, no padding, no alignment. Sample-rate independent: poles are in Hz and 1/s.
@@ -96,6 +97,17 @@ HARM       the release string resonance (B18; resynth/harm.py, <model-dir>/relea
              local modes, per table in order (18 bytes, RELS's form)
            A table's sound is RELS's x_ch(t) from the release; its level the SFZ's for the region: 10^(volume / 20) x
            (1 - vt (1 - (v / 127)^2)) / (1 - vt_note (1 - (v / 127)^2)) x 10^(-rt_decay x note age / 20).
+XFAD       the crossfade's band Grams (B20 round 3; resynth/xfade.py, <model-dir>/xfade/xfade.npz); u32 anchors A (0:
+           empty), and if A > 0 (the KEYS anchors): u8 pairs (15), u8 windows (2), u8 bands (27, the crossfade bands
+           of model.xf_band), u8 0, f32 window seconds (0.5), f32 band 0's lower edge (Hz, 31.25), then per anchor in
+           KEYS order, per pair j (layers j and j + 1, 0-based), per window (0: from layer j's onset, 1: from layer
+           j + 1's), per band (6 bytes): i16 Gaa, i16 Gbb (10 log10 of the layer's power in the band over the window,
+           in 0.01 dB; -32768: no atoms in the band), i16 Gab / sqrt(Gaa Gbb) in units of 1 / 32767
+           The powers (recording units^2 x s) are the band's coherent ones, as the strict velocity test measures
+           band power: both channels, a Hann window of the given length from the window's start, every string, class
+           G (but noise floor) and strike mode of the layer whose frequency lies in the band, cross terms included
+           (xfade.py's docstring has the closed form). The renderers solve the crossfade's weights from them
+           (model.KeyModel.crossfade). Parameters of the model, not of a recording: about 160 bytes per anchor x layer.
 META       u32 length + credit string (UTF-8), then u32 anchors, per anchor in KEYS order:
            u8 key, 3 pad, f32 L/R correlation (layer 10 amplitudes, 0..1), f32 source seconds (the recording length
            the analysis used, so audit_blob can compare parameters to samples)
@@ -138,7 +150,7 @@ SILENT_FLOOR_DB = -150.0
 CREDIT = "Salamander Grand Piano V3 by Alexander Holm, CC BY 3.0"
 KEY_RECORD = 80
 MODE_RECORD = 10 + LAYERS * 2 * 4        # 138
-TAGS = ("HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "HARM", "META")
+TAGS = ("HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "HARM", "XFAD", "META")
 
 
 def section(tag, payload):
@@ -203,8 +215,70 @@ def build(model_dir):
         section("HEAD", head), section("KEYS", b"".join(kb)), section("STRG", b"".join(sb)),
         section("GLOB", build_glob(m, keys)), section("STRK", build_strk(m, keys)),
         section("RELS", build_rels(model_dir, m)), section("PEDL", build_pedl(model_dir)),
-        section("HARM", build_harm(model_dir, m)), section("META", meta)])
+        section("HARM", build_harm(model_dir, m)), section("XFAD", build_xfad(model_dir, keys, m)),
+        section("META", meta)])
     return MAGIC + struct.pack("<I", 8 + len(body)) + body
+
+
+# --- the crossfade's band Grams (B20 round 3) ------------------------------------------------------------------------
+XFAD_HEADER = 16
+XFAD_RECORD = 6
+
+
+def build_xfad(model_dir, keys, m=None):
+    """XFAD from <model_dir>/xfade/xfade.npz for the anchors `keys` (in KEYS order); every anchor's table must have
+    been made from the anchor as it is in the model directory (its inputs digest), else run resynth/xfade.py."""
+    import numpy as np
+    sys.path.insert(0, os.path.dirname(HERE))
+    from resynth import model as rmodel
+    from resynth import xfade
+    path = xfade.table_path(model_dir)
+    assert os.path.exists(path), f"no {path}: run Tools/hybrid/resynth/xfade.py --model-dir {model_dir}"
+    z = np.load(path, allow_pickle=False)
+    assert [int(k) for k in z["keys"]] == [int(k) for k in keys], f"{path}: other anchors than the blob's"
+    if m is None:
+        m = rmodel.Model.load(model_dir)
+    for i, k in enumerate(keys):
+        assert str(z["inputs"][i]) == xfade.inputs_digest(m.keys[int(k)], m.global_modes), \
+            f"{path}: key {k}'s table was made from another fit (rerun resynth/xfade.py)"
+    gram = np.asarray(z["gram"], "<i2")
+    assert gram.shape == (len(keys), xfade.PAIRS, xfade.WINDOWS, rmodel.XF_BANDS, 3), gram.shape
+    head = struct.pack("<IBBBBff", len(keys), xfade.PAIRS, xfade.WINDOWS, rmodel.XF_BANDS, 0, float(xfade.L),
+                       float(rmodel.XF_BAND_LOW))
+    return head + gram.tobytes()
+
+
+def decode_xfad(payload):
+    """{anchors, pairs, windows, bands, seconds, band_low, gram: flat list of (i16, i16, i16)}; raises ValueError
+    unless the payload is exactly its records."""
+    count = struct.unpack_from("<I", payload, 0)[0]
+    if count == 0:
+        if len(payload) != 4:
+            raise ValueError("XFAD: empty table with a payload")
+        return dict(anchors=0, gram=[])
+    _c, pairs, windows, bands, _z, seconds, low = struct.unpack_from("<IBBBBff", payload, 0)
+    n = count * pairs * windows * bands
+    if len(payload) != XFAD_HEADER + n * XFAD_RECORD:
+        raise ValueError(f"XFAD: {len(payload)} bytes, its records account for {XFAD_HEADER + n * XFAD_RECORD}")
+    vals = struct.unpack_from(f"<{3 * n}h", payload, XFAD_HEADER)
+    return dict(anchors=count, pairs=pairs, windows=windows, bands=bands, seconds=seconds, band_low=low,
+                gram=[vals[3 * i:3 * i + 3] for i in range(n)])
+
+
+def verify_xfad(data, model_dir):
+    """Number of records of XFAD equal to <model_dir>/xfade/xfade.npz (exact: both are the quantised table)."""
+    import numpy as np
+    sys.path.insert(0, os.path.dirname(HERE))
+    from resynth import xfade
+    sec = parse(data)
+    if "XFAD" not in sec:
+        return 0
+    d = decode_xfad(sec["XFAD"])
+    z = np.load(xfade.table_path(model_dir), allow_pickle=False)
+    ref = np.asarray(z["gram"], np.int64).reshape(-1, 3)
+    got = np.asarray(d["gram"], np.int64).reshape(-1, 3)
+    assert got.shape == ref.shape and np.array_equal(got, ref), "XFAD differs from the model directory's table"
+    return len(got)
 
 
 # --- class R (B11): the release and the pedal ----------------------------------------------------------------------
@@ -908,9 +982,10 @@ def cmd_verify(a):
     worst_db, worst_deg = max(worst_db, rw[0]), max(worst_deg, rw[1])
     hw = verify_harm(open(a.blob, "rb").read(), a.model_dir)
     worst_db, worst_deg = max(worst_db, hw[0]), max(worst_deg, hw[1])
+    xw = verify_xfad(open(a.blob, "rb").read(), a.model_dir)
     print(f"verify: {len(d['anchors'])} anchors, worst magnitude error {worst_db:.5f} dB, phase {worst_deg:.5f} deg, "
           f"frequency/decay relative {worst_rel:.2e} (GLOB: {gw[3]} poles, STRK: {kw[3]} modes, delays exact; "
-          f"RELS + PEDL: {rw[2]} atoms and modes, HARM: {hw[2]})")
+          f"RELS + PEDL: {rw[2]} atoms and modes, HARM: {hw[2]}, XFAD: {xw} band records exact)")
     if worst_db > 0.0051 or worst_deg > 0.0052 or worst_rel > 1e-6:
         sys.exit("verify: quantisation error above spec")
 
@@ -960,8 +1035,9 @@ def cmd_write(a):
 
 
 def cmd_splice(a):
-    """Replace RELS, PEDL and HARM of an existing blob with the ones built from a model directory's release/ (the S/G/K
-    sections and their counts are kept byte for byte; the atoms are checked against the blob's own GLOB poles)."""
+    """Replace RELS, PEDL and HARM of an existing blob with the ones built from a model directory's release/, and XFAD
+    with its xfade/ table (the S/G/K sections and their counts are kept byte for byte; the atoms are checked against
+    the blob's own GLOB poles, the Grams against the anchors' digests, which must be the blob's anchors)."""
     import numpy as np
     data = open(a.blob, "rb").read()
     sec = parse(data)
@@ -974,10 +1050,17 @@ def cmd_splice(a):
         at = 12 + 4 * (nb + 1)
         vals = [struct.unpack_from("<ff", sec["GLOB"], at + 10 * i) for i in range(P)]
         poles = (np.array([v[0] for v in vals], float), np.array([v[1] for v in vals], float))
-    sec["RELS"] = build_rels(a.model_dir, glob_poles=poles)
-    sec["PEDL"] = build_pedl(a.model_dir)
-    sec["HARM"] = build_harm(a.model_dir, glob_poles=poles)
-    for t in ("RELS", "PEDL", "HARM"):
+    want = set(a.sections)
+    if "RELS" in want:
+        sec["RELS"] = build_rels(a.model_dir, glob_poles=poles)
+    if "PEDL" in want:
+        sec["PEDL"] = build_pedl(a.model_dir)
+    if "HARM" in want:
+        sec["HARM"] = build_harm(a.model_dir, glob_poles=poles)
+    if "XFAD" in want:
+        keys = [sec["KEYS"][4 + KEY_RECORD * i] for i in range(anchors)]
+        sec["XFAD"] = build_xfad(a.model_dir, keys)
+    for t in [t for t in ("RELS", "PEDL", "HARM", "XFAD") if t in sec]:
         if t not in order:
             order.insert(order.index("META") if "META" in order else len(order), t)
     body = b"".join(section(t, sec[t]) for t in order)
@@ -1008,6 +1091,8 @@ def main():
     sp.add_argument("--blob", default=DEFAULT_BLOB)
     sp.add_argument("--model-dir", default=DEFAULT_MODEL)
     sp.add_argument("--out", default=DEFAULT_BLOB)
+    sp.add_argument("--sections", nargs="+", default=["RELS", "PEDL", "HARM", "XFAD"],
+                    choices=["RELS", "PEDL", "HARM", "XFAD"], help="the sections to replace (the rest is kept byte for byte)")
     sp.set_defaults(fn=cmd_splice)
     a = p.parse_args()
     a.fn(a)

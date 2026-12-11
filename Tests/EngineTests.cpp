@@ -280,7 +280,7 @@ struct ModelNote
     std::vector<double> freq, decay;
     std::vector<std::complex<double>> left, right;
     std::vector<int> partial;
-    double onsetSeconds = 0.0;   // the first sample's model time (the earliest part's onset, rounded up to the sample grid)
+    double onsetSeconds = 0.0;   // the first sample's model time (the crossfade's pivot, rounded up to the sample grid)
     int parts = 1;
     std::vector<std::complex<double>> partLeft[2], partRight[2];
     double partOnset[2] {};      // each part's first sample's model time
@@ -312,18 +312,16 @@ ModelNote modelNote (int key, double midiVelocity, double a4 = 440.0)
     const double tr = std::pow (2.0, d / 12.0);
     const auto xf = pm.crossfade (a, (float) midiVelocity);
     m.parts = xf.count;
-    // a transposed key: both parts resampled about one pivot, the earliest part's onset p; a part's strings
-    // start at p + (o - p) / r
-    double pivot = 1.0e9;
+    // the sound starts at the crossfade's pivot p, (1 - t) o_0 + t o_1 between the parts' onsets (one part: its
+    // onset); a transposed key: both parts resampled about p, a part's strings start at p + (o - p) / r, and a part
+    // that started before p plays from there (advanced)
+    double onset[2] {};
     for (int q = 0; q < xf.count; ++q)
-        pivot = std::min (pivot, (double) pm.onsetAt (a, pm.layerBlend (xf.velocity[q])));
-    m.onsetSeconds = 1.0e9;
+        onset[q] = (double) pm.onsetAt (a, pm.layerBlend (xf.velocity[q]));
+    const double pivot = xf.count == 2 ? (1.0 - xf.position) * onset[0] + xf.position * onset[1] : onset[0];
+    m.onsetSeconds = std::ceil (pivot * kFs - 1.0e-9) / kFs;
     for (int q = 0; q < xf.count; ++q)
-    {
-        const double o = (double) pm.onsetAt (a, pm.layerBlend (xf.velocity[q]));
-        m.partOnset[q] = std::ceil ((pivot + (o - pivot) / tr) * kFs - 1.0e-9) / kFs;
-        m.onsetSeconds = std::min (m.onsetSeconds, m.partOnset[q]);
-    }
+        m.partOnset[q] = std::max (m.onsetSeconds, std::ceil ((pivot + (onset[q] - pivot) / tr) * kFs - 1.0e-9) / kFs);
     for (int i = 0; i < pm.modeCount (a); ++i)
     {
         const double f = (double) pm.ratio (a, i) * (double) pm.f1 (a) * tr * a4 / 440.0;
@@ -802,15 +800,15 @@ BodyStrike bodyStrikeFor (int a, float velocity, int delaySamples = 0, int semit
     s.velocity = velocity;
     const auto xf = pm.crossfade (a, velocity);
     s.parts = xf.count;
-    s.onsetSeconds = 1.0e9;
     for (int q = 0; q < xf.count; ++q)
     {
         s.partVelocity[q] = xf.velocity[q];
         for (int k = 0; k < PianoModel::kCrossfadeBands; ++k)
             s.partWeight[q][k] = xf.weight[q][k];
         s.partOnset[q] = (double) pm.onsetAt (a, pm.layerBlend (xf.velocity[q]));
-        s.onsetSeconds = std::min (s.onsetSeconds, s.partOnset[q]);
     }
+    // the sound's first instant: the crossfade's pivot between the parts' onsets
+    s.onsetSeconds = xf.count == 2 ? (1.0 - xf.position) * s.partOnset[0] + xf.position * s.partOnset[1] : s.partOnset[0];
     s.onsetSample = std::ceil (s.onsetSeconds * kFs - 1.0e-9);
     s.delaySamples = delaySamples;
     s.transpose = std::pow (2.0, semitones / 12.0);
@@ -842,9 +840,11 @@ void renderBody (PianoBody& body, const std::vector<BodyStrike>& strikes, size_t
 
 /** Double-precision synthesis of one strike's classes G and K by the reference renderer's rule: model time
     T = (onsetSample + n - delay) / fs at output sample n; per part of the crossfade (x its weight) G is
-    sum Re(A e^(lambda T)) from the part's first sample; strike mode i is Re(A e^(lambda (T - t_i))) from
-    ceil(t_i fs), t_i = onset_part - pre + delay_i (transposed: frequency and decay x r, start
-    p + (t_i - p) / r about the pivot p = onsetSeconds, but for the class G companions). */
+    sum Re(A e^(lambda T)) from the part's first sample (not before the strike's: an earlier part is advanced);
+    strike mode i is Re(A e^(lambda (T - t_i))) from ceil(t_i fs) (not before the strike's first sample either),
+    t_i = onset_part - pre + delay_i (transposed:
+    frequency and decay x r, start p + (t_i - p) / r about the pivot p = onsetSeconds, but for the class G
+    companions). */
 void bodyReference (const BodyStrike& s, size_t length, bool global, bool strike, std::vector<double>& l, std::vector<double>& r)
 {
     const auto& pm = PianoModel::instance();
@@ -886,7 +886,7 @@ void bodyReference (const BodyStrike& s, size_t length, bool global, bool strike
                         amp[ch] = std::polar (std::exp ((double) lm) * weight, (double) ph);
                 }
                 add (amp[0], amp[1], pm.bodyDecay (p), pm.bodyFreq (p),
-                     (long) (partSample - s.onsetSample) + s.delaySamples, 0.0);
+                     (long) std::max (partSample - s.onsetSample, 0.0) + s.delaySamples, 0.0);
             }
         }
         if (strike)
@@ -904,7 +904,7 @@ void bodyReference (const BodyStrike& s, size_t length, bool global, bool strike
                                                     - s.onsetSeconds) / tr;
                 const double ki = std::ceil (ti * kFs - 1.0e-9);
                 add (std::complex<double> (al.real(), al.imag()) * weight, std::complex<double> (ar.real(), ar.imag()) * weight,
-                     pm.strikeDecay (a, i) * tr, f, (long) (ki - s.onsetSample) + s.delaySamples, ti);
+                     pm.strikeDecay (a, i) * tr, f, (long) std::max (ki - s.onsetSample, 0.0) + s.delaySamples, ti);
             }
         }
     }
@@ -1152,6 +1152,244 @@ void testPianoBody()
         engineRender (1.0f, true, 60, 100, 0.3, l1, r1, &e2);
         CHECK (e2.getBody().isIdle(), "Piano II leaves the body idle");
     }
+}
+
+/** Velocity continuity (plans B12, B19, B20): Piano I plays between its sixteen recorded layers by crossfading the
+    two neighbouring layers (B20, PianoModel::crossfade), so level and timbre must move smoothly with the MIDI
+    velocity, and the sound at a layer's own velocity must be that layer's model. Rendered as the player hears it:
+    no weather, no sympathetic strings, the default (recorded) unison. The limits are relative to what the
+    recordings themselves force: per key, a step between two layer centres may move the level by its centres'
+    difference spread over the velocities between them (+ 0.5 dB), never less than 1.0 dB, and each third-octave band
+    likewise (never less than 1.5 dB); the level may fall only where the centres themselves fall (the recordings do:
+    C4 0.15 / 0.40 dB at layers 14-16). Below layer 1 the level follows the Salamander SFZ's velocity gain
+    (amp_veltrack 73 %) re layer 1's centre. Keys: B12's three, A1 and A7 (B19's soft-layer blow-ups) and G#7 (B20: a
+    transposed anchor). */
+void testPianoVelocityContinuity()
+{
+    std::printf ("Piano I: velocity continuity across the recorded layers\n");
+    const auto& pm = PianoModel::instance();
+    CHECK (pm.isValid(), "model loaded");
+    if (! pm.isValid())
+        return;
+
+    // Third-octave band powers (dB) and the total level (dB) of the first 0.5 s of the engine's two channels.
+    constexpr size_t kLen = 24000, kFft = 32768;
+    struct Analysis { double levelDb = -200.0; std::vector<double> bandDb; };
+    auto analyse = [&] (int key, int velocity) {
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        EngineParams p = dryParams();
+        p.character = 0.0f;
+        p.resonance = 0.0f;
+        p.unisonCents = EngineParams{}.unisonCents;   // the default (recorded) unison and stereo width: the sound
+        p.stereoWidth = EngineParams{}.stereoWidth;   // the player hears
+        e.setParams (p);
+        std::vector<float> l, r;
+        render (e, 0.5, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, velocity); });
+        Analysis a;
+        double en = 0.0;
+        for (size_t t = 0; t < kLen; ++t) en += (double) l[t] * l[t] + (double) r[t] * r[t];
+        a.levelDb = 10.0 * std::log10 (en + 1.0e-30);
+        std::vector<double> power (kFft / 2, 0.0);
+        for (const auto* ch : { &l, &r })
+        {
+            std::vector<std::complex<double>> x (kFft);
+            for (size_t t = 0; t < kLen; ++t)
+                x[t] = (double) (*ch)[t] * (0.5 - 0.5 * std::cos (2.0 * M_PI * ((double) t + 0.5) / (double) kLen));
+            fft (x);
+            for (size_t k = 0; k < kFft / 2; ++k) power[k] += std::norm (x[k]);
+        }
+        for (int b = 0;; ++b)
+        {
+            const double lo = 31.25 * std::pow (2.0, b / 3.0), hi = 31.25 * std::pow (2.0, (b + 1) / 3.0);
+            if (hi > 16500.0) break;
+            double sum = 0.0;
+            for (size_t k = (size_t) std::ceil (lo * (double) kFft / kFs); k < (size_t) std::ceil (hi * (double) kFft / kFs) && k < power.size(); ++k)
+                sum += power[k];
+            a.bandDb.push_back (10.0 * std::log10 (sum + 1.0e-30));
+        }
+        return a;
+    };
+    // The Salamander SFZ's velocity gain (linear amplitude), amp_veltrack 73 %: 1 + 0.73 ((v / 127)^2 - 1).
+    auto sfzDb = [] (double v) { return 20.0 * std::log10 (1.0 + 0.73 * ((v / 127.0) * (v / 127.0) - 1.0)); };
+
+    int centre[PianoModel::kLayers];
+    for (int l = 0; l < PianoModel::kLayers; ++l)
+        centre[l] = pm.layerCentre (l);
+    // the segment of velocity v (the step v - 1 -> v): -1 below layer 1, kLayers - 1 above the last, else L with
+    // centre[L] < v <= centre[L + 1]
+    auto segmentOf = [&] (int v) {
+        if (v <= centre[0]) return -1;
+        for (int l = 0; l + 1 < PianoModel::kLayers; ++l)
+            if (v <= centre[l + 1]) return l;
+        return PianoModel::kLayers - 1;
+    };
+
+    // A1 and A7 (the soft-layer blow-ups of B19) beside B12's three, and G#7 (B20: A7 transposed down).
+    const int keys[6] = { 21, 33, 60, 96, 104, 105 };
+    for (int key : keys)
+    {
+        std::vector<Analysis> an (128);
+        for (int v = 1; v <= 127; ++v)
+            an[(size_t) v] = analyse (key, v);
+        const size_t nb = an[1].bandDb.size();
+
+        // forced band step per segment and band: the centres' difference over the velocity steps between them
+        std::vector<std::vector<double>> forced (PianoModel::kLayers, std::vector<double> (nb, 0.0));
+        for (int l = 0; l + 1 < PianoModel::kLayers; ++l)
+            for (size_t i = 0; i < nb; ++i)
+                forced[(size_t) l][i] = std::abs (an[(size_t) centre[l + 1]].bandDb[i] - an[(size_t) centre[l]].bandDb[i])
+                                      / (double) (centre[l + 1] - centre[l]);
+        // and the level's (B20)
+        std::vector<double> forcedLevel (PianoModel::kLayers, 0.0);
+        for (int l = 0; l + 1 < PianoModel::kLayers; ++l)
+            forcedLevel[(size_t) l] = std::abs (an[(size_t) centre[l + 1]].levelDb - an[(size_t) centre[l]].levelDb)
+                                    / (double) (centre[l + 1] - centre[l]);
+
+        double worstLevel = 0.0, worstLevelExcess = -1.0e9, worstLevelForced = 0.0;
+        double worstBandExcess = -1.0e9, worstBand = 0.0, worstBandForced = 0.0;
+        int worstLevelV = 0, worstBandV = 0, worstBandIndex = 0, badLevels = 0, badBands = 0, badDecreases = 0, decreases = 0, printed = 0;
+        std::vector<double> fall (PianoModel::kLayers + 1, 0.0);      // summed decreases per segment (index L + 1)
+        for (int v = 2; v <= 127; ++v)
+        {
+            const auto& a = an[(size_t) v - 1];
+            const auto& b = an[(size_t) v];
+            const int seg = segmentOf (v);
+            const double dl = b.levelDb - a.levelDb;
+            {
+                const double f = seg >= 0 && seg + 1 < PianoModel::kLayers ? forcedLevel[(size_t) seg] : 0.0;
+                const double limit = std::max (1.0, f + 0.5);
+                if (std::abs (dl) - limit > worstLevelExcess)
+                {
+                    worstLevelExcess = std::abs (dl) - limit;
+                    worstLevel = std::abs (dl);
+                    worstLevelForced = f;
+                    worstLevelV = v;
+                }
+                if (std::abs (dl) > limit)
+                {
+                    ++badLevels;
+                    if (printed++ < 8)
+                        std::printf ("    key %d V %d -> %d: level step %.2f dB vs forced %.2f (limit %.2f)\n", key, v - 1, v,
+                                     std::abs (dl), f, limit);
+                }
+            }
+
+            // bands within 50 dB of the loudest band (as the recording comparison counts them)
+            const double top = std::max (*std::max_element (a.bandDb.begin(), a.bandDb.end()), *std::max_element (b.bandDb.begin(), b.bandDb.end()));
+            for (size_t i = 0; i < nb; ++i)
+            {
+                if (! (a.bandDb[i] > top - 50.0 && b.bandDb[i] > top - 50.0))
+                    continue;
+                const double step = std::abs (b.bandDb[i] - a.bandDb[i]);
+                const double f = seg >= 0 && seg + 1 < PianoModel::kLayers ? forced[(size_t) seg][i] : 0.0;
+                const double limit = std::max (1.5, f + 0.5);
+                if (step - limit > worstBandExcess)
+                {
+                    worstBandExcess = step - limit;
+                    worstBand = step;
+                    worstBandForced = f;
+                    worstBandV = v;
+                    worstBandIndex = (int) i;
+                }
+                if (step > limit)
+                {
+                    ++badBands;
+                    if (printed++ < 8)
+                        std::printf ("    key %d V %d -> %d, band %.0f Hz: %.2f dB vs forced %.2f (limit %.2f)\n", key, v - 1, v,
+                                     31.25 * std::pow (2.0, (double) i / 3.0), step, f, limit);
+                }
+            }
+
+            // direction: a decrease only inside a segment whose centres fall, and within that fall
+            if (dl < 0.0)
+            {
+                ++decreases;
+                const bool falls = seg >= 0 && seg + 1 < PianoModel::kLayers
+                                && an[(size_t) centre[seg + 1]].levelDb < an[(size_t) centre[seg]].levelDb;
+                const double centreFall = falls ? an[(size_t) centre[seg]].levelDb - an[(size_t) centre[seg + 1]].levelDb : 0.0;
+                fall[(size_t) seg + 1] += -dl;
+                if (! falls || -dl > centreFall + 0.1 || fall[(size_t) seg + 1] > centreFall + 0.1)
+                {
+                    ++badDecreases;
+                    if (printed++ < 8)
+                        std::printf ("    key %d V %d -> %d: level falls %.3f dB (segment total %.3f) vs forced %.3f (the centres' fall)\n",
+                                     key, v - 1, v, -dl, fall[(size_t) seg + 1], centreFall);
+                }
+            }
+        }
+
+        // below layer 1: the SFZ's gain re layer 1's centre, within 1 dB
+        double worstSfz = 0.0;
+        int worstSfzV = 0;
+        for (int v = 1; v < centre[0]; ++v)
+        {
+            const double want = sfzDb (v) - sfzDb (centre[0]);
+            const double got = an[(size_t) v].levelDb - an[(size_t) centre[0]].levelDb;
+            if (std::abs (got - want) > worstSfz) { worstSfz = std::abs (got - want); worstSfzV = v; }
+        }
+
+        std::printf ("  key %d: worst level step %.2f dB vs forced %.2f (V %d -> %d), %d over; worst band step %.2f dB vs forced %.2f "
+                     "(band %.0f Hz, V %d -> %d), %d over; %d decreases (%d outside a falling segment or beyond its fall); below layer 1 "
+                     "within %.2f dB of the SFZ gain (V %d)\n",
+                     key, worstLevel, worstLevelForced, worstLevelV - 1, worstLevelV, badLevels, worstBand, worstBandForced,
+                     31.25 * std::pow (2.0, worstBandIndex / 3.0), worstBandV - 1, worstBandV, badBands, decreases, badDecreases,
+                     worstSfz, worstSfzV);
+        CHECK (badLevels == 0, "key %d: level steps within max(1.0, forced + 0.5) dB (%d over; worst %f dB vs forced %f at V %d)",
+               key, badLevels, worstLevel, worstLevelForced, worstLevelV);
+        CHECK (badBands == 0, "key %d: band steps within max(1.5, forced + 0.5) dB (%d over; worst %f dB vs forced %f at V %d)",
+               key, badBands, worstBand, worstBandForced, worstBandV);
+        CHECK (badDecreases == 0, "key %d: the level falls only where the layer centres fall, and no further (%d bad decreases)", key, badDecreases);
+        CHECK (worstSfz <= 1.0, "key %d: below layer 1 the level follows the SFZ gain within 1 dB (%f dB at V %d)", key, worstSfz, worstSfzV);
+    }
+
+    // At each layer's own velocity the voice is that layer's model: the level to 0.1 dB and the waveform nulls.
+    StrikeSettings s;
+    s.crackLevel = 0.0f;
+    s.absorption = 0.0f;
+    s.multipath = 0.0f;
+    s.rumbleLevel = 0.0f;
+    const double gain = std::pow (10.0, PianoVoice::modelGainDb() / 20.0);
+    double worstCentreDb = 0.0, worstNull = -200.0;
+    for (int key : keys)
+        for (int layer = 0; layer < PianoModel::kLayers; ++layer)
+        {
+            const int velocity = pm.layerCentre (layer);
+            PianoVoice v;
+            v.prepare (kFs, 5);
+            v.strike (key, (float) velocity / 127.0f, s);
+            int jitter = 0;
+            while (jitter < v.getForceLength() && v.getForce()[jitter] <= 0.0f)
+                ++jitter;
+            std::vector<float> l ((size_t) kFs, 0.0f), r (l.size(), 0.0f);
+            WindState calm;
+            VoiceWindSettings ws;
+            for (size_t pos = 0; pos < l.size(); pos += 32)
+            {
+                v.controlTick (calm, ws, 0.0f, 32.0f / (float) kFs);
+                v.render (l.data() + pos, r.data() + pos, 32);
+            }
+            const auto m = modelNote (key, (double) velocity);
+            double err = 0.0, sig = 0.0, got = 0.0;
+            for (size_t t = 0; t < l.size(); ++t)
+            {
+                std::complex<double> yl = 0.0, yr = 0.0;
+                if (t >= (size_t) jitter)
+                    m.synth (m.onsetSeconds + (double) (t - (size_t) jitter) / kFs, yl, yr);
+                const double rl = gain * yl.real(), rr = gain * yr.real();
+                err += (l[t] - rl) * (l[t] - rl) + (r[t] - rr) * (r[t] - rr);
+                sig += rl * rl + rr * rr;
+                got += (double) l[t] * l[t] + (double) r[t] * r[t];
+            }
+            const double levelDiff = std::abs (10.0 * std::log10 (std::max (got, 1.0e-30) / std::max (sig, 1.0e-30)));
+            const double nullDb = 10.0 * std::log10 (err / std::max (sig, 1.0e-30));
+            worstCentreDb = std::max (worstCentreDb, levelDiff);
+            worstNull = std::max (worstNull, nullDb);
+            CHECK (levelDiff <= 0.1, "key %d layer %d (V %d): the render's level equals the layer model's (%f dB)", key, layer + 1, velocity, levelDiff);
+        }
+    std::printf ("  layer centres (%d keys x 16): render vs layer model, worst level difference %.3f dB, worst null %.1f dB\n",
+                 (int) (sizeof (keys) / sizeof (keys[0])), worstCentreDb, worstNull);
+    CHECK (worstNull < -40.0, "layer centres null against the layer model (%f dB)", worstNull);
 }
 
 void testStrouhalLfoRate()
@@ -2357,13 +2595,16 @@ void testPianoModelHelpers()
     CHECK (std::abs (on - 0.5f * (pm.onset (a, 7) + pm.onset (a, 8))) < 1e-9f, "onset blend");
 
     // B20, the crossfade: a centre, below layer 1 and above layer 16 play one part at the velocity itself; between
-    // two centres both layers at their centres, weights 1 - w_b and w_b per third-octave band,
-    // w_b = (r_b^a - 1) / (r_b - 1) for the layers' amplitude ratio r_b in the band, so two coherent layers sound
-    // at r_b^a there: (1 - w) + w r = r^a.
+    // two centres both layers at their centres, weights 1 - w_b and w_b per third-octave band (round 3: from the
+    // layers' coherent band powers, XFAD, along the arc of the band's power curve; the sound starts at the
+    // position t = a^2 / ((1 - a)^2 + a^2) between the parts' onsets).
     CHECK (PianoModel::crossfadeBand (31.25) == 0 && PianoModel::crossfadeBand (10.0) == 0
            && PianoModel::crossfadeBand (62.5 * 1.0001) == 3 && PianoModel::crossfadeBand (62.5 * 0.9999) == 2
            && PianoModel::crossfadeBand (1000.0) == 15 && PianoModel::crossfadeBand (20000.0) == PianoModel::kCrossfadeBands - 1,
            "crossfade bands: third octaves from 31.25 Hz");
+    CHECK (PianoModel::crossfadePosition (0.0) == 0.0 && PianoModel::crossfadePosition (1.0) == 1.0
+           && PianoModel::crossfadePosition (0.5) == 0.5 && std::abs (PianoModel::crossfadePosition (0.25) - 0.1) < 1e-15,
+           "crossfade position a^2 / ((1 - a)^2 + a^2)");
     for (const float v : { 60.0f, 7.0f, 127.0f })
     {
         const auto x = pm.crossfade (a, v);
@@ -2373,38 +2614,72 @@ void testPianoModelHelpers()
         CHECK (x.count == 1 && x.velocity[0] == v && ones && x.layer[0] == pm.layerBlend (v).layer[0],
                "crossfade at V %.0f: one part", (double) v);
     }
+    CHECK (pm.hasCrossfadeGrams(), "the blob holds the crossfade's band Grams (XFAD)");
     {
         const auto x = pm.crossfade (a, 64.0f);
-        CHECK (x.count == 2 && x.layer[0] == 7 && x.layer[1] == 8 && x.velocity[0] == 60.0f && x.velocity[1] == 68.0f,
-               "crossfade at V 64: layers 8 and 9 at 60 and 68");
+        CHECK (x.count == 2 && x.layer[0] == 7 && x.layer[1] == 8 && x.velocity[0] == 60.0f && x.velocity[1] == 68.0f
+               && x.position == 0.5, "crossfade at V 64: layers 8 and 9 at 60 and 68, starting half way between their onsets");
+        // the weights: the arc weight of the Grams interpolated at t = 0.5, kappa = 0.5 dB x the centres' 8
         double worst = 0.0, worstSum = 0.0;
         for (int k = 0; k < PianoModel::kCrossfadeBands; ++k)
         {
-            const double e0 = pm.layerEnergy (a, 7, k), e1 = pm.layerEnergy (a, 8, k);
-            const double r = e0 > 0.0 && e1 > 0.0 ? std::sqrt (e1 / e0) : 1.0;
-            const double w = std::abs (r - 1.0) < 1e-4 ? 0.5 : (std::pow (r, 0.5) - 1.0) / (r - 1.0);
+            double a0, b0, c0, a1, b1, c1;
+            pm.crossfadeGram (a, 7, 0, k, a0, b0, c0);
+            pm.crossfadeGram (a, 7, 1, k, a1, b1, c1);
+            const double w = PianoModel::crossfadeArcWeight (0.5 * (a0 + a1), 0.5 * (b0 + b1), 0.5 * (c0 + c1), 0.5,
+                                                             PianoModel::kCrossfadeKappa * 8.0);
             worst = std::max (worst, std::abs ((double) x.weight[1][k] - w));
             worstSum = std::max (worstSum, std::abs ((double) x.weight[0][k] + (double) x.weight[1][k] - 1.0));
-            CHECK (std::abs ((1.0 - w) + w * r - std::sqrt (r)) < 1e-9, "the crossfade's level in band %d is r^a", k);
         }
-        CHECK (worst < 1e-6 && worstSum < 1e-6, "crossfade at V 64: w_b (r_b^a - 1) / (r_b - 1) (worst %g, sum %g)", worst, worstSum);
-        CHECK (PianoModel::crossfadeWeight (1.0, 0.3) == 0.3 && std::abs (PianoModel::crossfadeWeight (4.0, 0.5) - 1.0 / 3.0) < 1e-12,
-               "crossfade weight");
+        CHECK (worst < 1e-6 && worstSum < 1e-6, "crossfade at V 64: the bands' arc weights (worst %g, sum %g)", worst, worstSum);
     }
-    // The layer energies rise with the layers (louder is louder), every anchor; every pole has its band.
-    int falls = 0;
+    {
+        // The arc weight: a, 0 and 1 at the ends, monotone; on a coherent pair (P(w) = ((1 - w) A + w B)^2) without
+        // the w term the band moves in equal dB steps; a silent side gives a.
+        const double gaa = 1.0e-4, gbb = 4.0e-3, gab = std::sqrt (gaa * gbb);
+        double worstDb = 0.0, prev = -1.0;
+        bool monotone = true;
+        for (int i = 0; i <= 16; ++i)
+        {
+            const double pos = i / 16.0, w = PianoModel::crossfadeArcWeight (gaa, gbb, gab, pos, 0.0);
+            const double p = (1 - w) * (1 - w) * gaa + w * w * gbb + 2 * w * (1 - w) * gab;
+            worstDb = std::max (worstDb, std::abs (10 * std::log10 (p) - ((1 - pos) * 10 * std::log10 (gaa) + pos * 10 * std::log10 (gbb))));
+            const double wd = PianoModel::crossfadeArcWeight (gaa, gbb, -0.9 * gab, pos, 4.0);   // a dip between
+            monotone = monotone && wd >= prev;
+            prev = wd;
+        }
+        CHECK (worstDb < 0.05, "arc weight: a coherent pair moves in equal dB steps (worst %f dB)", worstDb);
+        CHECK (monotone && PianoModel::crossfadeArcWeight (gaa, gbb, -0.9 * gab, 0.0, 4.0) == 0.0
+               && PianoModel::crossfadeArcWeight (gaa, gbb, -0.9 * gab, 1.0, 4.0) == 1.0, "arc weight: monotone across a dip, 0 and 1 at the ends");
+        CHECK (PianoModel::crossfadeArcWeight (0.0, gbb, 0.0, 0.3, 4.0) == 0.3, "arc weight: a silent side gives a");
+    }
+    // The Grams: every anchor and pair has power in some band, every correlation within [-1, 1], and layer 16
+    // holds more than layer 1.
+    int badGrams = 0, falls = 0;
     for (int k = 0; k < pm.numAnchors(); ++k)
     {
         double e0 = 0.0, e15 = 0.0;
-        for (int b = 0; b < PianoModel::kCrossfadeBands; ++b)
-        {
-            e0 += pm.layerEnergy (k, 0, b);
-            e15 += pm.layerEnergy (k, 15, b);
-        }
+        for (int j = 0; j + 1 < PianoModel::kLayers; ++j)
+            for (int w = 0; w < 2; ++w)
+            {
+                double top = 0.0;
+                for (int b = 0; b < PianoModel::kCrossfadeBands; ++b)
+                {
+                    double ga, gb, gx;
+                    if (! pm.crossfadeGram (k, j, w, b, ga, gb, gx) || std::abs (gx) > std::sqrt (ga * gb) * (1.0 + 1e-9))
+                        ++badGrams;
+                    top = std::max (top, std::min (ga, gb));
+                    if (j == 0 && w == 0) e0 += ga;
+                    if (j == PianoModel::kLayers - 2 && w == 1) e15 += gb;
+                }
+                if (! (top > 0.0))
+                    ++badGrams;
+            }
         if (! (e15 > e0 && e0 > 0.0))
             ++falls;
     }
-    CHECK (falls == 0, "layer 16 holds more energy than layer 1 at every anchor (%d not)", falls);
+    CHECK (badGrams == 0, "crossfade Grams present and consistent (%d not)", badGrams);
+    CHECK (falls == 0, "layer 16 holds more power than layer 1 at every anchor (%d not)", falls);
     int badBands = 0;
     for (int p = 0; p < pm.bodyPoles(); ++p)
         if (pm.bodyCrossfadeBand (p) != PianoModel::crossfadeBand ((double) pm.bodyFreq (p)))
@@ -2461,6 +2736,7 @@ int main()
     testThunderRumbleModulates();
     testPianoIIsSynthesised();
     testPianoBody();
+    testPianoVelocityContinuity();
     testRelease();
     testReleaseResonance();
     testStrouhalLfoRate();

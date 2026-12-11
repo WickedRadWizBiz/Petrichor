@@ -104,11 +104,11 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
     rels = Rels{};
     pedl = Pedl{};
     harm = Harm{};
+    xfad = Xfad{};
     if (src == nullptr || size == 0)
         return;
     bytes.assign (src, src + size);
     valid = parse();
-    energies.clear();
     poleBands.clear();
     companions.clear();
     if (valid)
@@ -123,6 +123,7 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
         rels = Rels{};
         pedl = Pedl{};
         harm = Harm{};
+        xfad = Xfad{};
     }
 }
 
@@ -137,8 +138,8 @@ bool PianoModel::parse() noexcept
     if ((std::size_t) top.u32() != size)
         return false;
 
-    enum { HEAD, KEYS, STRG, GLOB, STRK, RELS, PEDL, HARM, META, kTags };
-    static const char* const names[kTags] = { "HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "HARM", "META" };
+    enum { HEAD, KEYS, STRG, GLOB, STRK, RELS, PEDL, HARM, XFAD, META, kTags };
+    static const char* const names[kTags] = { "HEAD", "KEYS", "STRG", "GLOB", "STRK", "RELS", "PEDL", "HARM", "XFAD", "META" };
     Span spans[kTags];
     while (top.pos < size)
     {
@@ -246,6 +247,9 @@ bool PianoModel::parse() noexcept
     harm = Harm{};
     if (spans[HARM].present && ! parseHarm (spans[HARM].p, spans[HARM].n, (std::size_t) (spans[HARM].p - d)))
         return false;
+    xfad = Xfad{};
+    if (spans[XFAD].present && ! parseXfad (spans[XFAD].p, spans[XFAD].n, (std::size_t) (spans[XFAD].p - d)))
+        return false;
 
     // META: the credit string (optional content, but when present it must be inside the section)
     if (spans[META].present)
@@ -259,6 +263,44 @@ bool PianoModel::parse() noexcept
             creditText.push_back ('\0');
         }
     }
+    return true;
+}
+
+bool PianoModel::parseXfad (const std::uint8_t* p, std::size_t n, std::size_t at) noexcept
+{
+    // blob.py XFAD: u32 anchors A (0: empty); if A > 0: u8 pairs (15), u8 windows (2), u8 bands (27), u8 0,
+    // f32 window seconds, f32 band 0's lower edge (Hz), then per anchor x pair x window x band: i16, i16, i16.
+    Reader r { p, n };
+    const std::uint32_t count = r.u32();
+    if (! r.ok)
+        return false;
+    if (count == 0)
+        return n == 4;
+    const std::uint32_t pairs = r.u8(), windows = r.u8(), bands = r.u8();
+    r.u8();
+    const float seconds = r.f32(), low = r.f32();
+    constexpr std::size_t header = 16;
+    if (! r.ok || count != (std::uint32_t) anchors.size() || pairs != (std::uint32_t) kXfadPairs
+        || windows != (std::uint32_t) kXfadWindows || bands != (std::uint32_t) kCrossfadeBands
+        || seconds != (float) kCrossfadeSeconds || low != (float) kCrossfadeBandLow
+        || n != header + (std::size_t) count * kXfadPairs * kXfadWindows * kCrossfadeBands * kXfadRecord)
+        return false;
+    xfad.at = at + header;
+    return true;
+}
+
+bool PianoModel::crossfadeGram (int a, int pair, int window, int band, double& gaa, double& gbb, double& gab) const noexcept
+{
+    gaa = gbb = gab = 0.0;
+    if (! inRange (a) || xfad.at == 0 || pair < 0 || pair >= kXfadPairs || window < 0 || window >= kXfadWindows
+        || band < 0 || band >= kCrossfadeBands)
+        return false;
+    const std::size_t at = xfad.at + ((((std::size_t) a * kXfadPairs + (std::size_t) pair) * kXfadWindows + (std::size_t) window)
+                                      * kCrossfadeBands + (std::size_t) band) * kXfadRecord;
+    const int qa = readI16 (at), qb = readI16 (at + 2), qr = readI16 (at + 4);
+    gaa = qa == -32768 ? 0.0 : std::pow (10.0, (double) qa / 1000.0);
+    gbb = qb == -32768 ? 0.0 : std::pow (10.0, (double) qb / 1000.0);
+    gab = (double) qr / 32767.0 * std::sqrt (gaa * gbb);
     return true;
 }
 
@@ -1046,66 +1088,11 @@ float PianoModel::onsetAt (int a, const LayerBlend& blend) const noexcept
 
 //==============================================================================
 // B20: the whole-layer crossfade.
-namespace
-{
-    /** sum |A|^2 (1 - e^(-2 sigma T)) / (2 sigma) (T for sigma = 0): a mode's energy over its first T seconds
-        (model.py mode_energy). */
-    double modeEnergy (double norm, double sigma, double seconds) noexcept
-    {
-        const double s = std::max (sigma, 0.0);
-        return norm * (s > 1.0e-9 ? -std::expm1 (-2.0 * s * seconds) / (2.0 * s) : seconds);
-    }
-}
-
 void PianoModel::derive()
 {
-    // Layer energies per crossfade band (model.py KeyModel.layer_energy): strings, class G at the layer's centre
-    // (no noise floor) and strike modes, both channels, untransposed, each mode in the band of its frequency.
-    const double T = kCrossfadeSeconds;
-    energies.assign (anchors.size() * (std::size_t) kLayers * kCrossfadeBands, 0.0);
     poleBands.assign ((std::size_t) std::max (0, glob.poles), 0);
     for (int p = 0; p < glob.poles; ++p)
         poleBands[(std::size_t) p] = (std::uint8_t) crossfadeBand ((double) bodyFreq (p));
-    std::vector<float> gains ((std::size_t) std::max (1, glob.bands), 0.0f);
-    for (int a = 0; a < numAnchors(); ++a)
-        for (int l = 0; l < kLayers; ++l)
-        {
-            double* e = energies.data() + ((std::size_t) a * kLayers + (std::size_t) l) * kCrossfadeBands;
-            for (int m = 0; m < modeCount (a); ++m)
-            {
-                const int band = crossfadeBand ((double) ratio (a, m) * (double) f1 (a));
-                for (int ch = 0; ch < kChannels; ++ch)
-                    e[band] += modeEnergy ((double) std::norm (amplitude (a, m, l, ch)), (double) decay (a, m), T);
-            }
-            if (glob.poles > 0)
-            {
-                const auto b = bodyBlend ((float) centres[l]);
-                const float* g = nullptr;
-                if (glob.form == kBodyRank1)
-                {
-                    bodyGainsDb (a, b, gains.data());
-                    g = gains.data();
-                }
-                for (int p = 0; p < glob.poles; ++p)
-                {
-                    if (bodyKind (p) == kBodyNoiseFloor)
-                        continue;
-                    for (int ch = 0; ch < kChannels; ++ch)
-                    {
-                        float lm, ph;
-                        if (bodyLogAmplitude (a, p, ch, b, g, lm, ph))
-                            e[poleBands[(std::size_t) p]] += modeEnergy (std::exp (2.0 * (double) lm), (double) bodyDecay (p), T);
-                    }
-                }
-            }
-            const auto sb = strikeBlend ((float) centres[l]);
-            for (int i = 0; i < strikeModeCount (a); ++i)
-            {
-                const int band = crossfadeBand ((double) strikeFreq (a, i));
-                for (int ch = 0; ch < kChannels; ++ch)
-                    e[band] += modeEnergy ((double) std::norm (strikeAmplitudeAt (a, i, sb, ch)), (double) strikeDecay (a, i), T);
-            }
-        }
 
     // The strike modes on a class G pole's frequency (model.py g_companions).
     std::vector<double> poles;
@@ -1134,11 +1121,38 @@ void PianoModel::derive()
         }
 }
 
-double PianoModel::crossfadeWeight (double r, double a) noexcept
+double PianoModel::crossfadeArcWeight (double gaa, double gbb, double gab, double a, double kappa) noexcept
 {
-    if (! (r > 0.0) || std::abs (r - 1.0) < 1.0e-4)
+    if (! (gaa > 0.0 && gbb > 0.0))
         return a;
-    return (std::pow (r, a) - 1.0) / (r - 1.0);
+    constexpr int n = kCrossfadeArcSteps;
+    double s[n + 1];
+    double previous = 0.0;
+    s[0] = 0.0;
+    const double dk = kappa / (double) n;
+    for (int k = 0; k <= n; ++k)
+    {
+        const double w = (double) k / (double) n;
+        const double p = (1.0 - w) * (1.0 - w) * gaa + w * w * gbb + 2.0 * w * (1.0 - w) * gab;
+        const double db = 10.0 * std::log10 (std::max (p, 1.0e-300));
+        if (k > 0)
+            s[k] = s[k - 1] + std::sqrt ((db - previous) * (db - previous) + dk * dk);
+        previous = db;
+    }
+    if (! (s[n] > 0.0))
+        return a;
+    // the w at the fraction a of the length, linear between the steps (numpy.interp)
+    const double x = a * s[n];
+    if (x <= s[0])
+        return 0.0;
+    if (x >= s[n])
+        return 1.0;
+    int i = 0;
+    while (i + 1 < n && s[i + 1] <= x)
+        ++i;
+    const double span = s[i + 1] - s[i];
+    const double w0 = (double) i / (double) n, w1 = (double) (i + 1) / (double) n;
+    return span > 0.0 ? w0 + (x - s[i]) * (w1 - w0) / span : w0;
 }
 
 PianoModel::Crossfade PianoModel::crossfade (int a, float velocity) const noexcept
@@ -1155,11 +1169,19 @@ PianoModel::Crossfade PianoModel::crossfade (int a, float velocity) const noexce
     x.layer[1] = b.layer[1];
     x.velocity[0] = (float) centres[b.layer[0]];
     x.velocity[1] = (float) centres[b.layer[1]];
+    // the position between the centres (in double, as model.py's)
+    const int j = b.layer[0];
+    const double pos = std::clamp (((double) velocity - (double) centres[j]) / (double) (centres[b.layer[1]] - centres[j]), 0.0, 1.0);
+    const double t = crossfadePosition (pos);
+    x.position = t;
+    // the pair's Grams, interpolated between the windows from the two onsets at the sound's first instant
+    const double kappa = kCrossfadeKappa * (double) (centres[b.layer[1]] - centres[j]);
     for (int k = 0; k < kCrossfadeBands; ++k)
     {
-        const double e0 = layerEnergy (a, b.layer[0], k), e1 = layerEnergy (a, b.layer[1], k);
-        const double r = e0 > 0.0 && e1 > 0.0 ? std::sqrt (e1 / e0) : 1.0;
-        const double w = crossfadeWeight (r, (double) b.weight[1]);
+        double a0, b0, c0, a1, b1, c1;
+        double w = pos;
+        if (crossfadeGram (a, j, 0, k, a0, b0, c0) && crossfadeGram (a, j, 1, k, a1, b1, c1))
+            w = crossfadeArcWeight ((1.0 - t) * a0 + t * a1, (1.0 - t) * b0 + t * b1, (1.0 - t) * c0 + t * c1, pos, kappa);
         x.weight[0][k] = (float) (1.0 - w);
         x.weight[1][k] = (float) w;
     }

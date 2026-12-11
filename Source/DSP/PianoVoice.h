@@ -47,9 +47,10 @@ struct VoiceWindSettings
     PIANO I IS SYNTHESISED FROM PianoModel: up to kMaxModes string modes of the nearest sampled key
     of the Salamander Grand Piano V3 (Yamaha C5, Alexander Holm, CC BY 3.0) - frequencies, decays and
     complex L/R amplitudes fitted to the recordings, transposed by the semitone distance d (frequency
-    and decay x 2^(d/12), both parts about one pivot, the earliest part's onset), at a layer centre that layer,
-    between two the crossfade of both (B20, PianoModel::crossfade: weights per third-octave band, each part from
-    its own onset; the later one's part is masked until its onset),
+    and decay x 2^(d/12), both parts about one pivot, the sound's first instant), at a layer centre that layer,
+    between two the crossfade of both (B20, PianoModel::crossfade: weights per third-octave band from the layers'
+    coherent band powers, the sound starting between the parts' onsets at the dominant one's; the earlier part is
+    advanced to that start, the later one's part is masked until its own onset),
     at the recorded tuning x a4/440 and the
     recorded key balance (one global gain). No recorded audio: only poles and amplitudes. At default
     settings the voice reproduces the fitted model exactly: at the strike each mode's state is set to

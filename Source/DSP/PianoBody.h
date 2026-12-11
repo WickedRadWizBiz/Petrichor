@@ -25,7 +25,7 @@ struct BodyStrike
     float  partVelocity[2] { 0.0f, 0.0f };
     float  partWeight[2][kBands] {};
     double partOnset[2] { 0.0, 0.0 };
-    double onsetSeconds = 0.0;        // the earliest part's onset (s)
+    double onsetSeconds = 0.0;        // the sound's first instant (s): the crossfade's pivot, between the parts' onsets
     double onsetSample = 0.0;         // ceil(onsetSeconds fs - 1e-9): the strings' first sample in that frame
     int    delaySamples = 0;          // from sample 0 to that first sample (the hammer's 0..1 ms jitter)
     // 2^(d / 12) of a transposed key: the strike modes that are not class G companions follow the strings

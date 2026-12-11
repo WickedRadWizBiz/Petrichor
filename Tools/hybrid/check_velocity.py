@@ -12,7 +12,10 @@ Per key and renderer it FAILS when
   2. a velocity between centres is more than 1.5 dB from the recorded levels interpolated linearly in velocity (below
      layer 1: layer 1's level moved by the Salamander SFZ's velocity gain, amp_veltrack 73 %, re its centre; above
      the last centre: the last layer's level);
-  3. the level falls by more than 0.5 dB below the loudest softer velocity (non-decreasing, 0.5 dB tolerance);
+  3. the level falls where the recordings do not, or by more than they do (B20 round 3, the strict velocity test's
+     rule): a step v - 1 -> v may lower the level only inside a segment between two layer centres whose recorded
+     levels fall, and neither that step nor the segment's falls together by more than the recorded fall + 0.1 dB
+     (below layer 1 and above the last centre: 0.1 dB);
   4. the render's peak (both channels, recording units) exceeds the recorded peak of the key's loudest layer by more
      than PEAK_MARGIN_DB (B20: 1.0 dB).
 Keys that are not anchors (e.g. 32 or 104) are checked against their nearest anchor's recordings, rules 3 and 4
@@ -20,8 +23,8 @@ only (a transposed anchor has no recording of its own).
 
 The engine renders with PetrichorRender --note <key> <vel> 0.6 <wav> 0 0 0.7 1 -12 (weather and resonance off, the
 recorded width, the master 12 dB down) divided by Piano I's gain and the master's (as null_test.py), its level from
-its first sound; the Python reference is resynth.model.Model.render, its level from its onset (B20: between two layer
-centres the earlier of the two layers' onsets, KeyModel.crossfade).
+its first sound; the Python reference is resynth.model.Model.render, its level from its first instant (B20: between
+two layer centres the crossfade's start between the two layers' onsets, KeyModel.start_at).
 Exit status 0 when every key passes.
 """
 
@@ -95,7 +98,7 @@ def python_job(a):
     m = _MODELS[key]
     km, _ = m.anchor_for(key)
     y = np.asarray(m.render(key, vel, 0.6 + PY_PRE, pre=PY_PRE, body=True, floor=False), float)
-    on = int(round((PY_PRE + min(km.onset_at(v) for v, _, _ in km.crossfade(vel, m.global_modes))) * FS))
+    on = int(round((PY_PRE + km.start_at(vel)) * FS))
     return key, vel, level_db(y[on:]), float(np.abs(y).max())
 
 
@@ -141,12 +144,22 @@ def check(levels, peaks, rec, peak_rec, anchor):
         if s["between_max_db"] > 1.5:
             v = int(np.argmax(np.abs(d))) + 1
             fails.append(f"V {v} {d[v - 1]:+.2f} dB from the interpolated recording ({ref[v - 1]:.1f} dB)")
-    run = np.maximum.accumulate(L)
-    drop = run - L
-    s["max_drop_db"] = float(drop.max())
-    if s["max_drop_db"] > 0.5:
-        v = int(np.argmax(drop)) + 1
-        fails.append(f"V {v} falls {drop[v - 1]:.2f} dB below a softer velocity")
+    # rule 3: a fall only where the recordings fall, by at most their fall + 0.1 dB (per step and per segment)
+    c = np.asarray(mdl.CENTRES).astype(int)
+    fallen = {}
+    worst_fall = 0.0
+    for v in range(2, 128):
+        dl = L[v - 1] - L[v - 2]
+        if dl >= 0.0:
+            continue
+        seg = int(np.searchsorted(c, v, side="left")) - 1          # c[seg] < v <= c[seg + 1]; -1 below, 15 above
+        allowed = float(rec[seg] - rec[seg + 1]) if 0 <= seg < len(c) - 1 and rec[seg + 1] < rec[seg] else 0.0
+        fallen[seg] = fallen.get(seg, 0.0) - dl
+        excess = max(-dl, fallen[seg]) - allowed
+        worst_fall = max(worst_fall, -dl)
+        if excess > 0.1 and not any(f.startswith(f"V {v} ") for f in fails):
+            fails.append(f"V {v} falls {-dl:.2f} dB (segment {fallen[seg]:.2f}) where the recordings fall {allowed:.2f}")
+    s["max_drop_db"] = float(worst_fall)
     s["peak_ratio_db"] = float(20 * math.log10(max(peaks) / peak_rec))
     if max(peaks) > peak_rec * 10 ** (PEAK_MARGIN_DB / 20):
         v = int(np.argmax(peaks)) + 1

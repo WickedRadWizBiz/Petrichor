@@ -198,7 +198,8 @@ void PianoBody::strike (const BodyStrike& in) noexcept
         s.owner = -1;
 
     // B20: the crossfade's parts (one layer, or two layers each at its own onset). A part's onset sample is its
-    // offset from the strike's first (the earliest part's), which lands at delaySamples.
+    // offset from the strike's first (the sound's start, between the parts' onsets: a part that started before it
+    // is advanced to it), which lands at delaySamples.
     s.parts = std::clamp (s.parts, 1, 2);
     double partSample[2] {};
     for (int q = 0; q < s.parts; ++q)
@@ -238,7 +239,7 @@ void PianoBody::strike (const BodyStrike& in) noexcept
         for (int i = 0; i < modes; ++i)
         {
             // A transposed key: every mode but the class G companions follows the strings, as resampling about the
-            // strike's pivot (the earliest part's onset).
+            // strike's pivot (the sound's first instant, onsetSeconds).
             const double r = tr != 1.0 && ! pm.strikeFollowsBody (a, i) ? tr : 1.0;
             const double f = (double) pm.strikeFreq (a, i) * r;
             if (! (f < 0.49 * fs))
@@ -257,10 +258,12 @@ void PianoBody::strike (const BodyStrike& in) noexcept
             const double ki = std::ceil (ti * fs - 1.0e-9);
             double offset = (double) s.delaySamples + (ki - s.onsetSample);
             double dt = ki / fs - ti;                // first sample - t_i, in [0, 1 / fs)
-            if (offset < 0.0)
+            if (ki < s.onsetSample)
             {
-                dt -= offset / fs;                   // earlier than the strike itself: starts late, on its own curve
-                offset = 0.0;
+                // earlier than the strike's first sample (B20 round 3: a part that started before the sound's start,
+                // advanced to it): starts there, on its own curve
+                dt += (s.onsetSample - ki) / fs;
+                offset = (double) s.delaySamples;
             }
             float zr, zi, cr, ci;
             makePole (sigma, omega, fs, zr, zi, cr, ci);
@@ -698,10 +701,11 @@ void PianoBody::inject (const Pending& e, int64_t at) noexcept
         shR = sRr.data() + base;
         shRi = sRi.data() + base;
     }
-    // Each pole's value at the part's first sample, t_on = its onset sample / fs in the anchor's frame:
+    // Each pole's value at the part's first sample, t_on = its onset sample / fs in the anchor's frame, or the
+    // strike's first sample when the part started before it (B20 round 3: advanced to the sound's start):
     // A e^(lambda t_on) x e^(-alpha(f) x) x tap factor x gain x the part's weight, added to the state that is
     // output next.
-    const double tOn = std::ceil (s.partOnset[part] * fs - 1.0e-9) / fs;
+    const double tOn = std::max (std::ceil (s.partOnset[part] * fs - 1.0e-9), s.onsetSample) / fs;
     const double dist = (double) std::max (s.absorbingDistance, 0.0f);
     const double gainLog = std::log ((double) std::max (s.gain, 1.0e-30f));
     for (int i = 0; i < numPoles; ++i)
