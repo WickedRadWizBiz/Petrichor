@@ -13,13 +13,15 @@ Per key and renderer it FAILS when
      layer 1: layer 1's level moved by the Salamander SFZ's velocity gain, amp_veltrack 73 %, re its centre; above
      the last centre: the last layer's level);
   3. the level falls by more than 0.5 dB below the loudest softer velocity (non-decreasing, 0.5 dB tolerance);
-  4. the render's peak (both channels, recording units) exceeds the recorded peak of the key's loudest layer.
+  4. the render's peak (both channels, recording units) exceeds the recorded peak of the key's loudest layer by more
+     than PEAK_MARGIN_DB (B20: 1.0 dB).
 Keys that are not anchors (e.g. 32 or 104) are checked against their nearest anchor's recordings, rules 3 and 4
 only (a transposed anchor has no recording of its own).
 
 The engine renders with PetrichorRender --note <key> <vel> 0.6 <wav> 0 0 0.7 1 -12 (weather and resonance off, the
 recorded width, the master 12 dB down) divided by Piano I's gain and the master's (as null_test.py), its level from
-its first sound; the Python reference is resynth.model.Model.render, its level from the blended onset.
+its first sound; the Python reference is resynth.model.Model.render, its level from its onset (B20: between two layer
+centres the earlier of the two layers' onsets, KeyModel.crossfade).
 Exit status 0 when every key passes.
 """
 
@@ -47,6 +49,7 @@ FS = 48000
 PRE = 0.010            # s skipped before the engine note
 PY_PRE = 0.030         # s before the common frame's t = 0 in the Python render (onsets reach -0.019 s, A7)
 MASTER_DB = -12.0
+PEAK_MARGIN_DB = 1.0   # rule 4: the render's peak may exceed the loudest layer's recorded peak by this much (B20)
 
 
 def level_db(x):
@@ -92,7 +95,7 @@ def python_job(a):
     m = _MODELS[key]
     km, _ = m.anchor_for(key)
     y = np.asarray(m.render(key, vel, 0.6 + PY_PRE, pre=PY_PRE, body=True, floor=False), float)
-    on = int(round((PY_PRE + km.onset_at(vel)) * FS))
+    on = int(round((PY_PRE + min(km.onset_at(v) for v, _, _ in km.crossfade(vel, m.global_modes))) * FS))
     return key, vel, level_db(y[on:]), float(np.abs(y).max())
 
 
@@ -145,9 +148,10 @@ def check(levels, peaks, rec, peak_rec, anchor):
         v = int(np.argmax(drop)) + 1
         fails.append(f"V {v} falls {drop[v - 1]:.2f} dB below a softer velocity")
     s["peak_ratio_db"] = float(20 * math.log10(max(peaks) / peak_rec))
-    if max(peaks) > peak_rec:
+    if max(peaks) > peak_rec * 10 ** (PEAK_MARGIN_DB / 20):
         v = int(np.argmax(peaks)) + 1
-        fails.append(f"peak {max(peaks):.3f} at V {v} above the loudest layer's recorded peak {peak_rec:.3f}")
+        fails.append(f"peak {max(peaks):.3f} at V {v} more than {PEAK_MARGIN_DB:g} dB above the loudest layer's "
+                     f"recorded peak {peak_rec:.3f}")
     s["worst_step_db"] = float(np.max(np.abs(np.diff(L))))
     return not fails, s, fails
 

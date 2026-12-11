@@ -47,7 +47,10 @@ struct VoiceWindSettings
     PIANO I IS SYNTHESISED FROM PianoModel: up to kMaxModes string modes of the nearest sampled key
     of the Salamander Grand Piano V3 (Yamaha C5, Alexander Holm, CC BY 3.0) - frequencies, decays and
     complex L/R amplitudes fitted to the recordings, transposed by the semitone distance d (frequency
-    and decay x 2^(d/12)), blended between velocity layers, at the recorded tuning x a4/440 and the
+    and decay x 2^(d/12), both parts about one pivot, the earliest part's onset), at a layer centre that layer,
+    between two the crossfade of both (B20, PianoModel::crossfade: weights per third-octave band, each part from
+    its own onset; the later one's part is masked until its onset),
+    at the recorded tuning x a4/440 and the
     recorded key balance (one global gain). No recorded audio: only poles and amplitudes. At default
     settings the voice reproduces the fitted model exactly: at the strike each mode's state is set to
     its fitted amplitude, and everything the current strike does differently from the recorded one
@@ -199,6 +202,7 @@ private:
     void  makePulse (float corner, float order, float impulse, float* out, int& length) const noexcept;
     void  pulseTransform (const float* pulse, int length, int count, float* outRe, float* outIm) const noexcept;
     void  renderChunk (float* left, float* right, int n) noexcept;
+    void  renderMask (int n) noexcept;
     void  applyPitchRatio (float bend, float glide) noexcept;
     void  updateWeights (float centreHz, float emphasis, float tilt, float darken) noexcept;
     void  updateCoefficients() noexcept;
@@ -273,6 +277,17 @@ private:
     alignas (32) float noteIm[kMaxModes] {};
     int numModes = 0;
     bool poleCorrection = false;
+    // B20, the crossfade's later layer: the strings play both layers' sum from the earlier layer's onset, and this
+    // mask takes the later one's part out again until its own onset (exact per channel). Mode i's mask is
+    // Re((mid + width side) u) on L, Re((mid - width side) u) on R (x the mode's weight and the level hold's
+    // gains, as cL / cR), u = 1 at sample maskStart, x z per sample, until maskEnd (samples since the strike).
+    alignas (32) float maskMr[kMaxModes] {};
+    alignas (32) float maskMi[kMaxModes] {};
+    alignas (32) float maskSr[kMaxModes] {};
+    alignas (32) float maskSi[kMaxModes] {};
+    alignas (32) float maskUr[kMaxModes] {};
+    alignas (32) float maskUi[kMaxModes] {};
+    int maskStart = 0, maskEnd = 0, maskPos = 0;
 
     // Strike scratch (kept off the stack): the model's modes before they are laid out.
     struct ModelScratch
@@ -281,6 +296,7 @@ private:
         double freq[kMaxModes] {};
         float sigma[kMaxModes] {}, energy[kMaxModes] {}, scale[kMaxModes] {};
         float aLr[kMaxModes] {}, aLi[kMaxModes] {}, aRr[kMaxModes] {}, aRi[kMaxModes] {};
+        float xLr[kMaxModes] {}, xLi[kMaxModes] {}, xRr[kMaxModes] {}, xRi[kMaxModes] {};   // the later layer's part (B20)
         int   partial[kMaxModes] {}, role[kMaxModes] {};
         int   dominant[256] {}, second[256] {};
         float centre[256] {}, centreWeight[256] {};

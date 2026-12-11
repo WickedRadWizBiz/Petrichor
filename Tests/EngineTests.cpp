@@ -272,13 +272,35 @@ void testKolmogorovSpectrum()
 }
 
 /** Piano I's model at a key and MIDI velocity, as the voice plays it: the nearest anchor transposed,
-    the layer blend, the onset. Each mode's frequency (Hz, x a4/440), decay (1/s), L/R amplitude and partial. */
+    the velocity's crossfade (B20: one layer, or two layers each from its own onset), the onset. Each mode's
+    frequency (Hz, x a4/440), decay (1/s), L/R amplitude (the parts' sum) and partial; each part's amplitudes
+    and first sample's model time. */
 struct ModelNote
 {
     std::vector<double> freq, decay;
     std::vector<std::complex<double>> left, right;
     std::vector<int> partial;
-    double onsetSeconds = 0.0;   // the first sample's model time (the onset, rounded up to the sample grid)
+    double onsetSeconds = 0.0;   // the first sample's model time (the earliest part's onset, rounded up to the sample grid)
+    int parts = 1;
+    std::vector<std::complex<double>> partLeft[2], partRight[2];
+    double partOnset[2] {};      // each part's first sample's model time
+
+    /** Sum Re(A e^(lambda t)) over the modes and the parts that have started by model time t, L and R. */
+    void synth (double t, std::complex<double>& l, std::complex<double>& r) const
+    {
+        l = r = 0.0;
+        for (int q = 0; q < parts; ++q)
+        {
+            if (t < partOnset[q] - 0.5 / kFs)
+                continue;
+            for (size_t i = 0; i < freq.size(); ++i)
+            {
+                const auto e = std::exp (std::complex<double> (-decay[i], 2.0 * M_PI * freq[i]) * t);
+                l += partLeft[q][i] * e;
+                r += partRight[q][i] * e;
+            }
+        }
+    }
 };
 
 ModelNote modelNote (int key, double midiVelocity, double a4 = 440.0)
@@ -288,8 +310,20 @@ ModelNote modelNote (int key, double midiVelocity, double a4 = 440.0)
     int d = 0;
     const int a = pm.nearestAnchor (key, d);
     const double tr = std::pow (2.0, d / 12.0);
-    const auto blend = pm.layerBlend ((float) midiVelocity);
-    m.onsetSeconds = std::ceil ((double) pm.onsetAt (a, blend) * kFs - 1.0e-9) / kFs;
+    const auto xf = pm.crossfade (a, (float) midiVelocity);
+    m.parts = xf.count;
+    // a transposed key: both parts resampled about one pivot, the earliest part's onset p; a part's strings
+    // start at p + (o - p) / r
+    double pivot = 1.0e9;
+    for (int q = 0; q < xf.count; ++q)
+        pivot = std::min (pivot, (double) pm.onsetAt (a, pm.layerBlend (xf.velocity[q])));
+    m.onsetSeconds = 1.0e9;
+    for (int q = 0; q < xf.count; ++q)
+    {
+        const double o = (double) pm.onsetAt (a, pm.layerBlend (xf.velocity[q]));
+        m.partOnset[q] = std::ceil ((pivot + (o - pivot) / tr) * kFs - 1.0e-9) / kFs;
+        m.onsetSeconds = std::min (m.onsetSeconds, m.partOnset[q]);
+    }
     for (int i = 0; i < pm.modeCount (a); ++i)
     {
         const double f = (double) pm.ratio (a, i) * (double) pm.f1 (a) * tr * a4 / 440.0;
@@ -297,9 +331,22 @@ ModelNote modelNote (int key, double midiVelocity, double a4 = 440.0)
             continue;
         m.freq.push_back (f);
         m.decay.push_back ((double) pm.decay (a, i) * tr);
-        const auto l = pm.amplitudeAt (a, i, blend, 0), r = pm.amplitudeAt (a, i, blend, 1);
-        m.left.emplace_back (l.real(), l.imag());
-        m.right.emplace_back (r.real(), r.imag());
+        std::complex<double> l = 0.0, r = 0.0;
+        for (int q = 0; q < xf.count; ++q)
+        {
+            const auto b = pm.layerBlend (xf.velocity[q]);
+            const float wq = xf.weight[q][PianoModel::crossfadeBand ((double) pm.ratio (a, i) * (double) pm.f1 (a))];
+            const auto pl = pm.amplitudeAt (a, i, b, 0) * wq, pr = pm.amplitudeAt (a, i, b, 1) * wq;
+            // transposed about the pivot p: x exp(lambda (1 - r) p) on the anchor's pole
+            const auto rot = std::exp (std::complex<double> (-(double) pm.decay (a, i), 2.0 * M_PI * (double) pm.ratio (a, i) * (double) pm.f1 (a))
+                                       * ((1.0 - tr) * pivot));
+            m.partLeft[q].push_back (std::complex<double> (pl.real(), pl.imag()) * rot);
+            m.partRight[q].push_back (std::complex<double> (pr.real(), pr.imag()) * rot);
+            l += m.partLeft[q].back();
+            r += m.partRight[q].back();
+        }
+        m.left.push_back (l);
+        m.right.push_back (r);
         m.partial.push_back (pm.partial (a, i));
     }
     return m;
@@ -643,15 +690,7 @@ void testPianoIIsSynthesised()
         {
             std::complex<double> yl = 0.0, yr = 0.0;
             if (t >= (size_t) jitter)
-            {
-                const double time = m.onsetSeconds + (double) (t - (size_t) jitter) / kFs;
-                for (size_t i = 0; i < m.freq.size(); ++i)
-                {
-                    const auto e = std::exp (std::complex<double> (-m.decay[i], 2.0 * M_PI * m.freq[i]) * time);
-                    yl += m.left[i] * e;
-                    yr += m.right[i] * e;
-                }
-            }
+                m.synth (m.onsetSeconds + (double) (t - (size_t) jitter) / kFs, yl, yr);
             const double rl = gain * yl.real(), rr = gain * yr.real();
             err += (l[t] - rl) * (l[t] - rl) + (r[t] - rr) * (r[t] - rr);
             sig += rl * rl + rr * rr;
@@ -752,17 +791,29 @@ void testPianoIIsSynthesised()
 //==============================================================================
 // Piano I's body (PianoBody): class G (the global bank) and class K (the strike modes).
 
-/** A strike of anchor a at a MIDI velocity, as PianoVoice hands it to the body: the recorded hammer, one contact. */
-BodyStrike bodyStrikeFor (int a, float velocity, int delaySamples = 0)
+/** A strike of anchor a at a MIDI velocity, as PianoVoice hands it to the body: the recorded hammer, one contact,
+    the velocity's crossfade (B20), the key transposed by `semitones`. */
+BodyStrike bodyStrikeFor (int a, float velocity, int delaySamples = 0, int semitones = 0)
 {
     const auto& pm = PianoModel::instance();
     BodyStrike s;
     s.valid = true;
     s.anchor = a;
     s.velocity = velocity;
-    s.onsetSeconds = (double) pm.onsetAt (a, pm.layerBlend (velocity));
+    const auto xf = pm.crossfade (a, velocity);
+    s.parts = xf.count;
+    s.onsetSeconds = 1.0e9;
+    for (int q = 0; q < xf.count; ++q)
+    {
+        s.partVelocity[q] = xf.velocity[q];
+        for (int k = 0; k < PianoModel::kCrossfadeBands; ++k)
+            s.partWeight[q][k] = xf.weight[q][k];
+        s.partOnset[q] = (double) pm.onsetAt (a, pm.layerBlend (xf.velocity[q]));
+        s.onsetSeconds = std::min (s.onsetSeconds, s.partOnset[q]);
+    }
     s.onsetSample = std::ceil (s.onsetSeconds * kFs - 1.0e-9);
     s.delaySamples = delaySamples;
+    s.transpose = std::pow (2.0, semitones / 12.0);
     s.gain = 1.0f;
     s.thetaCur = s.thetaMeas = 1.0e-4f;
     s.order = 2.5f;
@@ -790,8 +841,10 @@ void renderBody (PianoBody& body, const std::vector<BodyStrike>& strikes, size_t
 }
 
 /** Double-precision synthesis of one strike's classes G and K by the reference renderer's rule: model time
-    T = (onsetSample + n - delay) / fs at output sample n; G is sum Re(A e^(lambda T)) from the strings' first
-    sample; strike mode i is Re(A e^(lambda (T - t_i))) from ceil(t_i fs), t_i = onset - pre + delay_i. */
+    T = (onsetSample + n - delay) / fs at output sample n; per part of the crossfade (x its weight) G is
+    sum Re(A e^(lambda T)) from the part's first sample; strike mode i is Re(A e^(lambda (T - t_i))) from
+    ceil(t_i fs), t_i = onset_part - pre + delay_i (transposed: frequency and decay x r, start
+    p + (t_i - p) / r about the pivot p = onsetSeconds, but for the class G companions). */
 void bodyReference (const BodyStrike& s, size_t length, bool global, bool strike, std::vector<double>& l, std::vector<double>& r)
 {
     const auto& pm = PianoModel::instance();
@@ -810,37 +863,49 @@ void bodyReference (const BodyStrike& s, size_t length, bool global, bool strike
             r[n] += (ar * x).real();
         }
     };
-    if (global)
+    for (int q = 0; q < s.parts; ++q)
     {
-        const auto blend = pm.bodyBlend (s.velocity);
-        std::vector<float> gains ((size_t) std::max (1, pm.bodyBands()));
-        pm.bodyGainsDb (a, blend, gains.data());
-        for (int p = 0; p < pm.bodyPoles(); ++p)
+        // the part's weight in a mode's crossfade band (its frequency in the anchor's frame)
+        auto weightAt = [&] (double hz) { return (double) s.partWeight[q][PianoModel::crossfadeBand (hz)]; };
+        const double partSample = std::ceil (s.partOnset[q] * kFs - 1.0e-9);
+        if (global)
         {
-            if (pm.bodyKind (p) == PianoModel::kBodyNoiseFloor || ! ((double) pm.bodyFreq (p) < 0.49 * kFs))
-                continue;
-            std::complex<double> amp[2];
-            for (int ch = 0; ch < 2; ++ch)
+            const auto blend = pm.bodyBlend (s.partVelocity[q]);
+            std::vector<float> gains ((size_t) std::max (1, pm.bodyBands()));
+            pm.bodyGainsDb (a, blend, gains.data());
+            for (int p = 0; p < pm.bodyPoles(); ++p)
             {
-                float lm = 0, ph = 0;
-                if (pm.bodyLogAmplitude (a, p, ch, blend, gains.data(), lm, ph))
-                    amp[ch] = std::polar (std::exp ((double) lm), (double) ph);
+                if (pm.bodyKind (p) == PianoModel::kBodyNoiseFloor || ! ((double) pm.bodyFreq (p) < 0.49 * kFs))
+                    continue;
+                std::complex<double> amp[2];
+                const double weight = weightAt ((double) pm.bodyFreq (p));
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    float lm = 0, ph = 0;
+                    if (pm.bodyLogAmplitude (a, p, ch, blend, gains.data(), lm, ph))
+                        amp[ch] = std::polar (std::exp ((double) lm) * weight, (double) ph);
+                }
+                add (amp[0], amp[1], pm.bodyDecay (p), pm.bodyFreq (p),
+                     (long) (partSample - s.onsetSample) + s.delaySamples, 0.0);
             }
-            add (amp[0], amp[1], pm.bodyDecay (p), pm.bodyFreq (p), (long) s.delaySamples, 0.0);
         }
-    }
-    if (strike)
-    {
-        const auto blend = pm.strikeBlend (s.velocity);
-        for (int i = 0; i < pm.strikeModeCount (a); ++i)
+        if (strike)
         {
-            if (! ((double) pm.strikeFreq (a, i) < 0.49 * kFs))
-                continue;
-            const auto al = pm.strikeAmplitudeAt (a, i, blend, 0), ar = pm.strikeAmplitudeAt (a, i, blend, 1);
-            const double ti = s.onsetSeconds - pm.strikePre() + pm.strikeDelaySteps (a, i) * pm.strikeStep();
-            const double ki = std::ceil (ti * kFs - 1.0e-9);
-            add (std::complex<double> (al.real(), al.imag()), std::complex<double> (ar.real(), ar.imag()),
-                 pm.strikeDecay (a, i), pm.strikeFreq (a, i), (long) (ki - s.onsetSample) + s.delaySamples, ti);
+            const auto blend = pm.strikeBlend (s.partVelocity[q]);
+            for (int i = 0; i < pm.strikeModeCount (a); ++i)
+            {
+                const double tr = pm.strikeFollowsBody (a, i) ? 1.0 : s.transpose;
+                const double f = (double) pm.strikeFreq (a, i) * tr;
+                if (! (f < 0.49 * kFs))
+                    continue;
+                const auto al = pm.strikeAmplitudeAt (a, i, blend, 0), ar = pm.strikeAmplitudeAt (a, i, blend, 1);
+                const double weight = weightAt ((double) pm.strikeFreq (a, i));
+                const double ti = s.onsetSeconds + (s.partOnset[q] + pm.strikeDelaySteps (a, i) * pm.strikeStep() - pm.strikePre()
+                                                    - s.onsetSeconds) / tr;
+                const double ki = std::ceil (ti * kFs - 1.0e-9);
+                add (std::complex<double> (al.real(), al.imag()) * weight, std::complex<double> (ar.real(), ar.imag()) * weight,
+                     pm.strikeDecay (a, i) * tr, f, (long) (ki - s.onsetSample) + s.delaySamples, ti);
+            }
         }
     }
 }
@@ -882,15 +947,16 @@ void testPianoBody()
     }
 
     // Exactness: the float bank and pool against a double-precision synthesis of the same poles (G + K),
-    // at stored and interpolated velocities, with the strings' first sample late by a jitter.
+    // at layer centres and between them (B20: the two layers' crossfade), with the strings' first sample late by
+    // a jitter, and on transposed keys (the strike modes but the class G companions follow the strings).
     int d = 0;
-    const int cases[4][3] = { { 21, 50, 0 }, { 60, 60, 17 }, { 75, 124, 5 }, { 105, 92, 31 } };
+    const int cases[6][3] = { { 21, 50, 0 }, { 60, 60, 17 }, { 75, 124, 5 }, { 105, 92, 31 }, { 104, 124, 9 }, { 32, 64, 3 } };
     std::vector<float> l, r;
     std::vector<double> rl, rr;
     for (const auto& c : cases)
     {
         const int a = pm.nearestAnchor (c[0], d);
-        const auto s = bodyStrikeFor (a, (float) c[1], c[2]);
+        const auto s = bodyStrikeFor (a, (float) c[1], c[2], d);
         PianoBody body;
         body.prepare (kFs);
         body.setStereoWidth (0.7f);
@@ -906,10 +972,11 @@ void testPianoBody()
                 early += (double) l[t] * l[t] + (double) r[t] * r[t];
         }
         const double nullDb = 10.0 * std::log10 (err / std::max (sig, 1.0e-30));
-        std::printf ("  anchor %d V=%d (strings from sample %d): %d poles, %d strike modes, body vs synthesis %.1f dB\n",
-                     pm.anchorKey (a), c[1], c[2], body.getGlobalPoles(), pm.strikeModeCount (a), nullDb);
-        CHECK (nullDb < -60.0 && sig > 0.0, "anchor %d V=%d: the body is the model (%f dB)", pm.anchorKey (a), c[1], nullDb);
-        CHECK (early == 0.0, "anchor %d: nothing before the strings' first sample", pm.anchorKey (a));
+        std::printf ("  key %d (anchor %d %+d) V=%d (%d part%s, strings from sample %d): %d poles, %d strike modes, body vs synthesis %.1f dB\n",
+                     c[0], pm.anchorKey (a), d, c[1], s.parts, s.parts == 1 ? "" : "s", c[2], body.getGlobalPoles(),
+                     pm.strikeModeCount (a), nullDb);
+        CHECK (nullDb < -60.0 && sig > 0.0, "key %d V=%d: the body is the model (%f dB)", c[0], c[1], nullDb);
+        CHECK (early == 0.0, "key %d: nothing before the strings' first sample", c[0]);
     }
 
     // The strike's controls on the body: re-contacts are delayed, scaled copies; hammer revoicing and
@@ -2288,6 +2355,75 @@ void testPianoModelHelpers()
     CHECK (worst == 0.0, "a centre returns the layer's own fit (diff %g)", worst);
     const float on = pm.onsetAt (a, pm.layerBlend (64.0f));
     CHECK (std::abs (on - 0.5f * (pm.onset (a, 7) + pm.onset (a, 8))) < 1e-9f, "onset blend");
+
+    // B20, the crossfade: a centre, below layer 1 and above layer 16 play one part at the velocity itself; between
+    // two centres both layers at their centres, weights 1 - w_b and w_b per third-octave band,
+    // w_b = (r_b^a - 1) / (r_b - 1) for the layers' amplitude ratio r_b in the band, so two coherent layers sound
+    // at r_b^a there: (1 - w) + w r = r^a.
+    CHECK (PianoModel::crossfadeBand (31.25) == 0 && PianoModel::crossfadeBand (10.0) == 0
+           && PianoModel::crossfadeBand (62.5 * 1.0001) == 3 && PianoModel::crossfadeBand (62.5 * 0.9999) == 2
+           && PianoModel::crossfadeBand (1000.0) == 15 && PianoModel::crossfadeBand (20000.0) == PianoModel::kCrossfadeBands - 1,
+           "crossfade bands: third octaves from 31.25 Hz");
+    for (const float v : { 60.0f, 7.0f, 127.0f })
+    {
+        const auto x = pm.crossfade (a, v);
+        bool ones = true;
+        for (int k = 0; k < PianoModel::kCrossfadeBands; ++k)
+            ones = ones && x.weight[0][k] == 1.0f;
+        CHECK (x.count == 1 && x.velocity[0] == v && ones && x.layer[0] == pm.layerBlend (v).layer[0],
+               "crossfade at V %.0f: one part", (double) v);
+    }
+    {
+        const auto x = pm.crossfade (a, 64.0f);
+        CHECK (x.count == 2 && x.layer[0] == 7 && x.layer[1] == 8 && x.velocity[0] == 60.0f && x.velocity[1] == 68.0f,
+               "crossfade at V 64: layers 8 and 9 at 60 and 68");
+        double worst = 0.0, worstSum = 0.0;
+        for (int k = 0; k < PianoModel::kCrossfadeBands; ++k)
+        {
+            const double e0 = pm.layerEnergy (a, 7, k), e1 = pm.layerEnergy (a, 8, k);
+            const double r = e0 > 0.0 && e1 > 0.0 ? std::sqrt (e1 / e0) : 1.0;
+            const double w = std::abs (r - 1.0) < 1e-4 ? 0.5 : (std::pow (r, 0.5) - 1.0) / (r - 1.0);
+            worst = std::max (worst, std::abs ((double) x.weight[1][k] - w));
+            worstSum = std::max (worstSum, std::abs ((double) x.weight[0][k] + (double) x.weight[1][k] - 1.0));
+            CHECK (std::abs ((1.0 - w) + w * r - std::sqrt (r)) < 1e-9, "the crossfade's level in band %d is r^a", k);
+        }
+        CHECK (worst < 1e-6 && worstSum < 1e-6, "crossfade at V 64: w_b (r_b^a - 1) / (r_b - 1) (worst %g, sum %g)", worst, worstSum);
+        CHECK (PianoModel::crossfadeWeight (1.0, 0.3) == 0.3 && std::abs (PianoModel::crossfadeWeight (4.0, 0.5) - 1.0 / 3.0) < 1e-12,
+               "crossfade weight");
+    }
+    // The layer energies rise with the layers (louder is louder), every anchor; every pole has its band.
+    int falls = 0;
+    for (int k = 0; k < pm.numAnchors(); ++k)
+    {
+        double e0 = 0.0, e15 = 0.0;
+        for (int b = 0; b < PianoModel::kCrossfadeBands; ++b)
+        {
+            e0 += pm.layerEnergy (k, 0, b);
+            e15 += pm.layerEnergy (k, 15, b);
+        }
+        if (! (e15 > e0 && e0 > 0.0))
+            ++falls;
+    }
+    CHECK (falls == 0, "layer 16 holds more energy than layer 1 at every anchor (%d not)", falls);
+    int badBands = 0;
+    for (int p = 0; p < pm.bodyPoles(); ++p)
+        if (pm.bodyCrossfadeBand (p) != PianoModel::crossfadeBand ((double) pm.bodyFreq (p)))
+            ++badBands;
+    CHECK (badBands == 0, "every class G pole's crossfade band is its frequency's (%d not)", badBands);
+    // The strike modes that stay with the body on a transposed key: those on a class G pole's frequency.
+    int companions = 0, total = 0;
+    for (int k = 0; k < pm.numAnchors(); ++k)
+        for (int i = 0; i < pm.strikeModeCount (k); ++i, ++total)
+            if (pm.strikeFollowsBody (k, i))
+            {
+                ++companions;
+                bool found = false;
+                for (int p = 0; p < pm.bodyPoles() && ! found; ++p)
+                    found = std::abs ((double) pm.bodyFreq (p) - (double) pm.strikeFreq (k, i)) <= 1.0e-6 * (double) pm.strikeFreq (k, i);
+                CHECK (found, "anchor %d strike mode %d: a G companion on a pole", pm.anchorKey (k), i);
+            }
+    std::printf ("  %d of %d strike modes are class G companions\n", companions, total);
+    CHECK (companions > 0 && companions < total, "some strike modes are G companions, most are not");
 }
 
 void testPerformance()

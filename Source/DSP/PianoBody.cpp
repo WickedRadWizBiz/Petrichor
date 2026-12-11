@@ -20,6 +20,8 @@
 namespace petrichor
 {
 
+static_assert (BodyStrike::kBands == PianoModel::kCrossfadeBands, "a strike carries one weight per crossfade band");
+
 namespace
 {
     constexpr double kPiD = 3.14159265358979323846;
@@ -64,6 +66,7 @@ void PianoBody::prepare (double sampleRate)
         v->assign (padded, 0.0f);
     gSigma.assign (padded, 0.0);
     gOmega.assign (padded, 0.0);
+    gBand.assign (padded, 0);
     for (int i = 0; i < numPoles; ++i)
     {
         const int p = order[(size_t) i];
@@ -71,17 +74,18 @@ void PianoBody::prepare (double sampleRate)
         gSigma[(size_t) i] = (double) pm.bodyDecay (p);
         gOmega[(size_t) i] = kTwoPiD * (double) pm.bodyFreq (p);
         gAlpha[(size_t) i] = atmos::absorptionCoefficient (pm.bodyFreq (p));
+        gBand[(size_t) i] = (std::uint8_t) pm.bodyCrossfadeBand (p);
         makePole (gSigma[(size_t) i], gOmega[(size_t) i], fs, gZr[(size_t) i], gZi[(size_t) i], gCr[(size_t) i], gCi[(size_t) i]);
     }
     bandGains.assign ((size_t) std::max (1, pm.bodyBands()), 0.0f);
     pending.assign ((size_t) kMaxPending, Pending{});
 
-    // Class K pool and the strike staging (one anchor's modes x the hammer's taps).
+    // Class K pool and the strike staging (one anchor's modes x the crossfade's two parts x the hammer's taps).
     for (auto* v : { &kZr, &kZi, &kCr, &kCi, &kLr, &kLi, &kRr, &kRi, &kInjLr, &kInjLi, &kInjRr, &kInjRi })
         v->assign ((size_t) kPoolSlots, 0.0f);
     kStart.assign ((size_t) kPoolSlots, -1);
     kTag.assign ((size_t) kPoolSlots, 0);
-    staged.assign ((size_t) std::max ({ 1, pm.maxStrikeModes() * BodyStrike::kMaxTaps,
+    staged.assign ((size_t) std::max ({ 1, 2 * pm.maxStrikeModes() * BodyStrike::kMaxTaps,
                                         pm.maxReleaseLocals() + pm.maxReleaseAtoms(), pm.maxPedalModes(),
                                         pm.maxHarmLocals() + pm.maxHarmAtoms(), kMaxFade }),
                    Staged{});
@@ -193,64 +197,87 @@ void PianoBody::strike (const BodyStrike& in) noexcept
     else
         s.owner = -1;
 
-    // Class G: one injection per contact, each at its own sample.
+    // B20: the crossfade's parts (one layer, or two layers each at its own onset). A part's onset sample is its
+    // offset from the strike's first (the earliest part's), which lands at delaySamples.
+    s.parts = std::clamp (s.parts, 1, 2);
+    double partSample[2] {};
+    for (int q = 0; q < s.parts; ++q)
+        partSample[q] = std::ceil (s.partOnset[q] * fs - 1.0e-9);
+
+    // Class G: one injection per part and contact, each at its own sample.
     if (playGlobal && numPoles > 0)
-        for (int k = 0; k < taps; ++k)
+        for (int q = 0; q < s.parts; ++q)
         {
-            Pending e;
-            e.when = now + (int64_t) std::max (0, s.delaySamples + s.tapDelay[k]);
-            e.tap = k;
-            e.s = s;
-            if (pendingCount < kMaxPending)
-                pending[(size_t) pendingCount++] = e;
-            else
-                inject (e, now);    // more than kMaxPending contacts in flight: this one lands at once
+            const int lead = std::max (0, (int) (partSample[q] - s.onsetSample));
+            for (int k = 0; k < taps; ++k)
+            {
+                Pending e;
+                e.when = now + (int64_t) std::max (0, s.delaySamples + lead + s.tapDelay[k]);
+                e.tap = k;
+                e.part = q;
+                e.s = s;
+                if (pendingCount < kMaxPending)
+                    pending[(size_t) pendingCount++] = e;
+                else
+                    inject (e, now);    // more than kMaxPending contacts in flight: this one lands at once
+            }
         }
 
-    // Class K: every strike mode (x contact) staged with its exact first sample and its value there.
+    // Class K: every strike mode of every part (x contact) staged with its exact first sample and its value there.
     const int a = s.anchor;
     const int modes = pm.strikeModeCount (a);
     if (! playStrike || modes <= 0)
         return;
-    const auto blend = pm.strikeBlend (s.velocity);
     const double pre = pm.strikePre(), step = pm.strikeStep();
     const double dist = (double) std::max (s.absorbingDistance, 0.0f);
+    const double tr = s.transpose > 0.0 ? s.transpose : 1.0;
     int count = 0;
-    for (int i = 0; i < modes; ++i)
+    for (int q = 0; q < s.parts; ++q)
     {
-        const double f = (double) pm.strikeFreq (a, i);
-        if (! (f < 0.49 * fs))
-            continue;
-        const std::complex<float> ampL = pm.strikeAmplitudeAt (a, i, blend, 0);
-        const std::complex<float> ampR = pm.strikeAmplitudeAt (a, i, blend, 1);
-        if (std::norm (ampL) + std::norm (ampR) <= 0.0f)
-            continue;
-        const double sigma = (double) pm.strikeDecay (a, i), omega = kTwoPiD * f;
-        // Its start t_i in the anchor's frame and its first sample, relative to the strings' (model.synth's rule).
-        const double ti = s.onsetSeconds - pre + (double) pm.strikeDelaySteps (a, i) * step;
-        const double ki = std::ceil (ti * fs - 1.0e-9);
-        double offset = (double) s.delaySamples + (ki - s.onsetSample);
-        double dt = ki / fs - ti;                    // first sample - t_i, in [0, 1 / fs)
-        if (offset < 0.0)
+        const auto blend = pm.strikeBlend (s.partVelocity[q]);
+        for (int i = 0; i < modes; ++i)
         {
-            dt -= offset / fs;                       // earlier than the strike itself: starts late, on its own curve
-            offset = 0.0;
-        }
-        float zr, zi, cr, ci;
-        makePole (sigma, omega, fs, zr, zi, cr, ci);
-        const double baseLog = std::log ((double) s.gain) - sigma * dt - (double) atmos::absorptionCoefficient ((float) f) * dist;
-        for (int k = 0; k < taps && count < (int) staged.size(); ++k)
-        {
-            double lr, li;
-            tapFactor (s, k, sigma, omega, lr, li);
-            const std::complex<float> c = (std::complex<float>) std::polar (std::exp (baseLog + lr), std::fmod (omega * dt + li, kTwoPiD));
-            const std::complex<float> l = ampL * c, r = ampR * c;
-            auto& st = staged[(size_t) count++];
-            st.zr = zr; st.zi = zi; st.cr = cr; st.ci = ci;
-            st.lr = l.real(); st.li = l.imag(); st.rr = r.real(); st.ri = r.imag();
-            st.start = (int) offset + s.tapDelay[k];
-            st.tag = 0;
-            st.energy = std::norm (l) + std::norm (r);
+            // A transposed key: every mode but the class G companions follows the strings, as resampling about the
+            // strike's pivot (the earliest part's onset).
+            const double r = tr != 1.0 && ! pm.strikeFollowsBody (a, i) ? tr : 1.0;
+            const double f = (double) pm.strikeFreq (a, i) * r;
+            if (! (f < 0.49 * fs))
+                continue;
+            const std::complex<float> ampL = pm.strikeAmplitudeAt (a, i, blend, 0);
+            const std::complex<float> ampR = pm.strikeAmplitudeAt (a, i, blend, 1);
+            // the part's weight in the mode's crossfade band (its frequency in the anchor's frame)
+            const float weight = s.partWeight[q][PianoModel::crossfadeBand ((double) pm.strikeFreq (a, i))];
+            if (std::norm (ampL) + std::norm (ampR) <= 0.0f || ! (weight > 0.0f))
+                continue;
+            const double partLog = std::log ((double) s.gain * (double) weight);
+            const double sigma = (double) pm.strikeDecay (a, i) * r, omega = kTwoPiD * f;
+            // Its start t_i in the anchor's frame (transposed: p + (t_i - p) / r about the pivot p, one for both
+            // parts so that they stay coherent) and its first sample, relative to the strike's (model.synth's rule).
+            const double ti = s.onsetSeconds + (s.partOnset[q] + (double) pm.strikeDelaySteps (a, i) * step - pre - s.onsetSeconds) / r;
+            const double ki = std::ceil (ti * fs - 1.0e-9);
+            double offset = (double) s.delaySamples + (ki - s.onsetSample);
+            double dt = ki / fs - ti;                // first sample - t_i, in [0, 1 / fs)
+            if (offset < 0.0)
+            {
+                dt -= offset / fs;                   // earlier than the strike itself: starts late, on its own curve
+                offset = 0.0;
+            }
+            float zr, zi, cr, ci;
+            makePole (sigma, omega, fs, zr, zi, cr, ci);
+            const double baseLog = partLog - sigma * dt - (double) atmos::absorptionCoefficient ((float) f) * dist;
+            for (int k = 0; k < taps && count < (int) staged.size(); ++k)
+            {
+                double lr, li;
+                tapFactor (s, k, sigma, omega, lr, li);
+                const std::complex<float> c = (std::complex<float>) std::polar (std::exp (baseLog + lr), std::fmod (omega * dt + li, kTwoPiD));
+                const std::complex<float> l = ampL * c, rr = ampR * c;
+                auto& st = staged[(size_t) count++];
+                st.zr = zr; st.zi = zi; st.cr = cr; st.ci = ci;
+                st.lr = l.real(); st.li = l.imag(); st.rr = rr.real(); st.ri = rr.imag();
+                st.start = (int) offset + s.tapDelay[k];
+                st.tag = 0;
+                st.energy = std::norm (l) + std::norm (rr);
+            }
         }
     }
     admitStaged (count);
@@ -277,6 +304,7 @@ void PianoBody::admitStaged (int count) noexcept
     // A full pool recycles its quietest slots: the current energy of a sounding slot, the start energy of a
     // waiting one, ranked together with the new modes.
     const int excess = poolCount + count - kPoolSlots;
+    const int ranked = poolCount;            // staged mode j is ranked at ranked + j (the pool before compaction)
     if (excess > 0)
     {
         const int total = poolCount + count;
@@ -322,7 +350,7 @@ void PianoBody::admitStaged (int count) noexcept
     }
     for (int j = 0; j < count; ++j)
     {
-        if (excess > 0 && dropped[(size_t) (poolCount + j)] != 0)
+        if (excess > 0 && dropped[(size_t) (ranked + j)] != 0)
             continue;
         if (poolCount >= kPoolSlots)
             break;
@@ -647,7 +675,8 @@ void PianoBody::inject (const Pending& e, int64_t at) noexcept
     const auto& pm = PianoModel::instance();
     const BodyStrike& s = e.s;
     const int a = s.anchor;
-    const auto blend = pm.bodyBlend (s.velocity);
+    const int part = std::clamp (e.part, 0, 1);
+    const auto blend = pm.bodyBlend (s.partVelocity[part]);
     const float* gains = nullptr;
     if (pm.bodyForm() == PianoModel::kBodyRank1)
     {
@@ -669,14 +698,18 @@ void PianoBody::inject (const Pending& e, int64_t at) noexcept
         shR = sRr.data() + base;
         shRi = sRi.data() + base;
     }
-    // Each pole's value at the strings' first sample, t_on = onsetSample / fs in the anchor's frame:
-    // A e^(lambda t_on) x e^(-alpha(f) x) x tap factor x gain, added to the state that is output next.
-    const double tOn = s.onsetSample / fs;
+    // Each pole's value at the part's first sample, t_on = its onset sample / fs in the anchor's frame:
+    // A e^(lambda t_on) x e^(-alpha(f) x) x tap factor x gain x the part's weight, added to the state that is
+    // output next.
+    const double tOn = std::ceil (s.partOnset[part] * fs - 1.0e-9) / fs;
     const double dist = (double) std::max (s.absorbingDistance, 0.0f);
-    const double gainLog = std::log ((double) s.gain);
+    const double gainLog = std::log ((double) std::max (s.gain, 1.0e-30f));
     for (int i = 0; i < numPoles; ++i)
     {
         const int p = poleIndex[(size_t) i];
+        const float weight = s.partWeight[part][gBand[(size_t) i]];   // the part's weight in the pole's band
+        if (! (weight > 0.0f))
+            continue;
         float lmL, phL, lmR, phR;
         const bool okL = pm.bodyLogAmplitude (a, p, 0, blend, gains, lmL, phL);
         const bool okR = pm.bodyLogAmplitude (a, p, 1, blend, gains, lmR, phR);
@@ -685,7 +718,7 @@ void PianoBody::inject (const Pending& e, int64_t at) noexcept
         const double sigma = gSigma[(size_t) i], omega = gOmega[(size_t) i];
         double lr, li;
         tapFactor (s, e.tap, sigma, omega, lr, li);
-        const double common = gainLog - sigma * tOn - (double) gAlpha[(size_t) i] * dist + lr;
+        const double common = gainLog + std::log ((double) weight) - sigma * tOn - (double) gAlpha[(size_t) i] * dist + lr;
         const double turn = std::fmod (omega * tOn + li, kTwoPiD);
         if (okL)
         {

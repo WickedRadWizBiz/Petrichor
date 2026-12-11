@@ -233,6 +233,7 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
 
     float hammerEnergy = 0.0f;
     bodyStrike = BodyStrike{};
+    maskStart = maskEnd = maskPos = 0;
     if (modelStrike)
         strikeModel (midiKey, k, v, c, h, s, absorbingDistance, hammerEnergy);
     else
@@ -520,14 +521,31 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     const float decayScale = std::max (s.decayScale, 0.05f);
     const float fLimit = 0.49f * fs;
 
-    // Velocity: the model's layer blend at the MIDI velocity (exact at the layer centres).
+    // Velocity (B20): the model's crossfade at the MIDI velocity - one part (a layer centre, below layer 1 or
+    // above layer 16), or the two neighbouring layers, each whole at its centre's velocity and its own onset,
+    // weights 1 - w_b and w_b in each mode's third-octave band.
     const float midiVelocity = std::round (v * 127.0f * 1000.0f) / 1000.0f;
-    const auto blend = pm.layerBlend (midiVelocity);
-    // The fitted amplitudes are referenced to the anchor's common onset frame; the sound starts at
-    // the layer's onset, rounded up to the sample grid (as the reference renderer does). The voice
-    // places that onset on the contact's first sample (after the hammer jitter).
-    const double onsetSamples = std::ceil ((double) pm.onsetAt (a, blend) * (double) fs - 1.0e-9);
+    const auto xf = pm.crossfade (a, midiVelocity);
+    PianoModel::LayerBlend blend[2];
+    double partOnset[2] {}, partSample[2] {};
+    for (int q = 0; q < xf.count; ++q)
+    {
+        blend[q] = pm.layerBlend (xf.velocity[q]);
+        partOnset[q] = (double) pm.onsetAt (a, blend[q]);
+        partSample[q] = std::ceil (partOnset[q] * (double) fs - 1.0e-9);
+    }
+    // The fitted amplitudes are referenced to the anchor's common onset frame; the sound starts at the
+    // earliest part's onset, rounded up to the sample grid (as the reference renderer does). The voice
+    // places that onset on the contact's first sample (after the hammer jitter). The strings play both
+    // parts' sum from there; the later part's share is masked until its own onset (renderMask()).
+    const int early = xf.count == 2 && partSample[1] < partSample[0] ? 1 : 0, late = 1 - early;
+    const double onsetSamples = partSample[early];
     const double tOn = onsetSamples / (double) fs;
+    // A transposed key resamples both parts about one pivot, the earliest part's onset p (so that they stay
+    // coherent): a part's strings start at p + (o - p) / 2^(d/12).
+    const double pivot = partOnset[early];
+    const double lateSample = std::ceil ((pivot + (partOnset[late] - pivot) / tr) * (double) fs - 1.0e-9);
+    const bool masked = xf.count == 2 && lateSample > onsetSamples && stepAt >= 0;
 
     // The body's hand-over (PianoBody, classes G and K): the anchor and velocity (not transposed: the body and
     // the strike belong to the anchor), the strings' onset sample in the anchor's frame and where it lands
@@ -536,9 +554,18 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     bodyStrike.valid = true;
     bodyStrike.anchor = a;
     bodyStrike.velocity = midiVelocity;
-    bodyStrike.onsetSeconds = (double) pm.onsetAt (a, blend);
+    bodyStrike.parts = xf.count;
+    for (int q = 0; q < xf.count; ++q)
+    {
+        bodyStrike.partVelocity[q] = xf.velocity[q];
+        for (int k = 0; k < PianoModel::kCrossfadeBands; ++k)
+            bodyStrike.partWeight[q][k] = xf.weight[q][k];
+        bodyStrike.partOnset[q] = partOnset[q];
+    }
+    bodyStrike.onsetSeconds = partOnset[early];
     bodyStrike.onsetSample = onsetSamples;
     bodyStrike.delaySamples = std::max (stepAt, 0);
+    bodyStrike.transpose = tr;
     bodyStrike.gain = (1.0f - c) * dbToGain (kModelGainDb);
     bodyStrike.absorbingDistance = absorbingDistance;
     bodyStrike.impulseRatio = h.impulse / std::max (h.impulseMeasured, 1.0e-6f);
@@ -565,8 +592,29 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         const double f = (double) pm.ratio (a, i) * f1 * tr * tune;
         if (! (f < (double) fLimit))
             continue;
-        const auto L = pm.amplitudeAt (a, i, blend, 0);
-        const auto R = pm.amplitudeAt (a, i, blend, 1);
+        // A transposed key: resampled about the pivot p (B20), the common frame's amplitude
+        // x exp(lambda (1 - 2^(d/12)) p) on the anchor's pole lambda.
+        std::complex<float> rot { 1.0f, 0.0f };
+        if (d != 0)
+            rot = (std::complex<float>) std::exp (std::complex<double> (-(double) pm.decay (a, i), 2.0 * 3.14159265358979323846 * (double) pm.ratio (a, i) * f1)
+                                                  * ((1.0 - tr) * pivot));
+        // the parts' weights in the mode's crossfade band (its frequency in the anchor's frame)
+        const int band = PianoModel::crossfadeBand ((double) pm.ratio (a, i) * f1);
+        const auto L0 = pm.amplitudeAt (a, i, blend[0], 0) * xf.weight[0][band] * rot;
+        const auto R0 = pm.amplitudeAt (a, i, blend[0], 1) * xf.weight[0][band] * rot;
+        auto L = L0, R = R0;
+        std::complex<float> xL, xR;                   // the later part's share (the mask)
+        if (xf.count == 2)
+        {
+            const auto L1 = pm.amplitudeAt (a, i, blend[1], 0) * xf.weight[1][band] * rot;
+            const auto R1 = pm.amplitudeAt (a, i, blend[1], 1) * xf.weight[1][band] * rot;
+            L = L0 + L1;
+            R = R0 + R1;
+            xL = late == 1 ? L1 : L0;
+            xR = late == 1 ? R1 : R0;
+        }
+        ms.xLr[n] = xL.real(); ms.xLi[n] = xL.imag();
+        ms.xRr[n] = xR.real(); ms.xRi[n] = xR.imag();
         ms.freq[n] = f;
         ms.sigma[n] = (float) ((double) pm.decay (a, i) * tr) / decayScale;
         ms.aLr[n] = L.real(); ms.aLi[n] = L.imag();
@@ -921,6 +969,41 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         noteRe[i] = noteState.real();
         noteIm[i] = noteState.imag();
         hammerEnergy += std::norm (D);
+
+        // The mask (B20): minus the later part's share of I, in the output's mid and side as tMid / tSide, from
+        // the strike's onset sample. It follows the first contact's revoicing, g_0 F_cur / F_meas (the closed
+        // form of the gamma pulses; 1 at default settings); the re-contacts' copies are not masked.
+        cfloat xm (0.0f, 0.0f), xs (0.0f, 0.0f);
+        if (masked && src >= 0)
+        {
+            const double angle = 2.0 * 3.14159265358979323846 * ms.hz[i] * tOn;
+            const cfloat eOn = (cfloat) std::polar (std::exp (-(double) ms.decay[i] * tOn), angle);
+            const cfloat XL (ms.xLr[src], ms.xLi[src]), XR (ms.xRr[src], ms.xRi[src]);
+            cfloat f = -ms.gainI[i] * eOn * (tapCount > 0 ? tapGain[0] : 1.0f);
+            if (h.impulse != h.impulseMeasured || h.corner != h.cornerMeasured)
+            {
+                const double w = 2.0 * 3.14159265358979323846 * ms.hz[i];
+                const double xMeas = w / (2.0 * 3.14159265358979323846 * (double) h.cornerMeasured);
+                const double xCur = w / (2.0 * 3.14159265358979323846 * (double) h.corner);
+                const double kappa = (double) h.order;
+                const double mag = (double) h.impulse / std::max ((double) h.impulseMeasured, 1.0e-6)
+                                 * std::exp (0.5 * kappa * (std::log1p (xMeas * xMeas) - std::log1p (xCur * xCur)));
+                f *= (cfloat) std::polar (mag, kappa * (std::atan (xMeas) - std::atan (xCur)));
+            }
+            xm = f * 0.5f * (XL + XR);
+            xs = f * 0.5f * (XL - XR) / kRecordedWidth;
+        }
+        maskMr[i] = xm.real(); maskMi[i] = xm.imag();
+        maskSr[i] = xs.real(); maskSi[i] = xs.imag();
+        maskUr[i] = 1.0f; maskUi[i] = 0.0f;
+    }
+    for (int i = m; i < kMaxModes; ++i)
+        maskMr[i] = maskMi[i] = maskSr[i] = maskSi[i] = maskUr[i] = maskUi[i] = 0.0f;
+    if (masked)
+    {
+        maskStart = stepAt;
+        maskEnd = stepAt + (int) (lateSample - onsetSamples);
+        maskPos = 0;
     }
 
     // The crack drives the modes by their shape, relative to the strike: per unit impulse it delivers the
@@ -1840,6 +1923,50 @@ void PianoVoice::render (float* out, int numSamples) noexcept
     }
 }
 
+void PianoVoice::renderMask (int n) noexcept
+{
+    // The crossfade's mask (strikeModel()): samples [maskStart, maskEnd) since the strike, on the live poles, through
+    // the output coefficients' weight, width and level hold, into the chunk's accumulators.
+    const int from = std::max (0, maskStart - maskPos), to = std::min (n, maskEnd - maskPos);
+    maskPos += n;
+    if (from >= to)
+        return;
+    const float W = stereoWidth, gm = gainMid, gs = gainSide;
+    for (int base = 0; base < numModes; base += kLanes)
+    {
+        alignas (32) float ur[kLanes], ui[kLanes], ar[kLanes], ai[kLanes];
+        alignas (32) float lr[kLanes], li[kLanes], rr[kLanes], ri[kLanes];
+        for (int j = 0; j < kLanes; ++j)
+        {
+            const int i = base + j;
+            const float w = weight[i];
+            const float mr = gm * maskMr[i], mi = gm * maskMi[i], dr = gs * W * maskSr[i], di = gs * W * maskSi[i];
+            lr[j] = w * (mr + dr); li[j] = w * (mi + di);
+            rr[j] = w * (mr - dr); ri[j] = w * (mi - di);
+            ur[j] = maskUr[i];     ui[j] = maskUi[i];
+            ar[j] = zr[i];         ai[j] = zi[i];
+        }
+        for (int t = from; t < to; ++t)
+        {
+            float* aL = accL[t];
+            float* aR = accR[t];
+            for (int j = 0; j < kLanes; ++j)
+            {
+                aL[j] += lr[j] * ur[j] - li[j] * ui[j];
+                aR[j] += rr[j] * ur[j] - ri[j] * ui[j];
+                const float nr = ur[j] * ar[j] - ui[j] * ai[j], nq = ur[j] * ai[j] + ui[j] * ar[j];
+                ur[j] = nr;
+                ui[j] = nq;
+            }
+        }
+        for (int j = 0; j < kLanes; ++j)
+        {
+            maskUr[base + j] = ur[j];
+            maskUi[base + j] = ui[j];
+        }
+    }
+}
+
 void PianoVoice::render (float* left, float* right, int numSamples) noexcept
 {
     int done = 0;
@@ -1956,6 +2083,9 @@ void PianoVoice::renderChunk (float* left, float* right, int n) noexcept
         }
     }
 
+    if (maskPos < maskEnd)
+        renderMask (n);
+
     // I: pull each mode from its float pole back onto the model's exact one, once per chunk
     // (s += s n log(z_exact / z_float); the correction is ~1e-8 per sample).
     if (poleCorrection)
@@ -2007,6 +2137,7 @@ void PianoVoice::renderChunk (float* left, float* right, int n) noexcept
                 thump = Thump{};
                 forceLength = forcePos = 0;
                 stepAt = -1;
+                maskStart = maskEnd = maskPos = 0;
                 referenceEnergy = energy = 0.0f;
                 return; // (the rain's detune is cleared by the next fresh strike)
             }

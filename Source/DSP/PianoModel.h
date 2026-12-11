@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -21,9 +23,11 @@ namespace petrichor
     Classes read: S strings (anchors, modes, 16 layers x 2 channels), G the global body bank (GLOB: poles shared
     by every key, amplitudes per anchor at the stored layers), K the strike modes (STRK: per anchor, a start
     delay per mode) and R the release (RELS: damper rates and release noise per key; PEDL: the sustain pedal's sound).
-    Velocity (B19): one rule for every class - log-magnitude linear and phase by the shortest arc between two layer
-    centres, in the anchor's common frame; below layer 1's centre the SFZ's own velocity gain re that centre
-    (1 + 0.73 ((v / 127)^2 - 1), amp_veltrack 73 %). resynth/model.py is the reference.
+    Velocity (B20): between two layer centres the note is the crossfade of the two layers, each whole at its own
+    onset, weighted per third-octave band (crossfade()); a layer centre plays its layer exactly; below layer 1's centre layer 1 x the SFZ's own
+    velocity gain re that centre (1 + 0.73 ((v / 127)^2 - 1), amp_veltrack 73 %); above layer 16 layer 16. The
+    per-class blends below (log-magnitude linear and phase by the shortest arc, B19) remain exact at the centres and
+    are class G's rule between its stored layers. resynth/model.py is the reference.
     A GLOB, STRK, RELS or PEDL section that is present but malformed invalidates the whole blob (as any corrupt
     section does).
 */
@@ -88,6 +92,45 @@ public:
     std::complex<float> amplitudeAt (int a, int m, const LayerBlend& blend, int channel) const noexcept;
     /** Onset in seconds for a blend (linear between the two layers). */
     float onsetAt (int a, const LayerBlend& blend) const noexcept;
+
+    /** B20: what a velocity plays - one part (a layer centre, below layer 1 or above layer 16: the velocity itself,
+        weight 1), or the crossfade of the two neighbouring layers, each whole (strings, body and strike modes, each
+        at its own onset) at its centre's velocity, with a weight per third-octave band (crossfadeBand() of a mode's
+        frequency in the anchor's frame): 1 - w_b and w_b, w_b = (r_b^a - 1) / (r_b - 1) for the position a between
+        the centres and the layers' amplitude ratio in the band r_b = sqrt (layerEnergy (j + 1, b) / layerEnergy (j, b)).
+        resynth/model.py KeyModel.crossfade is the reference. */
+    static constexpr int kCrossfadeBands = 27;           // third octaves from 31.25 Hz to 16 kHz
+    static constexpr double kCrossfadeBandLow = 31.25;   // Hz: band 0's lower edge (it also takes everything below)
+    /** floor (3 log2 (f / 31.25 Hz)) in [0, kCrossfadeBands) (model.py xf_band). */
+    static int crossfadeBand (double hz) noexcept
+    {
+        const double b = std::floor (3.0 * std::log2 (std::max (hz, 1.0e-9) / kCrossfadeBandLow));
+        return b < 0.0 ? 0 : (b >= (double) kCrossfadeBands ? kCrossfadeBands - 1 : (int) b);
+    }
+    struct Crossfade
+    {
+        int   count = 1;
+        int   layer[2] { 0, 0 };
+        float velocity[2] { 0.0f, 0.0f };  // the velocity each part plays at (layerBlend / bodyBlend / strikeBlend)
+        float weight[2][kCrossfadeBands] {};  // per crossfade band (one part: all 1)
+    };
+    Crossfade crossfade (int a, float velocity) const noexcept;
+    /** The crossfade's upper weight for the layers' amplitude ratio r at position a in [0, 1] (a when r is ~1). */
+    static double crossfadeWeight (double r, double a) noexcept;
+    /** Layer `layer`'s energy in crossfade band `band` over the first kCrossfadeSeconds, incoherently (sum |A|^2
+        (1 - e^(-2 sigma T)) / (2 sigma) over its strings, its class G without the noise floor, at the layer's
+        centre, and its strike modes in the band, both channels, not transposed): computed once at load. */
+    static constexpr double kCrossfadeSeconds = 0.5;
+    double layerEnergy (int a, int layer, int band) const noexcept
+    {
+        return inRange (a) && layer >= 0 && layer < kLayers && band >= 0 && band < kCrossfadeBands
+                 ? energies[((size_t) a * kLayers + (size_t) layer) * kCrossfadeBands + (size_t) band] : 0.0;
+    }
+    /** The crossfade band of a class G pole (crossfadeBand of its frequency). */
+    int bodyCrossfadeBand (int p) const noexcept
+    {
+        return p >= 0 && p < (int) poleBands.size() ? (int) poleBands[(size_t) p] : 0;
+    }
 
     const char* credit() const noexcept { return creditText.empty() ? "" : creditText.data(); }
 
@@ -161,6 +204,16 @@ public:
     std::complex<float> strikeAmplitudeAt (int a, int i, const StrikeBlend& b, int ch) const noexcept;
     /** The largest strike-mode count of any anchor (for sizing the engine's scratch). */
     int   maxStrikeModes() const noexcept;
+    /** B20: whether strike mode i is a build-up companion of a class G pole (its frequency within
+        kCompanionTolerance of a GLOB pole's): it stays with the body when a key is transposed; every other strike
+        mode is transposed with the strings, as resampling about the pivot p, the earliest part's onset (frequency
+        and decay x r = 2^(d / 12), start p + (t_i - p) / r, the same amplitude at its start; the strings'
+        amplitudes x exp(lambda (1 - r) p); one pivot for both parts of a crossfade keeps them coherent). */
+    static constexpr double kCompanionTolerance = 1.0e-6;
+    bool  strikeFollowsBody (int a, int i) const noexcept
+    {
+        return strikeOk (a, i) && companions[anchors[(size_t) a].strikeIndex + (size_t) i] != 0;
+    }
 
     //==========================================================================
     // Class R, the release (RELS, B11): per key the damper's two added decay rates (string modes below and above a
@@ -251,6 +304,7 @@ private:
         float onset[kLayers] {};
         std::size_t strgOffset = 0;   // byte offset of the first mode record in `bytes`
         std::size_t strkOffset = 0;   // byte offset of the first strike-mode record
+        std::size_t strikeIndex = 0;  // index of its first strike mode in `companions`
     };
 
     static constexpr std::size_t kModeRecord = 10 + (std::size_t) kLayers * kChannels * 4;   // 138
@@ -334,10 +388,15 @@ private:
     float readF32 (std::size_t at) const noexcept;
     std::int16_t readI16 (std::size_t at) const noexcept;
     bool parse() noexcept;
+    /** The tables derived at load (after parse): layer energies and the strike modes' companion flags. */
+    void derive();
 
     bool valid = false;
     std::vector<std::uint8_t> bytes;     // the whole blob (STRG, GLOB and STRK are decoded on lookup)
     std::vector<Anchor> anchors;
+    std::vector<double> energies;          // layerEnergy, anchor-major, then layer, then band
+    std::vector<std::uint8_t> poleBands;   // bodyCrossfadeBand
+    std::vector<std::uint8_t> companions;  // strikeFollowsBody, per strike mode of every anchor
     int centres[kLayers] {};
     float magStepDb = 0.01f;
     Glob glob;

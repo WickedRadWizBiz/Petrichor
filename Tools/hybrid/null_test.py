@@ -20,7 +20,10 @@ Null tests of the engine's Piano I (plan items B8 and B9), the scripted final au
             B19: also every window after the onset - 0-50 ms (where K lives), 50-300 ms, 0.3-1 s and 1 s to the end -
             must null to <= -40 dB on its own (a whole-render figure hides a loud window beside a long quiet
             tail), and the engine's peak (recording units) must stay under the recordings' ceiling: the loudest
-            recorded layer's peak of the key's anchor. The default velocities are layer centres and the midpoints
+            recorded layer's peak of the key's anchor. B20: a window whose reference is under WINDOW_FLOOR_DBFS in
+            the engine's file (its RMS x Piano I's gain x the master's) is scored against that floor: there the
+            residual is the 24-bit file's and the float states' own noise (A7 at V 14 is under -100 dBFS after 1 s),
+            not the model's. The default velocities are layer centres and the midpoints
             between them (the blend), the default keys the 8 gate keys and two keys that are not anchors (G#1 and
             G#7, beside the soft-layer cases A1 and A7: transposed anchors).
             The hammer's 0..1 ms jitter is an integer-sample delay of the whole note, so the alignment
@@ -72,13 +75,15 @@ def read_wav(path):
 
 
 WINDOWS = ((0.0, 0.05), (0.05, 0.3), (0.3, 1.0), (1.0, None))     # s after the onset (B19 per-window nulls)
+WINDOW_FLOOR_DBFS = -100.0   # B20: a window's reference energy is counted as at least this RMS level in the file
 
 
-def residual_db(engine, ref, max_lag, attack=None, onset=None):
+def residual_db(engine, ref, max_lag, attack=None, onset=None, floor_rms=0.0):
     """Best integer alignment of engine against ref (ref[i + lag] ~ engine[i], |lag| <= max_lag) and the
     residual energy ratio over the whole render (both channels) in dB; with attack = (start, length) also the
     ratio over ref[start:start + length] (None when not asked); with onset (a sample index of ref) the
-    ratio in each of WINDOWS (a list, as the fourth value)."""
+    ratio in each of WINDOWS (a list, as the fourth value), each window's reference energy counted as at least
+    floor_rms^2 per sample and channel (ref's units; B20: WINDOW_FLOOR_DBFS)."""
     n = min(len(engine), len(ref))
     a, b = engine[:n].sum(axis=1), ref[:n].sum(axis=1)
     size = 1 << int(np.ceil(np.log2(2 * n)))
@@ -105,7 +110,7 @@ def residual_db(engine, ref, max_lag, attack=None, onset=None):
         a0 = min(n, onset + int(round(t0 * 48000)))
         a1 = n if t1 is None else min(n, onset + int(round(t1 * 48000)))
         e = np.sum((shifted[a0:a1] - ref[a0:a1]) ** 2)
-        r = np.sum(ref[a0:a1] ** 2)
+        r = max(np.sum(ref[a0:a1] ** 2), floor_rms ** 2 * 2 * (a1 - a0))
         wins.append(10 * np.log10(max(e, 1e-300) / max(r, 1e-300)) if a1 > a0 else -300.0)
     return total, lag, att, wins
 
@@ -188,7 +193,8 @@ def main():
                 if np.any(e[:pre] != 0.0):
                     print(f"  {name:>3}: the {pre}-sample lead-in is not silent  FAIL")
                     ok = False
-                db, lag, att, wins = residual_db(e[pre:] / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)), on)
+                db, lag, att, wins = residual_db(e[pre:] / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)), on,
+                                                 10 ** (WINDOW_FLOOR_DBFS / 20) / gain)
                 peak, ceil = float(np.abs(e[pre:] / gain).max()), ceiling(key)
                 worst = max(worst, db, max(wins))
                 good = db <= -40.0 and max(wins) <= -40.0 and peak <= ceil
