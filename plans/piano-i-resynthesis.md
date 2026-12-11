@@ -816,6 +816,16 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   merged): the model changes and the crossfade's v2 (blob 3.98 MB). Taken to the user: close B21 here, or more rounds
   that bisect the model changes under the scan.
 
+**B21b Decay, keeping only what loses nothing (user, 2026-12-11: "more attempts on decay").** Opus. Depends: B21.
+- Goal: B21's gains (D1, F#7 / C8 layer-1 levels) without its losses. Take rounds 1-2's three model changes (the
+  hybrid-floor fix, the strings floor bound v2, the per-layer strike-mode refit at C6 / F#7 / C8) and round 3's
+  crossfade v2 from 5682f37 one at a time; attribute each of the scan's 65 losses to its change; narrow or fix each
+  change at its cause; keep only what passes the scan against the current model.
+- Check: scan_band_regression.py against the current model passes (no band more than 3 dB worse unless within 1.5 dB;
+  A7's 5.3-6.7 kHz rule); D1 above 1822 / 1895; the gate within +0.05 and no key's late window worse by > 0.3 dB; V1;
+  the strict test (crossfade v2 only if it is needed, blob <= 4,000,000 bytes); the late check; null test; offkeys;
+  R1-R3; Piano II bit-identical; k1v; CPU within 5 %; audit; determinism. Three rounds.
+
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the
   instrument itself never plays a recording.

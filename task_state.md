@@ -386,7 +386,8 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   worktree branch). Taken to the user: close B21 or more rounds.
 
 ## Next action
-- The user decides B21 (close it, or more rounds that bisect rounds 1-2's model changes under the band scan), then B13
+- B21b (user chose more attempts on decay, 2026-12-11): rounds 1-2's changes one at a time under the band scan,
+  keep only what loses nothing; then B13
   (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15 (A/B
   page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source).
   Web test build republished after each verified merge.
