@@ -423,4 +423,4 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 ## Next action
 - B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
   (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
-  carried: V1 at F#7 / C8 layer 1, -2.55 / -3.08 dB). Web test build republished after each verified merge (9: B21b).
+  carried: V1 at F#7 / C8 layer 1, -2.55 / -3.08 dB). Web test build republished after each verified merge (9: B21b, https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
