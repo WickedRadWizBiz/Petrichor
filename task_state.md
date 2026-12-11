@@ -407,9 +407,20 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   stays dropped; V1 at F#7 / C8 layer 1 stays carried. Round 2: make N lossless (refit partials keep the base's
   onset value first, then a narrower N, the global x(0) = 0 refit last).
 
+- B21b round 2: pass; merged (7ada9de, blob f1011a71, 3,173,565 bytes). The onset hold: the partials whose floors
+  the noise rule changes (C5 n2, D#5 n2 / n9, F#5 n1, A5 n2, F#6 n1) are refitted on their new poles with their
+  amplitudes' complex sum held to the current model's per layer and channel, so a partial's onset step, which the
+  body and strike fits are built around, is unchanged. Director, from a clean extract and build of ad3d0be: 0
+  warnings; blob = the builder's model (blob.py verify); tests 1963 checks, 0 failures (strict test included); scan
+  PASS (0 of 16,386 bands worse, A7's rule ok); D1 1822 -> 1839 of 1895, engine and Python, +17 / -0 (F#6 v1 at 0.5 s
+  +12.9 -> +0.1 dB, F#5 v1 at 3 s -4.4 -> 0.0); gate 1.71 / 1.90 / 0.57 / 0.2 unchanged, late per key worst +0.000 dB;
+  V1 as the base (F#7 / C8 layer 1 only); null, late check, offkeys PASS; R1-R3 2.75 / 2.93 / 2.87; Piano II and demos
+  bit-identical; k1v 0.67 / 0.93 dB (C5 V30 at max); audit PASS; CPU within noise; --calibrate 0 keys 72 / 78 / 90
+  -0.3 / +0.1 / +0.4 dB (B13 recalibrates). Own spot check (Welch): F#5 L5 / L8 / L11 39-50 Hz late -6.1 / -4.0 /
+  -1.0 -> -5.6 / -3.3 / -0.8 dB; F#6 L7 / L8 2-2.5 kHz first 100 ms -9.1 / -9.2 -> -9.8 / -8.8; F#6 L4 at 2 s +7.0 ->
+  -2.2. Kept out: the strings floor bound and the strike refit (V1 at F#7 / C8 layer 1 carried to B16's notes).
+
 ## Next action
-- B21b (user chose more attempts on decay, 2026-12-11): rounds 1-2's changes one at a time under the band scan,
-  keep only what loses nothing; then B13
-  (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15 (A/B
-  page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source).
-  Web test build republished after each verified merge.
+- B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
+  (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
+  carried: V1 at F#7 / C8 layer 1, -2.55 / -3.08 dB). Web test build republished after each verified merge (9: B21b).
