@@ -341,9 +341,25 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   B21 (a strike-mode refit fixes C8 only); (6) the 16-layer attack 2.06 is accepted as information: the gate's level
   gain on room-dominated soft layers (C6 v1-v3, A7 v1) is 7-11 dB high; with their own gain the mean is 1.87.
 
+- B20 round 3 (Opus 5.5 high, own worktree) passed. Each band's weight comes from the layers' coherent powers and
+  cross power as the strict test measures them (Hann 0.5 s, both channels), precomputed by resynth/xfade.py into a new
+  XFAD section (146 kB; blob 3,174,255 bytes, md5 c0af2f9d...; every other section byte-identical); w_b is the point
+  at fraction a along the band's path (level dB, kappa w), kappa = 0.5 dB x the centres' distance; the sound starts
+  between the two parts' onsets, at the dominant one's. The strict velocity test is in the suite at the default unison
+  1.2 ct and width 0.7. Director, independently: clean build, 0 warnings; 1971 checks, 0 failures; audit PASS; gate
+  1.71 / 1.90 / 0.57 / 0.2 (unchanged); R1 2.75, R2 2.93, R3 2.87 / 4.36 (unchanged); Piano II bit-identical (passage at
+  resonance 0 / 0.5, 70 held notes); k1v 0.67 / 0.70 dB; CPU 7.65 / 7.41 s vs main 7.73 / 6.93 s back to back (+2.7 %
+  mean). Every velocity on 12 keys against round 2: largest step lower on 7 keys (C8 1.55 -> 1.20, A7 1.32 -> 1.22,
+  G#7 1.27 -> 1.15 dB), higher by 0.001-0.020 dB on 5 (A0, 22, A1, C4, C6); C8's drop 0.46 -> 0.23 dB; peaks
+  unchanged; levels within 0.7 dB of round 2. Decisions: (1) accept the 0.02 dB excess (far below audibility; the
+  top keys gained up to 0.34 dB); (2) accept width 0.7 in the strict test as part of decision 1 (the recorded width,
+  what the player hears); at width 0 (mono) four band steps miss by 0.03-0.23 dB (C4 397 Hz, C7 50 Hz, G#7 31 / 39
+  Hz): information for B16's notes; (3) null_test's +1.0 dB centre ceiling at off-anchor keys G#1 / G#7 V124 is
+  accepted. Carried: F#7 / C8 layer-1 levels to B21; blob.py verify's RELS check reads B11's model_final/release/
+  (fails the same on round 2's blob): fix in B16. Merged (1c84b21).
+
 ## Next action
-- B6 round 2 (Opus 5.5 high, main tree): C4 attack level, A7 early, mean-based room split; then install its blob and
-  re-run the engine null + gate; then the Sonnet 5.5 high critic on the analysis code; then B12 (off-anchor keys,
-  velocity). B11 (release, dampers, pedal; Opus 5.5 high) started in its own worktree from b241ddc: new modules
-  release.py/pedal.py, RELS/PEDL sections appended in blob.py, no edits to strike.py/body.py/build_model.py. B17 merged (de9fb4e); web test build updated (artifact version 3). User decisions
-  pending: key balance (recorded by default).
+- B21 (note decay against the recordings: C6 / C7 decay, key 84's held level, F#7 / C8 layer-1 levels), then B13
+  (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15 (A/B
+  page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source).
+  Web test build republished after each verified merge.
