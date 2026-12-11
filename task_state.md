@@ -358,6 +358,20 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   accepted. Carried: F#7 / C8 layer-1 levels to B21; blob.py verify's RELS check reads B11's model_final/release/
   (fails the same on round 2's blob): fix in B16. Merged (1c84b21).
 
+- B21 rounds 1-2 (2026-12-11, not merged). Round 1 (hybrid-floor fix, floor bounds on S and G, check_decay.py D1):
+  D1 1822 -> 1846 / 1895 but the gate's partials 0.63 and late window 6.36, V1 (C6 drop, F#7 / C8 layer 1) and the
+  strict test (104 / 105) failed. Round 2 (candidate x1, blob cd5a865f: strings floor bound v2, G bound dropped,
+  layer-group K refit at C6 / F#7 / C8, null_test harness fix): gate 1.70 / 1.91 / 0.58 / 0.2, D1 1851, V1, null,
+  offkeys, R1-R3, Piano II, k1v, audit, CPU all pass; the strict test still fails on G#7 (9 steps, worst 2.44 dB)
+  and A7 (4, 2.46 dB). Causes: A7's 50-62 Hz band holds only room hum, fitted by K at per-layer phases (adjacent
+  layers r -0.6 to -0.77), and G at 198 Hz is anti-correlated between layers 4 / 5; the crossfade's weights sum to 1,
+  so it walks through the dip (the base passed by luck, 1.31 vs 1.5). And A7's layers 13-15 at 5.3-6.7 kHz fell
+  3.7-6.5 dB since the hybrid-floor fix (6-7 dB under the recording). Director: round 3 (the last) fixes that
+  regression at its root, makes the crossfade robust to anti-correlated or incoherent band content (engine and
+  model.py together; bands that do not dip keep today's weights; a late-window check bounds any later swell), adds a
+  band regression scan per anchor and layer, and must pass the strict test on the base blob and a failing round-2
+  variant too. WIP kept on the worktree branch (e878223, 4f5ec64).
+
 ## Next action
 - B21 (note decay against the recordings: C6 / C7 decay, key 84's held level, F#7 / C8 layer-1 levels), then B13
   (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15 (A/B
