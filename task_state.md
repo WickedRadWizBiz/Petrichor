@@ -385,6 +385,23 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   fix (on the base: PASS, worst -43.7 dB). Parked, not merged: the model changes and crossfade v2 (5682f37 on the
   worktree branch). Taken to the user: close B21 or more rounds.
 
+- B21b round 1 (2026-12-11, not merged; WIP 4f41db8 on its worktree branch). Attribution, each change alone on the
+  current model (pipeline reproducible: D#6 rebuilt exactly; strings x 1.001 at 5 anchors moves nothing): (A) the
+  hybrid-floor fix splits into a1 (a decaying layer's bound only from flat tracks near the noise: F#5's 9 losses; D1
+  F#6 16, F#5 v1) and a2 (flat tracks far above the noise get a floor 20 dB under their minimum: A4, C7, D#6, D#7 and
+  A7's rule; loses C6 v4-v7 at 3 s); (B) the strings floor bound v2 fires at 27 of 30 anchors (A2, A5 losses):
+  dropped; (C) the per-layer strike refit at F#7 / C8: F#5-free but 28 losses, 13 when run in the final strike pass
+  only (that version passes V1, F#7 / C8 layer 1 within 0.45 / 0.47 dB; base fails V1 there, -2.55 / -3.08). Kept
+  a1 alone (N: strings change at C5, D#5, F#5, A5, F#6): D1 1822 -> 1839 (+17, -0), gate, tests, late check, null,
+  offkeys, R1-R3, Piano II, k1v, CPU, determinism, audit all pass; the scan fails on 9 bands (F#5 layers 5-11 at
+  39 Hz late, -0.8..-5.9 -> -11.1..-11.9 dB, against the piano's part -1.0..+1.3 -> -6.4..-9.0; F#6 layers 7-8 at
+  2-2.5 kHz in the first 100 ms, 3.5 dB). Builder's hypothesis (measured, not yet tested by a fix): a refit partial's
+  onset step (x(0) != 0) leaks into far bands, and the body and strike fits re-cancel it. Builder's finding: the
+  scan's level gain (the gate's, a median over 2 s) is inflated at soft treble layers by room-rumble late frames
+  (F#7 layer 1 +17.7 dB against +7.8 over 0.5 s), so C's hole fills there (2.0 / 3.2 kHz -12.3 / -15.4 -> -1.5 /
+  -0.6 dB absolute) read as losses; C8's flags are partly real (157-198 Hz +4-5 dB on layers 2, 5-7; 8 kHz layer
+  13 +5 dB). Director: checking the scan under a gain over the piano's frames before round 2.
+
 ## Next action
 - B21b (user chose more attempts on decay, 2026-12-11): rounds 1-2's changes one at a time under the band scan,
   keep only what loses nothing; then B13
