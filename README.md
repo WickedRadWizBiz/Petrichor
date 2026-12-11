@@ -599,6 +599,9 @@ mkdir -p renders
 ./build-engine/PetrichorRender renders               # writes 7 demo WAVs (24-bit, 48 kHz, stereo)
 ./build-engine/PetrichorRender --calibrate           # per-key loudness table
 python3 Tools/hybrid/compare_release.py              # Piano I's release noise, pedal and whole release (R1-R3) vs the recordings
+python3 Tools/hybrid/check_decay.py --engine         # Piano I's held notes vs the recordings at 0.5 / 1 / 2 / 3 s, scored against each take's room floor (D1)
+python3 Tools/hybrid/check_crossfade_late.py --renderer build-engine/PetrichorRender   # the velocity crossfade does not swell later (0.5-3 s)
+python3 Tools/hybrid/scan_band_regression.py <Samples> --baseline OLD/PetrichorRender --renderer build-engine/PetrichorRender   # no band worse vs the recordings
 ```
 
 `PetrichorRender <dir>` writes into an existing directory (the default is `.`). Renders are deterministic, so a before/after comparison of the files is a valid regression check.

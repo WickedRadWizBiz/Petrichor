@@ -801,6 +801,20 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   F#7, -1.69).
 - Check: per anchor and layer, the note's 0.5 / 1 / 2 / 3 s levels within 1.5 dB of the recording, scored against the
   recording's noise floor where it is within 6 dB of it; the gate not worse; B18's R3 and B20's checks still pass.
+- Result (3 rounds, stopped at the cap, not closed; 2026-12-11): the base reads D1 1822 / 1895 cells; most of the
+  C6 / C7 evidence is each take's room floor, which the model must not match. Round 2's model (the hybrid-floor fix,
+  a strings floor bound, a strike-mode refit per layer at C6 / F#7 / C8) reached 1851 with the gate (1.70 / 1.91 /
+  0.58 / 0.2), V1 (F#7 / C8 layer 1 within 0.33 / 0.76 dB), R1-R3, the null test, Piano II and k1v passing. Round 3
+  made the crossfade robust to layers that cancel (Grams per played transposition, split into sustained and strike
+  modes; only the strike modes lifted, h <= 2): the strict test passes on the base, round 2's and a failing variant's
+  model, and the late check finds no band over. But the new band regression scan finds 65 bands more than 3 dB worse
+  than the base at the layer centres, all from rounds 1-2's model changes: F#7 layer 1 2-4 kHz +1.5 / -5.4 -> +8.7 /
+  +11.0 dB, D#7 layers 12-16 at 3.2 kHz -4 / -6 -> -13 / -14 dB, F#5 39 Hz late -1 / -6 -> -11 / -13 dB, A7 layers
+  13-15 at 5.3-6.7 kHz -3.4 / -3.1 / -1.0 -> -5.3 / -5.4 / -4.9 dB (a near-tie rule for the body's band gains fixes
+  A7 but costs D1 and V1). Merged: check_decay.py (D1), scan_band_regression.py, check_crossfade_late.py and
+  null_test.py's alignment fix (no change to the sound). Parked on worktree-agent-af8eeeb52de46f104 (5682f37, not
+  merged): the model changes and the crossfade's v2 (blob 3.98 MB). Taken to the user: close B21 here, or more rounds
+  that bisect the model changes under the scan.
 
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the

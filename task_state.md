@@ -372,8 +372,21 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   band regression scan per anchor and layer, and must pass the strict test on the base blob and a failing round-2
   variant too. WIP kept on the worktree branch (e878223, 4f5ec64).
 
+- B21 round 3 (the last; 2026-12-11). The crossfade is now robust to layers that cancel (Grams per played
+  transposition, split into sustained and strike modes, only the strike modes lifted, h <= 2): the strict test
+  passes on the base, x1 and x2 models, the late check finds no band over, and every other pass line held on x1. But
+  the new band regression scan (every anchor and layer, bands within 40 dB and 10 dB over the room floor) finds 65
+  bands more than 3 dB worse than the base, all from rounds 1-2's model: F#7 layer 1 at 2-4 kHz (+11 dB at 3.2 kHz),
+  D#7 layers 12-16 at 3.2 kHz (-13 dB), F#5 39 Hz late (-11 dB), A7 layers 13-15 at 5.3-6.7 kHz (2-4 dB). Director,
+  own windowing, base vs x1v2: F#7 L1 3.2-4 kHz -3.4 -> +14.6 dB, 2-2.5 kHz +4.9 -> +12.2; F#5 L11 39 Hz late
+  -1.0 -> -11.6; C8 L1 794 Hz +11.1 -> +17.2; A7 L15 5.3-6.7 kHz +2.4 -> -2.5; D#7 L14 3.2 kHz -7.3 -> -10.5:
+  confirmed. Stopped at the cap; no plan fallback covers it. Merged as a net gain, no change to the sound:
+  check_decay.py (D1, base 1822 / 1895), scan_band_regression.py, check_crossfade_late.py, null_test.py's alignment
+  fix (its run on the base: pending). Parked, not merged: the model changes and crossfade v2 (5682f37 on the worktree branch). Taken
+  to the user: close B21 or more rounds.
+
 ## Next action
-- B21 (note decay against the recordings: C6 / C7 decay, key 84's held level, F#7 / C8 layer-1 levels), then B13
+- The user decides B21 (close it, or more rounds that bisect rounds 1-2's model changes under the band scan), then B13
   (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15 (A/B
   page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source).
   Web test build republished after each verified merge.

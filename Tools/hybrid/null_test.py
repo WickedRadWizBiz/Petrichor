@@ -78,6 +78,7 @@ def read_wav(path):
 
 
 WINDOWS = ((0.0, 0.05), (0.05, 0.3), (0.3, 1.0), (1.0, None))     # s after the onset (B19 per-window nulls)
+MAX_LAG_S = 0.25            # s: the alignment's range; the engine renders this much longer than the reference
 WINDOW_FLOOR_DBFS = -100.0   # B20: a window's reference energy is counted as at least this RMS level in the file
 
 
@@ -98,7 +99,11 @@ def residual_db(engine, ref, max_lag, attack=None, onset=None, floor_rms=0.0):
     if lag >= 0:
         shifted[lag:] = engine[: n - lag]
     else:
-        shifted[: n + lag] = engine[-lag:n]
+        # B21: the engine's file runs max_lag longer than the reference, so the shift never runs out of it (the
+        # reference's last |lag| samples were scored against silence: C6 V30's tail, which beats back up at 4 s,
+        # read -34.7 dB in the last window from those 315 samples alone, -58.8 dB without them)
+        m = min(n, len(engine) + lag)
+        shifted[:m] = engine[-lag:-lag + m]
     err = np.sum((shifted - ref[:n]) ** 2)
     sig = np.sum(ref[:n] ** 2)
     att = None
@@ -183,7 +188,8 @@ def main():
             key = note_key(name.strip())
             for vel in (int(v) for v in args.velocities.split(",")):
                 e_path = os.path.join(tmp, "e.wav")
-                run([args.renderer, "--note", str(key), str(vel), secs, e_path, "0", "0", "0.7", "1", f"{master_db:g}"], env=env)
+                run([args.renderer, "--note", str(key), str(vel), f"{args.seconds + MAX_LAG_S:g}", e_path, "0", "0", "0.7", "1",
+                     f"{master_db:g}"], env=env)
                 m = mdl.Model.load_nearest(model_dir, key)
                 if args.classes == "strings":
                     ref = m.render(key, vel, args.seconds, body=False)
@@ -196,7 +202,7 @@ def main():
                 if np.any(e[:pre] != 0.0):
                     print(f"  {name:>3}: the {pre}-sample lead-in is not silent  FAIL")
                     ok = False
-                db, lag, att, wins = residual_db(e[pre:] / gain, ref, int(0.25 * 48000), (on, int(0.05 * 48000)), on,
+                db, lag, att, wins = residual_db(e[pre:] / gain, ref, int(MAX_LAG_S * 48000), (on, int(0.05 * 48000)), on,
                                                  10 ** (WINDOW_FLOOR_DBFS / 20) / gain)
                 peak, ceil = float(np.abs(e[pre:] / gain).max()), ceiling(key)
                 if vel in set(int(c) for c in mdl.CENTRES):
