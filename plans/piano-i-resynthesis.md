@@ -825,6 +825,74 @@ Tiers: Opus 5.5 high = cross-module or hard; Sonnet 5.5 medium = contained. Ever
   A7's 5.3-6.7 kHz rule); D1 above 1822 / 1895; the gate within +0.05 and no key's late window worse by > 0.3 dB; V1;
   the strict test (crossfade v2 only if it is needed, blob <= 4,000,000 bytes); the late check; null test; offkeys;
   R1-R3; Piano II bit-identical; k1v; CPU within 5 %; audit; determinism. Three rounds.
+- [builder B21b, round 1] Attribution. Each change was built alone on the current model
+  (b21/recon/m): strings at the anchors it changes, then body, strike, joint and strike there with B6 r2's pole set,
+  merged per anchor, xfade v1 recomputed at those anchors. The per-anchor pipeline is deterministic (D#6 from the
+  current strings reproduces the model exactly) and not chaotic (the strings x 1.001 at C5 / D#5 / F#5 / A5 / F#6,
+  0.009 dB: no band 3 dB worse, D1 unchanged), so a band that moves follows its change.
+  - The hybrid-floor fix is two changes. (a1) A decaying layer's bound comes only from flat tracks within 6 dB of the
+    lowest level any layer reaches; the old rule took a flat slow tail far above the noise for the noise and cut the
+    softer layers' tracks off up to 43.6 dB over their floor (F#6 n1 43.6, A5 n2 37.1, F#5 n1 33.5, D#5 n2 32.1, C5 n2
+    31.8 dB). (a2) Such a flat track also got its own floor 20 dB under its minimum. (a2) alone moves D#7, C7, D#6,
+    A4, A7 and C6 and is all of the fix's losses there: A4 6 bands, C7 7, D#6 2, D#7 8 (3.2 kHz, layer 14's first 50
+    ms -4.1 -> -14.3 dB), A7's 5.3-6.7 kHz rule (A7's strings move 0.03 dB; its body band gain re-picks), and D1's C6
+    v4-v7 at 3 s (+6.5 to +7.9 dB). Dropped (a2); kept (a1): strings.py _hybrid_floor, noise_tol_db 6.
+  - The strings floor bound v2 changes the strings at 27 of 30 anchors and fires everywhere (excesses up to +40 dB at
+    D#5, so no trigger margin narrows it); its share of the losses: A2 2, A5 3 (157 Hz, layers 1-3, early); of D1: C3
+    v1 3 s, A5 v1 / v2. Dropped.
+  - The strike-mode refit per layer: at F#7 / C8 alone (C6 needed it only under the bound) 28 losses (F#7 5, C8 23),
+    V1's layer 1 -2.55 / -3.08 dB -> within 0.33 / 0.76 dB, D1 +1 (C8 v13 0.5 s). 16 of C8's 23 are the scan's own
+    level gain: the joint stage refits C8's low body bands, whose late frames set the gain (+1.2 to +1.8 dB). In the
+    final strike pass only (body as the joint stage left it): 13 losses, V1 within 0.45 / 0.47 dB, D1 +0. F#7's flags
+    are holes filled, in V1's own measure (mid, 0-0.5 s, absolute): layer 1 2.0 / 3.2 kHz -12.3 / -15.4 -> -1.5 / -0.6
+    dB, layer 2 2.0 kHz -8.1 -> -2.5 dB, layer 3 -9.5 -> -3.6 dB; the scan reads them +4 to +11.7 dB because its level
+    gain at soft treble layers is the median over 2 s, whose late frames are the take's 39-99 Hz rumble (F#7 layer 1:
+    +17.7 dB over 2 s, +7.8 dB over 0.5 s), so every band of the base reads 7-14 dB high there and a real hole reads
+    near 0. C8's are partly real (absolute: layers 2 and 5-7 at 157-198 Hz up 4-5 dB to +5 to +8 dB, layer 13 at 8 kHz
+    -0.3 -> +5.0 dB; the strike cluster at about 6 ms). Dropped this round: no variant can lift F#7's layer 1 (V1)
+    without the scan flagging the filled holes.
+  - Crossfade v2: not needed (the strict test passes; the anchors it checks are unchanged).
+- [builder B21b, round 1] Results with (a1) only, built (C5, D#5, F#5, A5 and F#6 refitted; blob 3,173,565 bytes): D1
+  1822 -> 1839 of 1895, engine and Python (+17, none lost: F#6 v1 at 0.5-3 s, v3-v5 at 2-3 s, v6-v7 at 2 s, v9 and
+  v11-v13 at 3 s; F#5 v1 at 3 s); gate 1.71 / 1.90 / 0.57 / 0.2 (unchanged), late per key worst +0.00; V1 fails as the
+  base does (F#7 / C8 layer 1 -2.55 / -3.08 dB, nothing else); tests 1980 checks, 0 failures (the strict test passes);
+  late check 0 over; null test PASS; offkeys PASS; R1 / R2 / R3 2.75 / 2.93 / 2.87; Piano II bit-identical (held notes
+  and the passage at resonance 0 / 0.5); k1v 0.67 / 0.74 dB; CPU 7.94 / 7.79 s against the base's 8.61 / 7.96 s, back
+  to back; demos bit-identical across two runs; audit PASS; --calibrate 0 moves keys 72 / 75 / 90 by +0.2 / -0.3 /
+  -0.2 dB. The scan fails: 9 bands more than 3 dB worse. F#5 layers 5-11 at 39 Hz from 0.5 to 2 s (-0.8 to -5.9 ->
+  -11.1 to -11.9 dB; the take's room hiss there is only 1.7-4.1 dB under it, so against the piano's own part the base
+  reads -1.0 to +1.3 dB and (a1) -6.4 to -9.0 dB) and F#6 layers 7-8 at 2.0-2.5 kHz in the first 100 ms (-7.8 / -6.9
+  -> -11.4 / -10.3 dB; the strike modes there go from 3 to 2). Cause: (a1) refits each changed fundamental at every
+  layer (F#5 n1 18 -> 14 components), and a partial's model starts with a step, x(0) = sum Re A, whose spectrum leaks
+  into far bands that the body and strike fits then cancel. The strings alone, rendered from each layer's onset, in
+  F#5's 39-50 Hz band, first 100 ms: -67.6 / -81.6 / -60.9 dB at layers 5 / 8 / 11 (base), -65.8 / -58.4 / -62.2 dB
+  with (a1), the recording -57 / -56 / -51; in F#6's 2.0-2.5 kHz band: -51.6 / -50.6 dB at layers 7 / 8 (base), -49.9
+  / -48.7 dB (a1), the recording -50.3 / -48.7. So any refit of a strong partial moves the body and strike fits in
+  bands far from it.
+- Director, after round 1: the scan stays as it is (scored also under the piano frames' gain, the base's two gains
+  differ by more than 1 dB only at 13 soft treble note-layers, and the strike refit still fails 7 bands); the strike
+  refit stays dropped; V1 at F#7 / C8 layer 1 stays a carried item (-2.55 / -3.08 dB, as on the base). Round 2: (a1)
+  without its losses.
+- [builder B21b, round 2] The onset hold (strings.py onset_hold, hold_onsets, hold_pruned). A partial whose floors
+  (a1) changes is also fitted under the old rule, and its new amplitudes are solved again, per layer and channel,
+  under one complex equality: their sum (the partial's value at the layer's onset and its quadrature) is the old fit's
+  after the old pruning, i.e. the current model's. A partial the budget then prunes differently is held the same way
+  (D#5's ninth partial, one mode fewer). The poles are (a1)'s. The complex sum, not only x(0) = Re 2 sum a: far from
+  the partial the step's spectrum is (sum a) / (j 2 pi f - lambda) for its components alike, and below it about -2
+  Im(sum a) / omega. Held: C5 n2, D#5 n2 and n9, F#5 n1, A5 n2, F#6 n1; their onsets equal the current model's to
+  1e-13 (unheld, (a1) had moved them by 11-147 %). The strings alone, first 100 ms: F#5 39-50 Hz -67.7 / -81.1 / -60.9
+  dB at layers 5 / 8 / 11 (base -67.6 / -81.6 / -60.9), F#6 2.0-2.5 kHz -51.5 / -50.6 dB at layers 7 / 8 (base -51.6 /
+  -50.6). The strings stage with the committed code over all 30 anchors: 25 identical to the current model, the 5
+  above changed; body, strike, joint and strike rerun there; blob 3,173,565 bytes.
+- [builder B21b, round 2] Results against the current model: scan 0 bands more than 3 dB worse (480 note-layers,
+  16,386 bands, mean |error| -0.007 dB), A7's 5.3-6.7 kHz rule holds; D1 1822 -> 1839 of 1895, engine and Python (+17,
+  none lost: F#6 v1 at 0.5-3 s, v3-v5 at 2-3 s, v6-v7 at 2 s, v9 and v11-v13 at 3 s; F#5 v1 at 3 s); gate 1.71 / 1.90
+  / 0.57 / 0.2 (unchanged), late per key worst +0.00 (D#5 6.72 -> 6.71); V1 as the base (F#7 / C8 layer 1 only); tests
+  1963 checks, 0 failures (the strict test passes); late check 0 over; null test PASS; offkeys PASS; R1 / R2 / R3 2.75
+  / 2.93 / 2.87; Piano II bit-identical (held notes and the passage at resonance 0 / 0.5); k1v 0.67 / 0.93 dB; CPU
+  7.87 / 7.45 s against the base's 7.94 / 7.65 s, back to back; demos bit-identical across two runs; audit PASS; a
+  clean engine-only build has 0 warnings. --calibrate 0: keys 72 / 78 / 90 move by -0.3 / +0.1 / +0.4 dB, the rest
+  unchanged.
 
 **B15 Blind A/B page.** Sonnet. Depends: B1 for the page, B11 and B14 for the final stimuli.
 - Goal: acceptance (b). One static page, out/petrichor-abtest.html; it plays recordings and renders side by side; the
