@@ -400,7 +400,12 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   scan's level gain (the gate's, a median over 2 s) is inflated at soft treble layers by room-rumble late frames
   (F#7 layer 1 +17.7 dB against +7.8 over 0.5 s), so C's hole fills there (2.0 / 3.2 kHz -12.3 / -15.4 -> -1.5 /
   -0.6 dB absolute) read as losses; C8's flags are partly real (157-198 Hz +4-5 dB on layers 2, 5-7; 8 kHz layer
-  13 +5 dB). Director: checking the scan under a gain over the piano's frames before round 2.
+  13 +5 dB). Director's check (base, N, C and B21's x1v2 rendered together, each under the gate's gain and under a
+  gain over the piano's frames, whose loudest band is 10 dB over its room floor): the gains differ by more than 1 dB
+  at 13 of 480 note-layers, all soft treble (F#7 / D#7 L1-L6, C7 L1, D#6 L1; at most +5.4 dB); C still fails 7
+  bands (C8's six and F#7 L1 2 kHz -2.3 -> +6.5) and x1v2 still 62 and the A7 rule. The scan stays unchanged; C
+  stays dropped; V1 at F#7 / C8 layer 1 stays carried. Round 2: make N lossless (refit partials keep the base's
+  onset value first, then a narrower N, the global x(0) = 0 refit last).
 
 ## Next action
 - B21b (user chose more attempts on decay, 2026-12-11): rounds 1-2's changes one at a time under the band scan,
