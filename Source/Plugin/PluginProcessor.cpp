@@ -28,12 +28,13 @@ bool PetrichorAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts
 void PetrichorAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     engine.prepare (sampleRate, samplesPerBlock);
+    resetPending.store (false); // a freshly prepared engine needs no reset
     keyboardState.reset();
 }
 
 void PetrichorAudioProcessor::reset()
 {
-    engine.reset();
+    resetPending.store (true); // done on the audio thread, at the start of the next processBlock
 }
 
 double PetrichorAudioProcessor::tailSeconds (double sustain, double rumbleDecaySeconds) noexcept
@@ -80,6 +81,9 @@ void PetrichorAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
 {
     juce::ScopedNoDenormals noDenormals;
     const int numSamples = buffer.getNumSamples();
+
+    if (resetPending.exchange (false))
+        engine.reset();
 
     keyboardState.processNextMidiBuffer (midi, 0, numSamples, true);
 

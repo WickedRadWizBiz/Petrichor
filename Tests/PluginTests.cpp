@@ -22,6 +22,7 @@
 #include <memory>
 #include <new>
 #include <random>
+#include <thread>
 
 #ifndef PETRICHOR_FIXTURE_DIR
  #define PETRICHOR_FIXTURE_DIR "Tests/fixtures"
@@ -642,6 +643,35 @@ void runHygiene()
         const auto wx = renderProcessor (w.p, samples (1.0), 512, {});
         CHECK (wx.levelDb (kFs, 0.5, 1.0) > -80.0, "the weather goes on after reset() (%.1f dB)", wx.levelDb (kFs, 0.5, 1.0));
         std::printf ("  reset(): silent within 5 ms, next note plays, weather continues (%.1f dB)\n", wx.levelDb (kFs, 0.5, 1.0));
+    }
+
+    // reset() from another thread while processBlock runs: finite output, no allocation.
+    {
+        Host h (true);
+        std::atomic<bool> go { false };
+        std::thread t ([&] { while (! go.load()) {} for (int i = 0; i < 1000; ++i) { h.p.reset(); std::this_thread::yield(); } });
+        juce::AudioBuffer<float> blk (2, 64);
+        juce::MidiBuffer m;
+        m.ensureSize (1024);
+        bool finite = true;
+        long allocs = 0;
+        go = true;
+        for (int i = 0; i < 1000; ++i)
+        {
+            m.clear();
+            if (i % 50 == 0)
+                m.addEvent (on (1, 40 + i % 40, 100), 3);
+            blk.clear();
+            AllocationScope scope;
+            h.p.processBlock (blk, m);
+            allocs += scope.count();
+            for (int c = 0; c < 2; ++c)
+                for (int j = 0; j < 64; ++j)
+                    finite = finite && std::isfinite (blk.getSample (c, j));
+        }
+        t.join();
+        CHECK (finite, "1000 reset() calls from another thread during 1000 blocks: finite output");
+        CHECK (allocs == 0, "... and %ld allocations", allocs);
     }
 
     // The tail: the formula against the measured render (A0 V127, pedal down, weather off, to -90 dBFS after the note-off).

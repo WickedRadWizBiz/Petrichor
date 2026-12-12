@@ -687,7 +687,7 @@ The engine is always compiled with `-O3` on GCC and Clang, even in Debug, becaus
 
 **Saved state.** The plug-in's state is the APVTS tree as XML in JUCE's binary wrapper: root `PETRICHOR` with `stateVersion="1"` and `pluginVersion`, and one `PARAM id value` per parameter (27). A state with no `stateVersion` is v0 (builds before versioning: the same ids) and loads as is. A newer version loads the ids this build knows and ignores the rest. Every id is then set explicitly: a missing id, or one whose value is not a finite number (NaN, inf, text), goes to its default, and a number outside its range is clamped. Empty, truncated, random or wrong-root data changes nothing.
 
-**Latency and tail.** The plug-in reports a latency of 0 (the engine has no look-ahead). It reports a tail of $\max(66,\ 58\,s) + T_r$ seconds for Sustain $s$ and Rumble Decay $T_r$: measured, A0 at V127 with the pedal down and no weather takes 59.5 s (Sustain 0.3 to 0.5), 64 s (1), 115 s (2) and 170 s (3) to fall below −90 dBFS after its note-off. `reset()` silences every voice, the body and the combs at once; the weather goes on.
+**Latency and tail.** The plug-in reports a latency of 0 (the engine has no look-ahead). It reports a tail of $\max(66,\ 58\,s) + T_r$ seconds for Sustain $s$ and Rumble Decay $T_r$: measured, A0 at V127 with the pedal down and no weather takes 59.5 s (Sustain 0.3 to 0.5), 64 s (1), 115 s (2) and 170 s (3) to fall below −90 dBFS after its note-off. `reset()` may be called from any thread, so it only raises a flag; the next `processBlock` silences every voice, the body and the combs at once, before it handles MIDI (the weather goes on).
 
 ---
 
