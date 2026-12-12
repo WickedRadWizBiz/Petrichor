@@ -49,21 +49,23 @@ PetrichorAudioProcessorEditor::~PetrichorAudioProcessorEditor()
     // Don't leave notes hanging if the window closes mid-press.
     for (int key = 0; key < 128; ++key)
         if (uiHeldKeys.test ((size_t) key))
-            processorRef.keyboardState.noteOff (1, key, 0.0f);
+            uiNoteOff (key);
 }
 
 void PetrichorAudioProcessorEditor::uiNoteOn (int key, int velocity)
 {
     key = juce::jlimit (0, 127, key);
-    uiHeldKeys.set ((size_t) key);
-    processorRef.keyboardState.noteOn (1, key, juce::jlimit (1, 127, velocity) / 127.0f);
+    if (processorRef.queueUiNoteOn (key, juce::jlimit (1, 127, velocity)))
+        uiHeldKeys.set ((size_t) key);
 }
 
 void PetrichorAudioProcessorEditor::uiNoteOff (int key)
 {
     key = juce::jlimit (0, 127, key);
+    if (! uiHeldKeys.test ((size_t) key))
+        return; // only keys this keyboard pressed (a host's note is the host's to release)
     uiHeldKeys.reset ((size_t) key);
-    processorRef.keyboardState.noteOff (1, key, 0.0f);
+    processorRef.queueUiNoteOff (key);
 }
 
 juce::WebBrowserComponent::Options PetrichorAudioProcessorEditor::createWebOptions()
