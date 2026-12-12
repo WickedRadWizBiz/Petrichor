@@ -564,22 +564,40 @@ struct TailResult
     bool bodyIdleAtEnd = false;
 };
 
-TailResult renderTail (PetrichorEngine& e, double fs, double from, double to, double timeFrom)
+/** Renders e over [from, to) in blocks of 512 and times its blocks from timeFrom on. With a partner (an engine already
+    in its steady state), each timed block of e is paired with a timed block of the partner, the order alternating,
+    so that both medians see the same load on a shared machine; the partner's median goes to *partnerMedianUs. */
+TailResult renderTail (PetrichorEngine& e, double fs, double from, double to, double timeFrom,
+                       PetrichorEngine* partner = nullptr, double* partnerMedianUs = nullptr)
 {
     TailResult r;
-    std::vector<float> l (512), rr (512);
-    std::vector<double> times;
+    std::vector<float> l (512), rr (512), pl (512), pr (512);
+    std::vector<double> times, partnerTimes;
+    auto timeBlock = [] (PetrichorEngine& engine, float* a, float* b, int n)
+    {
+        clearFlushToZero();
+        const auto t0 = std::chrono::steady_clock::now();
+        engine.process (a, b, n);
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::micro> (t1 - t0).count();
+    };
+    bool partnerFirst = false;
     int64_t pos = (int64_t) std::llround (from * fs);
     const int64_t end = (int64_t) std::llround (to * fs);
     while (pos < end)
     {
         const int n = (int) std::min<int64_t> (512, end - pos);
-        clearFlushToZero();
-        const auto t0 = std::chrono::steady_clock::now();
-        e.process (l.data(), rr.data(), n);
-        const auto t1 = std::chrono::steady_clock::now();
-        if ((double) pos / fs >= timeFrom && n == 512)
-            times.push_back (std::chrono::duration<double, std::micro> (t1 - t0).count());
+        const bool timed = (double) pos / fs >= timeFrom && n == 512;
+        const bool paired = timed && partner != nullptr;
+        if (paired && partnerFirst)
+            partnerTimes.push_back (timeBlock (*partner, pl.data(), pr.data(), n));
+        const double us = timeBlock (e, l.data(), rr.data(), n);
+        if (timed)
+            times.push_back (us);
+        if (paired && ! partnerFirst)
+            partnerTimes.push_back (timeBlock (*partner, pl.data(), pr.data(), n));
+        if (paired)
+            partnerFirst = ! partnerFirst;
         for (int i = 0; i < n; ++i)
         {
             if (std::fpclassify (l[(size_t) i]) == FP_SUBNORMAL || std::fpclassify (rr[(size_t) i]) == FP_SUBNORMAL)
@@ -594,6 +612,8 @@ TailResult renderTail (PetrichorEngine& e, double fs, double from, double to, do
             r.idleAt = -1.0;
     }
     r.medianBlockUs = medianOf (times);
+    if (partnerMedianUs != nullptr)
+        *partnerMedianUs = medianOf (partnerTimes);
     r.voicesAtEnd = e.getTelemetry().activeVoices;
     r.bodyIdleAtEnd = e.getBody().isIdle();
     return r;
@@ -621,18 +641,19 @@ void runDenormals()
         }
         for (int key : { 21, 60, 64, 67 })
             e.noteOff (key);
-        const TailResult tail = renderTail (e, fs, 1.0, 120.0, 110.0);
-
-        // An idle engine's block, with the same weather: the same render, no notes.
+        // An idle engine's block, with the same weather: the same render, no notes, run to its steady state (11 s),
+        // then timed block for block beside the late blocks (from 110 s), so that both see the same machine load.
         PetrichorEngine idle;
         idle.setParams (params);
         idle.prepare (fs, 512);
-        const TailResult reference = renderTail (idle, fs, 0.0, 21.0, 11.0);
+        renderTail (idle, fs, 0.0, 11.0, 1.0e9);
+        double idleBlockUs = 0.0;
+        const TailResult tail = renderTail (e, fs, 1.0, 120.0, 110.0, &idle, &idleBlockUs);
 
-        const double ratio = tail.medianBlockUs / std::max (reference.medianBlockUs, 1.0e-9);
+        const double ratio = tail.medianBlockUs / std::max (idleBlockUs, 1.0e-9);
         std::printf ("  weather %-3s: subnormal samples %ld, last non-zero sample at %.1f s, idle at %.1f s, "
                      "late block %.1f us (idle engine %.1f us, x%.2f)\n", weather ? "on" : "off", tail.subnormals,
-                     tail.lastNonZero, tail.idleAt, tail.medianBlockUs, reference.medianBlockUs, ratio);
+                     tail.lastNonZero, tail.idleAt, tail.medianBlockUs, idleBlockUs, ratio);
         HCHECK (tail.subnormals == 0, "weather %d: %ld subnormal output samples", weather, tail.subnormals);
         HCHECK (ratio <= 1.5, "weather %d: late blocks cost x%.2f an idle engine's block", weather, ratio);
         if (weather == 0)
