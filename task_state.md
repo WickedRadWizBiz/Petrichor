@@ -579,6 +579,8 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 
 - B16 docs round 1 (Sonnet 5.5 medium): b8c5d0a on its worktree branch. Director: check_docs 5/5 PASS on a detached copy; mutations caught (stale terms in README / AGENTS / docs / Source, params.js default / max / centre / order, a Parameters.h name, the credit, a missing path: each exit 1); blob.py verify exact on b13/m_lc3 (every section named, 0.005 dB, 0.003 deg). blob.py verify already read <model-dir>/release/ (the stale model_final path was in this log, not the code). Judge: Opus 5.5 medium (accuracy of every rewritten fact against the code, commands, AGENTS rules kept).
 
+- B16 docs: judge (Opus 5.5 medium) round 1 fix_needed (1 blocker: an unclosed README code fence that check_docs could not see; 2 majors: components per partial, the I <-> II morph text; 7 minors); round 2 (same builder) fixed all, added check f (even ``` fences; fails on round 1's README); judge round 2 found the component count newly wrong and one untested claim; the director decoded STRG itself (below A4 1-11 components per partial, 106 partials over 6; from A4 2-75) and fixed both lines (83341e6). Merged 3b942e5 (docs, Python and check script only; the engine is untouched). check_docs a-f ALL PASS on main.
+
 ## Next action
 - B15 final stimuli (director, self-check: running the existing pipeline): build_abtest.py --inline (full, 8.78 MB,
   46 trials) and --lite with today's engine (build-engine at f4f4835; native, which nulls the Wasm engine at
