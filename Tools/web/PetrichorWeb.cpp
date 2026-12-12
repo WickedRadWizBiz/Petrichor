@@ -61,6 +61,16 @@ PW_EXPORT (pw_init) void pw_init (float sampleRate)
     engine->setParams (engineParams);
 }
 
+/** Prepares again with the parameters as they stand, so the smoothed gains start on them instead of gliding from the
+    factory settings (the offline tools' "settled" renders, as PetrichorRender --note's). */
+PW_EXPORT (pw_reprepare) void pw_reprepare (float sampleRate)
+{
+    if (engine == nullptr)
+        return;
+    engine->prepare ((double) sampleRate, kMaxBlock);
+    engine->setParams (engineParams);
+}
+
 PW_EXPORT (pw_param_count) int pw_param_count() { return (int) params::all().size(); }
 
 PW_EXPORT (pw_param_id) const char* pw_param_id (int index)

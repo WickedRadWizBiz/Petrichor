@@ -6,6 +6,8 @@ the JUCE backend (Tools/web/shell.js). Everything is inlined into a single HTML 
 
     cd frontend && npm run build && cd ..          # the UI: frontend/dist/index.html
     python3 Tools/web/build_web.py out/petrichor-web.html
+    python3 Tools/web/build_web.py --wasm-out out/petrichor.wasm      # the engine's .wasm alone (bench.mjs, render_note.mjs)
+    python3 Tools/web/build_web.py out/petrichor-web.html --wasm-out out/petrichor.wasm   # both
 
 Needs clang with the wasm32-wasi target and its sysroot (Debian/Ubuntu: wasi-libc,
 libc++-18-dev-wasm32, libc++abi-18-dev-wasm32, libclang-rt-18-dev-wasm32). Set CXX_WASM to use
@@ -63,15 +65,31 @@ def split_dist(html):
 
 
 def main():
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    wasm_out = None
+    if "--wasm-out" in args:
+        k = args.index("--wasm-out")
+        if k + 1 >= len(args):
+            sys.exit(__doc__)
+        wasm_out = args[k + 1]
+        del args[k:k + 2]
+    if len(args) > 1 or (not args and wasm_out is None) or (args and args[0].startswith("--")):
         sys.exit(__doc__)
-    out_path = sys.argv[1]
+    out_path = args[0] if args else None
     dist = os.path.join(ROOT, "frontend", "dist", "index.html")
-    if not os.path.exists(dist):
+    if out_path and not os.path.exists(dist):
         sys.exit("frontend/dist/index.html is missing: run `npm run build` in frontend/ first")
 
     with tempfile.TemporaryDirectory() as tmp:
         wasm = build_wasm(tmp)
+
+    if wasm_out:
+        os.makedirs(os.path.dirname(os.path.abspath(wasm_out)), exist_ok=True)
+        with open(wasm_out, "wb") as f:
+            f.write(wasm)
+        print(f"wrote {wasm_out}: {len(wasm) / 1e6:.2f} MB")
+    if not out_path:
+        return
 
     styles, app_scripts, markup = split_dist(open(dist, encoding="utf-8").read())
     worklet = open(os.path.join(ROOT, "Tools", "web", "worklet.js"), encoding="utf-8").read()

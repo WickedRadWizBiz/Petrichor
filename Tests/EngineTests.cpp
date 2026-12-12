@@ -2761,24 +2761,40 @@ void testPianoModelHelpers()
     CHECK (companions > 0 && companions < total, "some strike modes are G companions, most are not");
 }
 
+bool gStrictCpu = false;   // `PetrichorTests cpu`: testPerformance's strict wall-clock gate (B14)
+
 void testPerformance()
 {
     std::printf ("Performance\n");
-    PetrichorEngine e;
-    e.prepare (kFs, 512);
-    EngineParams p;
-    p.sustain = 3.0f;
-    e.setParams (p);
-    e.setSustainPedal (true);
-    std::vector<float> l, r;
-    int key = 21;
-    const auto t0 = std::chrono::steady_clock::now();
-    render (e, 10.0, l, r, [&] (size_t pos) {
-        if (pos % 1536 == 0) { e.noteOn (key, 100); key = key >= 108 ? 21 : key + 1; }
-    });
-    const double secs = std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
-    std::printf ("  10 s with 64 sustained voices, wind, rain, rumble: %.2f s CPU (%.1fx realtime)\n", secs, 10.0 / secs);
-    CHECK (secs < 10.0, "must run faster than real time");
+    // 64 sustained voices, wind, rain, rumble, 10 s at 44.1 kHz. The default suite gates loosely (a machine that
+    // is shared makes a wall-clock limit flaky, commit 790e7f5); `PetrichorTests cpu` takes the best of 5 runs and
+    // requires >= 1.3x real time (7.5 s CPU). Run it pinned to an idle core: taskset -c 3 PetrichorTests cpu.
+    const int runs = gStrictCpu ? 5 : 1;
+    double best = 1.0e9;
+    for (int run = 0; run < runs; ++run)
+    {
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        EngineParams p;
+        p.sustain = 3.0f;
+        e.setParams (p);
+        e.setSustainPedal (true);
+        std::vector<float> l, r;
+        int key = 21;
+        const auto t0 = std::chrono::steady_clock::now();
+        render (e, 10.0, l, r, [&] (size_t pos) {
+            if (pos % 1536 == 0) { e.noteOn (key, 100); key = key >= 108 ? 21 : key + 1; }
+        });
+        const double secs = std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
+        best = std::min (best, secs);
+        std::printf ("  10 s with 64 sustained voices, wind, rain, rumble: %.2f s CPU (%.1fx realtime)\n", secs, 10.0 / secs);
+    }
+    CHECK (best < 10.0, "must run faster than real time");
+    if (gStrictCpu)
+    {
+        std::printf ("  best of %d: %.2f s (%.2fx realtime)\n", runs, best, 10.0 / best);
+        CHECK (best <= 7.5, "64 voices with all weather at >= 1.3x real time (best of 5 <= 7.5 s)");
+    }
 }
 
 } // namespace
@@ -2791,9 +2807,10 @@ int main (int argc, char** argv)
     auto run = [&filter] (std::string name, void (*test)())
     {
         std::transform (name.begin(), name.end(), name.begin(), [] (unsigned char c) { return (char) std::tolower (c); });
-        if (name.find (filter) != std::string::npos)
+        if (name.find (filter) != std::string::npos || (filter == "cpu" && name == "testperformance"))
             test();
     };
+    gStrictCpu = filter == "cpu";
     hosttests::setStrictTiming (filter == "cpu");   // `PetrichorTests cpu`: the strict wall-clock spike check
 #define RUN(test) run (#test, test)
     RUN (testMarshallPalmer);

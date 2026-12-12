@@ -1868,6 +1868,19 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
     if (! active)
         return;
 
+#if defined (__wasm__)
+    // WebAssembly has no flush-to-zero mode (native builds run under DenormalGuard): a decayed mode would pass
+    // through the subnormal range, 10-100x slower per operation, and a sustained chord ends up at a fraction of real
+    // time. Zero the modes whose state fell under -400 dB (1e-20, far below anything audible; native renders are
+    // untouched), once per control tick so that the output does not depend on the host's block sizes.
+    for (int i = 0; i < numModes; ++i)
+    {
+        const bool live = std::abs (re[i]) + std::abs (im[i]) > 1.0e-20f;
+        re[i] = live ? re[i] : 0.0f;
+        im[i] = live ? im[i] : 0.0f;
+    }
+#endif
+
     timeSinceStrike += dt;
     windAge += dt;
     rainKick = std::isfinite (rainKickCents) ? clampf (rainKickCents, 0.0f, 20.0f) : 0.0f;

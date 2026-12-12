@@ -652,7 +652,7 @@ The test suite (`Tests/EngineTests.cpp`, with the host tests in `Tests/HostTests
 - Piano I's release: the dampers (a damped key falls ≥ 20 dB within its fitted time, an undamped one loses < 1 dB in the 100 ms after its release), the release noise at the SFZ's level through the body, an exact sum of its atoms and modes up to its recording's end (keys 60 and 96 against a double-precision synthesis, < −55 dB), still played when the key's voice has gone idle (key 105 after 3 s), and the pedal's sound,
 - Piano I's release string resonance: the 69 harm tables, each release of keys 21–88 playing its zone's harmL or harmS and harmV3 (none above), the two tables at the SFZ's level (a null against their own synthesis, < −55 dB), and the damper on the body bank (nothing changes before the release; 0.5 s after it the note is > 35 dB down, and > 3 dB further down than with the bank left ringing),
 - stability with extreme settings at 96 kHz (finite output, peak ≤ 1),
-- 64 sustained voices with all weather running faster than real time,
+- 64 sustained voices with all weather running faster than real time (`PetrichorTests` gates `< 10 s` for 10 s of audio, since a wall-clock limit is flaky on a shared machine; `taskset -c 3 PetrichorTests cpu` takes the best of 5 and requires ≤ 7.5 s, i.e. ≥ 1.3× real time; 6.0 s best of 5 here at 48 kHz),
 - the host's view: block sizes and split points that change nothing, parameter jumps that do not click, and no block whose event set-up exceeds the budget (see [Control rate and host blocks](#control-rate-and-host-blocks)).
 
 ### In a browser (quick tests)
@@ -662,10 +662,19 @@ The test suite (`Tests/EngineTests.cpp`, with the host tests in `Tests/HostTests
 ```sh
 sudo apt install wasi-libc libc++-18-dev-wasm32 libc++abi-18-dev-wasm32 libclang-rt-18-dev-wasm32
 (cd frontend && npm run build)
-python3 Tools/web/build_web.py out/petrichor-web.html    # one 2.6 MB file, everything inlined
+python3 Tools/web/build_web.py out/petrichor-web.html    # one 5.0 MB file, everything inlined (engine 3.5 MB of it)
+python3 Tools/web/build_web.py --wasm-out out/petrichor.wasm   # the engine's .wasm alone (also next to an html, in one build)
 ```
 
-The output is an HTML fragment for hosts that wrap pages in their own document; wrap it in `<!doctype html><html><body>…</body></html>` to open it from disk or a local server. The engine renders a typical chord about 11× faster than real time in the browser, and 64 voices with all the weather about 2×.
+The output is an HTML fragment for hosts that wrap pages in their own document; wrap it in `<!doctype html><html><body>…</body></html>` to open it from disk or a local server.
+
+**Speed and checks in node** (no npm packages; node loads the same `.wasm` through the worklet's own wrapper, `Tools/web/worklet.js`):
+
+- `node Tools/web/bench.mjs out/petrichor.wasm [rate] [seconds]` renders 16 sustained voices (pedal down, Sustain 3, keys 21–108 spread, the default weather) for 10 s at 44.1 kHz in 128-sample blocks, the AudioWorklet quantum, and prints the real-time factor (gate ≥ 2×; best of 3 after a warm-up); then 64 voices for information. Measured in node 22 on one pinned core: 16 voices about 8× real time, 64 voices about 2.1×.
+- `node Tools/web/render_note.mjs out/petrichor.wasm --note <key> <velocity> <seconds> <out.wav> [character] [resonance] [width] [settled] [masterDb]` and `--events <events.txt> <seconds> <out.wav> [character]` render through the Wasm engine with `PetrichorRender --note` / `--events`' bare settings and arguments (48 kHz, `--rate` changes it), for listening tests.
+- `python3 Tools/web/check_wasm.py [--wasm f] [--html f]` renders keys 21, 60, 84 and 108 (V 80, 3 s, Piano I) and two pedal passages both ways and requires the Wasm render to null against the native one at ≤ −60 dB (measured −110 to −130 dB), reports the engine blob (≤ 4 MB) and the page size, and renders a pedalled passage with the default weather in blocks of 128, 37 and 1, which must null at ≤ −90 dB against the 128 render (measured: identical).
+
+WebAssembly has no flush-to-zero mode, so the web build zeroes a mode whose state has fallen under 1e-20 (−400 dB), once per control tick (`PianoVoice::controlTick`, `#if defined (__wasm__)`, so block sizes change nothing): without it the decayed modes of a sustained chord crawl through the subnormal range and the cost grew from 0.2 s to 1.4 s per second of audio within 20 s. Native renders are untouched.
 
 ### Full plug-in
 
