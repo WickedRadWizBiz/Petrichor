@@ -557,7 +557,8 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   x2.71 / x2.79); 64 voices 7.08 / 5.81 / 6.41 s vs main 6.56 / 6.44 / 6.57 s (noise); Wasm page builds (5.0 MB).
 - H1c: pass; merged (fc7c782). Final run on main: engine 0 warnings, 3045 / 0 (denormal ratio x1.01 / x1.00);
   check_h2 items 0-5 PASS from clean Release + Debug builds; item 6 found check_h2 passing pluginval the default
-  build/ path whatever BUILD said (fixed; re-run). Web build: the fragment had no charset, so a local file:// open
+  build/ path whatever BUILD said (fixed in 96d84be; re-run with SKIP_BUILD on the final builds: items 0-6 PASS,
+  pluginval strictness 10 SUCCESS, 25 test groups). Web build: the fragment had no charset, so a local file:// open
   showed mojibake (24f2591: meta charset). Web test build 12 (H1c) published to the same link.
 - B14 started (Sonnet 5.5 medium; class code, normal, script: tooling first, engine speed only if a gate fails;
   routing: the last code-normal-script items finished at Sonnet in <= 2 rounds): --wasm-out, bench.mjs (16 voices
