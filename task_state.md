@@ -538,11 +538,34 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   realisation of the same rain, so the director accepts it and tells the user (who may overrule). Critic (Sonnet
   5.5 high: steals bit-identical to main, allocation counter, edge cases, stand-in copy) and director verification
   (merge onto ba98d4d) running.
+- H1c critic (Sonnet 5.5 high): pass, one minor. ~100 scenes (44.1 / 48 / 192 kHz, blocks 1-256, character 0 / 0.5 /
+  1): steals bit-identical to main wherever <= 2 releases fall in a tick (16 / 40 / 64 steals, 14 parameter changes
+  in the fade, note-off / re-note of a pending note, CC120, prepare / reset mid-fade); with every release exact the
+  early-strike path equals main with 192 slots; 0 allocations in every engine call (self-checked counter); valgrind
+  0 errors; SSE / AVX / plain identical bits; 78-scene runs repeat bit for bit. Minor: 3+ releases in a tick deviate
+  from main from the event sample: -63 dB re peak (3), -46 (10), -40 (20), -28 (64-voice pedal up / CC123), mostly
+  the 1024-slot pool's saturation, which main has too; H1c is nearer an unlimited-pool reference than main (streaming
+  alone, unlimited pool: -71 to -94 dB for 3-20, -46 for 64). Accepted.
+- H1c director (merge onto 6b24680, clean builds): engine 0 warnings; tests 3045 checks, 1 failure: testHostDenormals'
+  late-block ratio x1.65 (x1.21 in a second run) under the critic's concurrent build; back to back on one core main
+  gave x1.01 / x1.00 / x1.37 and H1c x0.67 / x0.98 / x1.00 (late block 30.0-30.2 us vs main 29.1-29.3): load, not
+  H1c. Fixed the measurement on main (790e7f5: the idle engine timed block for block beside the late blocks, order
+  alternating; criterion x1.5 unchanged; under load both sides moved to 45 us, x1.00). host 1064 / 0 (worst null
+  -128.5 dB, 216 jumps 0 clicks); 528 single notes identical to main; calibrate 0 1 / 1 1 identical; demos
+  deterministic, differ as the builder said (01 -68.4, 02 -72.1, 03 -65.7, 04 -21.0, 05 -75.4, 06 -62.2, 07 -73.4 dB
+  re peak); k1v 0.68 / 0.94; R1-R3 mean 2.87, worst 4.36 (PASS); `cpu` on core 3 twice 18 / 0 (worst block-32 steal
+  x2.71 / x2.79); 64 voices 7.08 / 5.81 / 6.41 s vs main 6.56 / 6.44 / 6.57 s (noise); Wasm page builds (5.0 MB).
+- H1c: pass; merged (fc7c782). Final run on main: engine 0 warnings, 3045 / 0 (denormal ratio x1.01 / x1.00);
+  check_h2 items 0-5 PASS from clean Release + Debug builds; item 6 found check_h2 passing pluginval the default
+  build/ path whatever BUILD said (fixed; re-run). Web build: the fragment had no charset, so a local file:// open
+  showed mojibake (24f2591: meta charset). Web test build 12 (H1c) published to the same link.
+- B14 started (Sonnet 5.5 medium; class code, normal, script: tooling first, engine speed only if a gate fails;
+  routing: the last code-normal-script items finished at Sonnet in <= 2 rounds): --wasm-out, bench.mjs (16 voices
+  >= 2x real time in node), render_note.mjs (B15's stimuli), Wasm vs native null <= -60 dB, the 7.5 s gate in `cpu`.
 
 ## Next action
-- H1c: critic and director verification on main ba98d4d (H2b merged), then merge and republish the web build
-  (H1c changes the demos slightly and the browser's release spikes). B14 (CPU, Wasm, release-block spikes), B15 (A/B page), B16
+- B14 (Sonnet 5.5 medium, running): web tooling, Wasm speed, the native 7.5 s gate. Then B15 (A/B page), B16
   (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
   soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); H1's click negative control away
   from 1.0 s (H2b); a manual checklist of what the container
-  cannot verify). Web test build republished after each verified merge (11: B13; https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
+  cannot verify). Web test build republished after each verified merge (12: H1c; https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).

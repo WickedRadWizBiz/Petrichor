@@ -108,7 +108,7 @@ fi
 
 # Item 6: pluginval at strictness 10 (never lower).
 if [ -n "${PETRICHOR_PLUGINVAL:-}" ]; then
-    PLUGINVAL_STRICTNESS=10 "${PIN[@]}" Tools/host/run_pluginval.sh "$PETRICHOR_PLUGINVAL" > "$OUT/pluginval.txt" 2>&1
+    PLUGINVAL_STRICTNESS=10 "${PIN[@]}" Tools/host/run_pluginval.sh "$PETRICHOR_PLUGINVAL" "$ROOT/$BUILD/PetrichorPiano_artefacts/Release/VST3/Petrichor Piano.vst3" > "$OUT/pluginval.txt" 2>&1
     STATUS=$?
     PVLOG="$ROOT/out/pluginval/pluginval-strictness-10.log"
     OK=1
