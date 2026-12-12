@@ -577,6 +577,8 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   minus renders/) and git-ignored renders/. Web test build 13 (B14) published to the same link. Open: only node's
   V8 measured (not Chrome / Firefox / Safari): to the manual checklist.
 
+- B16 docs round 1 (Sonnet 5.5 medium): b8c5d0a on its worktree branch. Director: check_docs 5/5 PASS on a detached copy; mutations caught (stale terms in README / AGENTS / docs / Source, params.js default / max / centre / order, a Parameters.h name, the credit, a missing path: each exit 1); blob.py verify exact on b13/m_lc3 (every section named, 0.005 dB, 0.003 deg). blob.py verify already read <model-dir>/release/ (the stale model_final path was in this log, not the code). Judge: Opus 5.5 medium (accuracy of every rewritten fact against the code, commands, AGENTS rules kept).
+
 ## Next action
 - B15 final stimuli (director, self-check: running the existing pipeline): build_abtest.py --inline (full, 8.78 MB,
   46 trials) and --lite with today's engine (build-engine at f4f4835; native, which nulls the Wasm engine at
