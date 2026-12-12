@@ -85,6 +85,19 @@ public:
     static constexpr float kSmoothSeconds = 0.02f;
     /** Length (s) of the output fade of fadeSoundOff() (CC120). */
     static constexpr float kSoundOffFadeSeconds = 0.003f;
+    /** H1c: the releases (key or pedal up, CC123) per control tick that set up Piano I's release at once, exactly; the
+        others stream their tables' pool modes and hand their dampers to the body's late dampers (PianoBody::dampLater,
+        at most PianoBody::kDamperDelaySeconds later). */
+    static constexpr int kExactReleasesPerTick = 2;
+    /** H1c: the set-up work (units of about 1 us on the reference machine: PianoBody's kWork* and kWorkVoiceStrike)
+        any one control tick may take in the host tests' worst scenes (64 releases at once, 16 steals at once, CC123):
+        twice a plain 32-sample tick of 64 voices there (about 400 us), so that the busiest block stays within 3 x the
+        median. */
+    static constexpr int kSetupBudget = 800;
+    static constexpr int kWorkVoiceStrike = 75;   // a stolen voice's stand-in: the copy and PianoVoice::strike()
+    /** The largest set-up work of a control tick (with the events before it) since resetSetupPeak(). */
+    int getSetupPeak() const noexcept { return setupPeak; }
+    void resetSetupPeak() noexcept { setupPeak = 0; }
 
     void prepare (double sampleRate, int maxBlockSize);
     void reset();
@@ -132,12 +145,19 @@ public:
 private:
     struct VoiceSlot
     {
-        PianoVoice voice;
+        PianoVoice* voice = nullptr;   // (in voiceStore)
         bool keyHeld = false;
         bool hasPending = false;
         int pendingKey = 0;
         float pendingVelocity = 0.0f;
         uint64_t startOrder = 0;
+        // H1c: the pending note struck ahead on a stand-in (strikeEarly()), its body strike's handle, and what it was
+        // struck with (a change before it starts strikes it again, as usual).
+        PianoVoice* early = nullptr;
+        int earlyBody = -1;
+        int earlyKey = -1;
+        float earlyVelocity = 0.0f;
+        StrikeSettings earlySettings;
     };
 
     /** Piano I's release noise per key, armed at each strike with its level at the strike (the SFZ plays a key's
@@ -177,7 +197,20 @@ private:
     SmoothedParams live;          // the continuous parameters, glided per control tick
     bool primed = false;          // a control tick has run since prepare()
 
-    std::vector<VoiceSlot> voices = std::vector<VoiceSlot> (kMaxVoices); // heap: each voice carries its contact buffers
+    std::vector<VoiceSlot> voices = std::vector<VoiceSlot> (kMaxVoices);
+    // The voices (heap: each carries its contact buffers): the slots' and, H1c, the stand-ins for stolen voices'
+    // next notes (a stand-in and the voice it replaces swap places when the note starts).
+    static constexpr int kSpareVoices = PianoBody::kMaxPrepared;
+    // strikeEarly()'s schedule: at least kEarlyMinWork units a tick (PianoBody's kWork*, kWorkVoiceStrike), over at
+    // most kEarlyMaxTicks ticks (a 4 ms fade is 24 ticks at 192 kHz).
+    static constexpr int kEarlyMinWork = 100, kEarlyMaxTicks = 32;
+    std::vector<PianoVoice> voiceStore = std::vector<PianoVoice> (kMaxVoices + kSpareVoices);
+    std::array<PianoVoice*, kSpareVoices> spares {};
+    int spareCount = 0;
+    void strikeEarly (const StrikeSettings& s) noexcept;
+    void commitEarly (VoiceSlot& slot) noexcept;
+    void dropEarly (VoiceSlot& slot) noexcept;
+    static bool sameSettings (const StrikeSettings& a, const StrikeSettings& b) noexcept;
     StormWind wind;
     RainTexture rain;
     WindAir air;
@@ -215,6 +248,9 @@ private:
     std::vector<float> voiceGains, masterGains;                    // per-sample gains of the current chunk
 
     EngineTelemetry telemetry;
+
+    // H1c: the releases since the last control tick, and the set-up work of this tick (events included) and the peak.
+    int releasesThisTick = 0, setupSpent = 0, setupPeak = 0;
 };
 
 } // namespace petrichor

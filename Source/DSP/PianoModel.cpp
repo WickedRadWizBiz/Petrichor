@@ -111,6 +111,11 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
     valid = parse();
     poleBands.clear();
     companions.clear();
+    relAtomList.clear();
+    harmAtomList.clear();
+    relLocalList.clear();
+    harmLocalList.clear();
+    pedalModeList.clear();
     if (valid)
         derive();
     if (! valid)
@@ -644,6 +649,76 @@ bool PianoModel::bodyLogAmplitude (int a, int p, int ch, const BodyBlend& b, con
     return true;
 }
 
+void PianoModel::bodyLogAmplitudes (int a, const int* poles, int count, const BodyBlend& b, const float* bandGainDb,
+                                    float* logMag, float* phase, std::uint8_t* ok) const noexcept
+{
+    // The free forms read straight from the anchor's rows, with bodyLogAmplitude()'s and bodyDbPhase()'s arithmetic (the
+    // same values); rank1, noise-floor poles and anything out of range per pole through bodyLogAmplitude().
+    constexpr double kLn10Over20 = 0.11512925464970228;   // as bodyLogAmplitude()
+    constexpr double kSilentLog = -690.7755278982137;
+    const bool rows = inRange (a) && glob.form != kBodyRank1 && b.index[0] >= 0 && b.index[0] < glob.stored
+                      && (b.count == 1 || (b.count == 2 && b.index[1] >= 0 && b.index[1] < glob.stored));
+    const double logScale = b.count == 1 ? std::log ((double) b.scale) : 0.0;
+    const double w1 = (double) b.weight[1];
+    for (int i = 0; i < count; ++i)
+    {
+        const int p = poles[i];
+        if (! rows || ! bodyOk (p) || bodyKind (p) == kBodyNoiseFloor)
+        {
+            const bool l = bodyLogAmplitude (a, p, 0, b, bandGainDb, logMag[2 * i], phase[2 * i]);
+            const bool r = bodyLogAmplitude (a, p, 1, b, bandGainDb, logMag[2 * i + 1], phase[2 * i + 1]);
+            ok[i] = (std::uint8_t) ((l ? 1 : 0) | (r ? 2 : 0));
+            continue;
+        }
+        std::uint8_t flags = 0;
+        for (int ch = 0; ch < kChannels; ++ch)
+        {
+            float& lm = logMag[2 * i + ch];
+            float& ph = phase[2 * i + ch];
+            lm = 0.0f;
+            ph = 0.0f;
+            auto read = [&] (int layer, double& db, double& phi) noexcept
+            {
+                db = -1000.0;
+                phi = 0.0;
+                const std::uint8_t* const at = bytes.data() + glob.ampAt
+                    + ((((std::size_t) a * (std::size_t) glob.stored + (std::size_t) layer) * kChannels + (std::size_t) ch)
+                       * (std::size_t) glob.poles + (std::size_t) p) * 4;
+                const auto q = (std::int16_t) (std::uint16_t) ((std::uint32_t) at[0] | ((std::uint32_t) at[1] << 8));   // readI16
+                if (q == kSilent)
+                    return false;
+                db = (double) q * (double) magStepDb;
+                phi = (double) (std::int16_t) (std::uint16_t) ((std::uint32_t) at[2] | ((std::uint32_t) at[3] << 8)) * kPi / 32768.0;
+                return true;
+            };
+            double db0, ph0;
+            const bool ok0 = read (b.index[0], db0, ph0);
+            if (b.count == 1)
+            {
+                if (! ok0)
+                    continue;
+                lm = (float) (db0 * kLn10Over20 + logScale);
+                ph = (float) ph0;
+                flags |= (std::uint8_t) (1 << ch);
+                continue;
+            }
+            double db1, ph1;
+            const bool s0 = ! ok0;
+            const bool s1 = ! read (b.index[1], db1, ph1);
+            if (s0 && s1)
+                continue;
+            const double l0 = s0 ? kSilentLog : db0 * kLn10Over20, l1 = s1 ? kSilentLog : db1 * kLn10Over20;
+            double dphi = s0 || s1 ? 0.0 : ph1 - ph0;
+            while (dphi > kPi) dphi -= 2.0 * kPi;
+            while (dphi <= -kPi) dphi += 2.0 * kPi;
+            lm = (float) ((1.0 - w1) * l0 + w1 * l1);
+            ph = (float) (ph0 + w1 * dphi);
+            flags |= (std::uint8_t) (1 << ch);
+        }
+        ok[i] = flags;
+    }
+}
+
 //==============================================================================
 std::complex<float> PianoModel::strikeAmplitude (int a, int i, int l, int ch) const noexcept
 {
@@ -884,31 +959,23 @@ PianoModel::ReleaseRule PianoModel::releaseRule() const noexcept
 
 PianoModel::ReleaseAtom PianoModel::releaseAtom (int key, int i) const noexcept
 {
-    ReleaseAtom a;
     if (! relKeyOk (key) || i < 0 || i >= rels.atoms[key - rels.firstKey])
-        return a;
-    const std::size_t at = rels.atomAt[key - rels.firstKey] + (std::size_t) i * kRelAtomRecord;
-    a.pole = (int) bytes[at] | ((int) bytes[at + 1] << 8);
-    a.startSteps = (int) bytes[at + 2];
-    const int e = (int) bytes[at + 3];
-    a.extra = e > 0 ? rels.extra[e - 1] : 0.0f;
-    a.amp[0] = ampAt (at + 4);
-    a.amp[1] = ampAt (at + 8);
-    return a;
+        return {};
+    return relAtomList[relAtomBase[key - rels.firstKey] + (std::size_t) i];
 }
 
 PianoModel::ReleaseMode PianoModel::releaseLocal (int key, int i) const noexcept
 {
     if (! relKeyOk (key) || i < 0 || i >= rels.locals[key - rels.firstKey])
         return {};
-    return modeRecord (rels.localAt[key - rels.firstKey] + (std::size_t) i * kRelModeRecord);
+    return relLocalList[relLocalBase[key - rels.firstKey] + (std::size_t) i];
 }
 
 PianoModel::ReleaseMode PianoModel::pedalMode (int t, int i) const noexcept
 {
     if (! pedlOk (t) || i < 0 || i >= pedl.modes[t])
         return {};
-    return modeRecord (pedl.modeAt[t] + (std::size_t) i * kRelModeRecord);
+    return pedalModeList[pedalModeBase[t] + (std::size_t) i];
 }
 
 int PianoModel::maxReleaseAtoms() const noexcept
@@ -1031,14 +1098,14 @@ PianoModel::ReleaseAtom PianoModel::harmAtom (int t, int i) const noexcept
 {
     if (! harmOk (t) || i < 0 || i >= harm.atoms[t])
         return {};
-    return atomRecord (harm.atomAt[t] + (std::size_t) i * kRelAtomRecord, harm.extra);
+    return harmAtomList[harmAtomBase[t] + (std::size_t) i];
 }
 
 PianoModel::ReleaseMode PianoModel::harmLocal (int t, int i) const noexcept
 {
     if (! harmOk (t) || i < 0 || i >= harm.locals[t])
         return {};
-    return modeRecord (harm.localAt[t] + (std::size_t) i * kRelModeRecord);
+    return harmLocalList[harmLocalBase[t] + (std::size_t) i];
 }
 
 int PianoModel::maxHarmAtoms() const noexcept
@@ -1094,6 +1161,7 @@ void PianoModel::derive()
     for (int p = 0; p < glob.poles; ++p)
         poleBands[(std::size_t) p] = (std::uint8_t) crossfadeBand ((double) bodyFreq (p));
 
+
     // The strike modes on a class G pole's frequency (model.py g_companions).
     std::vector<double> poles;
     poles.reserve ((std::size_t) glob.poles);
@@ -1119,6 +1187,32 @@ void PianoModel::derive()
                 near = std::min (near, std::abs (*(it - 1) - f));
             companions[anchors[(size_t) a].strikeIndex + (std::size_t) i] = near <= kCompanionTolerance * f ? 1 : 0;
         }
+
+    // The release tables, decoded from the bytes once (the lookups below copy them).
+    for (int k = 0; k < rels.keys && k < kMaxRelKeys; ++k)
+    {
+        relAtomBase[k] = relAtomList.size();
+        for (int i = 0; i < rels.atoms[k]; ++i)
+            relAtomList.push_back (atomRecord (rels.atomAt[k] + (std::size_t) i * kRelAtomRecord, rels.extra));
+        relLocalBase[k] = relLocalList.size();
+        for (int i = 0; i < rels.locals[k]; ++i)
+            relLocalList.push_back (modeRecord (rels.localAt[k] + (std::size_t) i * kRelModeRecord));
+    }
+    for (int t = 0; t < harm.tables && t < kMaxHarmTables; ++t)
+    {
+        harmAtomBase[t] = harmAtomList.size();
+        for (int i = 0; i < harm.atoms[t]; ++i)
+            harmAtomList.push_back (atomRecord (harm.atomAt[t] + (std::size_t) i * kRelAtomRecord, harm.extra));
+        harmLocalBase[t] = harmLocalList.size();
+        for (int i = 0; i < harm.locals[t]; ++i)
+            harmLocalList.push_back (modeRecord (harm.localAt[t] + (std::size_t) i * kRelModeRecord));
+    }
+    for (int t = 0; t < pedl.tables && t < kMaxPedalTables; ++t)
+    {
+        pedalModeBase[t] = pedalModeList.size();
+        for (int i = 0; i < pedl.modes[t]; ++i)
+            pedalModeList.push_back (modeRecord (pedl.modeAt[t] + (std::size_t) i * kRelModeRecord));
+    }
 }
 
 double PianoModel::crossfadeArcWeight (double gaa, double gbb, double gab, double a, double kappa) noexcept

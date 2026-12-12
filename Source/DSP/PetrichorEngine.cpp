@@ -18,10 +18,22 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     sampleRate = newSampleRate;
 
     uint32_t seed = 0x5EED1234u;
-    for (auto& slot : voices)
+    for (int i = 0; i < kMaxVoices; ++i)
     {
-        slot.voice.prepare (sampleRate, seed += 0x9E3779B9u);
+        auto& slot = voices[(size_t) i];
+        slot.voice = &voiceStore[(size_t) i];
+        slot.voice->prepare (sampleRate, seed += 0x9E3779B9u);
         slot.keyHeld = slot.hasPending = false;
+        slot.early = nullptr;
+        slot.earlyBody = -1;
+    }
+    // H1c: the stand-ins for stolen voices' next notes (their seeds do not matter: a stand-in copies its voice).
+    spareCount = 0;
+    for (int i = 0; i < kSpareVoices; ++i)
+    {
+        auto& v = voiceStore[(size_t) (kMaxVoices + i)];
+        v.prepare (sampleRate, 0x57A2Du + (uint32_t) i);
+        spares[(size_t) spareCount++] = &v;
     }
     keyRelease.fill (KeyRelease{});
     clock = 0;
@@ -59,6 +71,7 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     masterGainSmoothed = masterGainRun = dbToGain (params.masterDb);
     voiceGainStep = masterGainStep = 0.0f;
     telemetry = EngineTelemetry{};
+    releasesThisTick = setupSpent = setupPeak = 0;
 }
 
 void PetrichorEngine::reset()
@@ -146,6 +159,7 @@ void PetrichorEngine::strikeVoice (PianoVoice& v, int key, float velocity01, con
     // its strings (the body ignores Piano II's strikes). The body keeps the voice's share of its bank for the
     // damper (B18): a new note starts it, a re-strike of the sounding string adds to it.
     const bool fresh = ! (v.isActive() && ! v.isStealing());
+    setupSpent += kWorkVoiceStrike;
     v.strike (key, velocity01, s);
     BodyStrike b = v.getBodyStrike();
     b.owner = ownerOf (v);
@@ -160,6 +174,119 @@ void PetrichorEngine::strikeVoice (PianoVoice& v, int key, float velocity01, con
     }
 }
 
+bool PetrichorEngine::sameSettings (const StrikeSettings& a, const StrikeSettings& b) noexcept
+{
+    return a.a4Hz == b.a4Hz && a.hammerHardness == b.hammerHardness && a.decayScale == b.decayScale
+        && a.unisonCents == b.unisonCents && a.maxDistanceM == b.maxDistanceM && a.absorption == b.absorption
+        && a.crackLevel == b.crackLevel && a.multipath == b.multipath && a.rumbleLevel == b.rumbleLevel
+        && a.rumbleSeconds == b.rumbleSeconds && a.character == b.character && a.stereoWidth == b.stereoWidth
+        && a.softPedal == b.softPedal;
+}
+
+void PetrichorEngine::strikeEarly (const StrikeSettings& s) noexcept
+{
+    // A note waiting for a stolen voice starts on the first tick after the fade; its strike is computed now on a
+    // stand-in (a copy of the voice as the fade will leave it) and its body strike prepared (its modes staged, its
+    // contacts' values computed one per step), so that the tick it starts on only swaps them in. The work is spread
+    // evenly over the ticks the fades leave: each tick does at least the largest share any deadline asks for,
+    // ceil (the work due by then / the ticks until then), earliest deadline first, the slots in order (all of it
+    // deterministic: the schedule follows the engine's state, never the clock).
+    int deadline[kMaxVoices];
+    int dueWork[kEarlyMaxTicks + 1] {};
+    int latest = 0;
+    for (int i = 0; i < kMaxVoices; ++i)
+    {
+        const auto& slot = voices[(size_t) i];
+        deadline[i] = 0;
+        int work = 0;
+        if (slot.early != nullptr)
+            work = body.contactsLeft (slot.earlyBody) * PianoBody::kWorkContact;
+        else if (slot.hasPending && slot.voice->isActive())
+            work = kWorkVoiceStrike + PianoBody::kWorkStrike + PianoBody::kWorkContact;   // (its contacts: one, until struck)
+        if (work <= 0)
+            continue;
+        // the ticks left before the note's: this one and those the fade still covers
+        const int ticks = std::clamp ((slot.voice->stealSamplesLeft() + kControlBlock - 1) / kControlBlock, 1, kEarlyMaxTicks);
+        deadline[i] = ticks;
+        dueWork[ticks] += work;
+        latest = std::max (latest, ticks);
+    }
+    if (latest == 0)
+        return;
+    int budget = kEarlyMinWork, due = 0;
+    for (int d = 1; d <= latest; ++d)
+    {
+        due += dueWork[d];
+        budget = std::max (budget, (due + d - 1) / d);
+    }
+
+    int spent = 0;
+    for (int d = 1; d <= latest && spent < budget; ++d)
+        for (int i = 0; i < kMaxVoices && spent < budget; ++i)
+        {
+            if (deadline[i] != d)
+                continue;
+            auto& slot = voices[(size_t) i];
+            if (slot.early == nullptr)
+            {
+                if (spareCount <= 0)
+                    continue;
+                PianoVoice* const stand = spares[(size_t) --spareCount];
+                stand->standInFor (*slot.voice);
+                setupSpent += kWorkVoiceStrike;
+                stand->strike (slot.pendingKey, slot.pendingVelocity, s);
+                BodyStrike b = stand->getBodyStrike();
+                b.owner = i;
+                b.fresh = true;   // (the stolen voice is silent when it starts)
+                const int h = body.prepareStrike (b);
+                if (h == -1)
+                {
+                    spares[(size_t) spareCount++] = stand;   // no room in the body: struck when it starts, as usual
+                    continue;
+                }
+                slot.early = stand;
+                slot.earlyBody = h;
+                slot.earlyKey = slot.pendingKey;
+                slot.earlyVelocity = slot.pendingVelocity;
+                slot.earlySettings = s;
+                spent += kWorkVoiceStrike + PianoBody::kWorkStrike;
+            }
+            while (slot.earlyBody >= 0 && spent < budget && body.prepareContact (slot.earlyBody))
+                spent += PianoBody::kWorkContact;   // (the body counts it in its work too)
+        }
+}
+
+void PetrichorEngine::commitEarly (VoiceSlot& slot) noexcept
+{
+    // As strikeVoice() at this moment: the stand-in (struck as the voice would be now) takes the voice's place.
+    PianoVoice* const old = slot.voice;
+    slot.voice = slot.early;
+    slot.early = nullptr;
+    slot.voice->takeWindLfo (*old);
+    spares[(size_t) spareCount++] = old;
+    if (slot.earlyBody >= 0)
+        body.commitStrike (slot.earlyBody);
+    slot.earlyBody = -1;
+    const int key = slot.voice->getKey();
+    if (key >= 0 && key < (int) keyRelease.size())
+    {
+        auto& k = keyRelease[(size_t) key];
+        k.release = slot.voice->getBodyRelease();
+        k.strikeClock = clock;
+        k.armed = k.release.valid;
+    }
+}
+
+void PetrichorEngine::dropEarly (VoiceSlot& slot) noexcept
+{
+    if (slot.early != nullptr)
+        spares[(size_t) spareCount++] = slot.early;
+    slot.early = nullptr;
+    if (slot.earlyBody >= 0)
+        body.cancelStrike (slot.earlyBody);
+    slot.earlyBody = -1;
+}
+
 int PetrichorEngine::findVoiceForKey (int key) const noexcept
 {
     for (int i = 0; i < kMaxVoices; ++i)
@@ -167,7 +294,7 @@ int PetrichorEngine::findVoiceForKey (int key) const noexcept
         const auto& slot = voices[(size_t) i];
         if (slot.hasPending && slot.pendingKey == key)
             return i;
-        if (! slot.hasPending && slot.voice.isActive() && ! slot.voice.isStealing() && slot.voice.getKey() == key)
+        if (! slot.hasPending && slot.voice->isActive() && ! slot.voice->isStealing() && slot.voice->getKey() == key)
             return i;
     }
     return -1;
@@ -176,7 +303,7 @@ int PetrichorEngine::findVoiceForKey (int key) const noexcept
 int PetrichorEngine::findFreeOrStealVoice() noexcept
 {
     for (int i = 0; i < kMaxVoices; ++i)
-        if (! voices[(size_t) i].voice.isActive() && ! voices[(size_t) i].hasPending)
+        if (! voices[(size_t) i].voice->isActive() && ! voices[(size_t) i].hasPending)
             return i;
 
     // Steal by kinetic energy: the quietest released string goes first, then the quietest held one.
@@ -187,11 +314,11 @@ int PetrichorEngine::findFreeOrStealVoice() noexcept
         for (int i = 0; i < kMaxVoices; ++i)
         {
             const auto& slot = voices[(size_t) i];
-            if (slot.hasPending || slot.voice.isStealing())
+            if (slot.hasPending || slot.voice->isStealing())
                 continue;
             if (pass == 0 && slot.keyHeld)
                 continue;
-            const float e = slot.voice.getEnergy();
+            const float e = slot.voice->getEnergy();
             if (best < 0 || e < bestEnergy)
             {
                 best = i;
@@ -203,7 +330,7 @@ int PetrichorEngine::findFreeOrStealVoice() noexcept
     if (best < 0) // everything is already being stolen: queue behind the first slot
         best = 0;
 
-    voices[(size_t) best].voice.beginSteal();
+    voices[(size_t) best].voice->beginSteal();
     return best;
 }
 
@@ -228,7 +355,7 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
     if (index >= 0 && ! voices[(size_t) index].hasPending)
     {
         // Re-striking a sounding string adds to its motion (linear superposition).
-        strikeVoice (voices[(size_t) index].voice, midiKey, velocity01, makeStrikeSettings());
+        strikeVoice (*voices[(size_t) index].voice, midiKey, velocity01, makeStrikeSettings());
     }
     else
     {
@@ -236,7 +363,7 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
             index = findFreeOrStealVoice();
 
         auto& slot = voices[(size_t) index];
-        if (slot.voice.isActive())
+        if (slot.voice->isActive())
         {
             slot.hasPending = true;
             slot.pendingKey = midiKey;
@@ -245,7 +372,7 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
         else
         {
             slot.hasPending = false;
-            strikeVoice (slot.voice, midiKey, velocity01, makeStrikeSettings());
+            strikeVoice (*slot.voice, midiKey, velocity01, makeStrikeSettings());
         }
     }
 
@@ -261,10 +388,11 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
 
 void PetrichorEngine::noteOff (int midiKey) noexcept
 {
+    DenormalGuard denormalGuard;   // as process(): a set-up outside it must not crawl through subnormal values
     for (auto& slot : voices)
     {
         const bool matches = slot.hasPending ? slot.pendingKey == midiKey
-                                             : (slot.voice.isActive() && slot.voice.getKey() == midiKey);
+                                             : (slot.voice->isActive() && slot.voice->getKey() == midiKey);
         if (! matches || ! slot.keyHeld)
             continue;
 
@@ -281,20 +409,26 @@ void PetrichorEngine::noteOff (int midiKey) noexcept
 
 void PetrichorEngine::releaseVoice (VoiceSlot& slot) noexcept
 {
-    auto& v = slot.voice;
+    auto& v = *slot.voice;
     if (! v.isActive() || v.isReleased())
         return;
-    body.release (v.getBodyRelease());
+    // H1c: past the tick's first kExactReleasesPerTick, the body streams the release and damps the bank late.
+    const bool bulk = releasesThisTick++ >= kExactReleasesPerTick;
+    body.release (v.getBodyRelease(), bulk);
     if (v.getKey() >= 0 && v.getKey() < (int) keyRelease.size())
         keyRelease[(size_t) v.getKey()].armed = false;
     v.startDamper();
-    body.damp (ownerOf (v), v.getKey());   // the SFZ fades the whole note: the voice's share of the body bank too
+    // the SFZ fades the whole note: the voice's share of the body bank too
+    if (bulk)
+        body.dampLater (ownerOf (v), v.getKey());
+    else
+        body.damp (ownerOf (v), v.getKey());
 }
 
 int PetrichorEngine::ownerOf (const PianoVoice& v) const noexcept
 {
     for (int i = 0; i < kMaxVoices && i < PianoBody::kMaxOwners; ++i)
-        if (&voices[(size_t) i].voice == &v)
+        if (voices[(size_t) i].voice == &v)
             return i;
     return -1;
 }
@@ -307,11 +441,12 @@ void PetrichorEngine::playKeyRelease (int key) noexcept
     k.armed = false;
     BodyRelease r = k.release;
     r.age ((double) (clock - k.strikeClock) / sampleRate);
-    body.release (r);
+    body.release (r, releasesThisTick++ >= kExactReleasesPerTick);
 }
 
 void PetrichorEngine::setSustainPedal (bool down) noexcept
 {
+    DenormalGuard denormalGuard;   // as process(): a set-up outside it must not crawl through subnormal values
     // Piano I's pedal sound on each edge (the SFZ's pedalD at CC64 127, pedalU at 0): one of the recordings'
     // variants of that kind, chosen by the seeded generator, at its volume x (1 - c) x the global gain.
     const float pianoI = 1.0f - clampf (params.character, 0.0f, 1.0f);
@@ -341,7 +476,7 @@ void PetrichorEngine::setSustainPedal (bool down) noexcept
         return;
 
     for (auto& slot : voices)
-        if (! slot.keyHeld && ! slot.hasPending && slot.voice.isActive())
+        if (! slot.keyHeld && ! slot.hasPending && slot.voice->isActive())
             releaseVoice (slot);
     for (int key = 0; key < (int) keyRelease.size(); ++key)
         if (! keyRelease[(size_t) key].held)
@@ -350,6 +485,7 @@ void PetrichorEngine::setSustainPedal (bool down) noexcept
 
 void PetrichorEngine::allNotesOff() noexcept
 {
+    DenormalGuard denormalGuard;   // as process(): a set-up outside it must not crawl through subnormal values
     if (sustainPedal)
         body.liftPedal();
     sustainPedal = softPedal = false;
@@ -392,7 +528,8 @@ void PetrichorEngine::allSoundOff() noexcept
     fadeLeft = 0;
     for (auto& slot : voices)
     {
-        slot.voice.kill();
+        dropEarly (slot);
+        slot.voice->kill();
         slot.keyHeld = slot.hasPending = false;
     }
     keyRelease.fill (KeyRelease{});
@@ -457,18 +594,27 @@ void PetrichorEngine::controlTick (float dt) noexcept
 
     for (auto& slot : voices)
     {
-        if (slot.hasPending && ! slot.voice.isActive())
+        if (slot.hasPending && ! slot.voice->isActive())
         {
             slot.hasPending = false;
-            strikeVoice (slot.voice, slot.pendingKey, slot.pendingVelocity, strikeSettings);
+            if (slot.early != nullptr && slot.earlyKey == slot.pendingKey && slot.earlyVelocity == slot.pendingVelocity
+                && sameSettings (slot.earlySettings, strikeSettings))
+                commitEarly (slot);   // H1c: struck during the fade, exactly as now
+            else
+            {
+                dropEarly (slot);
+                strikeVoice (*slot.voice, slot.pendingKey, slot.pendingVelocity, strikeSettings);
+            }
             if (! slot.keyHeld && ! sustainPedal)
                 releaseVoice (slot);
         }
+        else if (slot.early != nullptr && ! slot.hasPending)
+            dropEarly (slot);         // (its note was cancelled)
 
-        if (slot.voice.isActive())
+        if (slot.voice->isActive())
         {
-            slot.voice.setStereoWidth (live.stereoWidth);
-            slot.voice.controlTick (ws, vw, rainKick, dt);
+            slot.voice->setStereoWidth (live.stereoWidth);
+            slot.voice->controlTick (ws, vw, rainKick, dt);
         }
     }
 
@@ -476,6 +622,15 @@ void PetrichorEngine::controlTick (float dt) noexcept
     // strings now; overlaid, render() spawns each on its sample.
     numDropEvents = rain.beginBlock (kControlBlock);
     landDrops();
+
+    // H1c: the notes waiting for stolen voices are struck ahead, during the fades, a few per tick.
+    strikeEarly (strikeSettings);
+
+    // H1c: this tick's set-up work, with the events before it.
+    setupSpent += body.takeWork();
+    setupPeak = std::max (setupPeak, setupSpent);
+    setupSpent = 0;
+    releasesThisTick = 0;
 }
 
 void PetrichorEngine::landDrops() noexcept
@@ -496,11 +651,11 @@ void PetrichorEngine::landDrops() noexcept
         const float bubbleOdds = surface * (events[e].diameter > 1.0f ? 0.45f : 0.1f);
         for (auto& slot : voices)
         {
-            if (! slot.voice.isActive() || slot.voice.isStealing())
+            if (! slot.voice->isActive() || slot.voice->isStealing())
                 continue;
             const bool bubble = dropRng.uniform() < bubbleOdds;
             const float sign = (bubble || dropRng.uniform() < 0.5f) ? 1.0f : -1.0f;
-            slot.voice.rainDrop (sign * strength, events[e].centreHz);
+            slot.voice->rainDrop (sign * strength, events[e].centreHz);
         }
     }
 }
@@ -524,7 +679,7 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
 
     for (auto& slot : voices)
     {
-        auto& v = slot.voice;
+        auto& v = *slot.voice;
         if (! v.isActive())
             continue;
 
@@ -611,6 +766,7 @@ void PetrichorEngine::process (float* left, float* right, int numSamples) noexce
 {
     DenormalGuard denormalGuard;
     const float controlDt = (float) kControlBlock / (float) sampleRate;
+    body.flushStaged();   // H1c: the pool modes the events' streamed releases staged (none for the exact ones)
 
     int done = 0;
     while (done < numSamples)
@@ -634,7 +790,7 @@ void PetrichorEngine::process (float* left, float* right, int numSamples) noexce
         if (samplesUntilControl == 0)
         {
             for (auto& slot : voices)
-                slot.voice.correctPoles();
+                slot.voice->correctPoles();
             body.correctPoles();
         }
 
@@ -657,12 +813,12 @@ void PetrichorEngine::process (float* left, float* right, int numSamples) noexce
     std::array<float, 88> levels {};
     for (const auto& slot : voices)
     {
-        if (! slot.voice.isActive())
+        if (! slot.voice->isActive())
             continue;
         ++active;
-        const int k = slot.voice.getKey() - 21;
+        const int k = slot.voice->getKey() - 21;
         if (k >= 0 && k < 88)
-            levels[(size_t) k] = std::max (levels[(size_t) k], slot.voice.getLevel());
+            levels[(size_t) k] = std::max (levels[(size_t) k], slot.voice->getLevel());
     }
     telemetry.activeVoices = active;
     telemetry.keyLevels = levels;

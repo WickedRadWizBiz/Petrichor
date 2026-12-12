@@ -62,6 +62,9 @@ Every item ends with 0 test failures, demos bit-identical (unless the item says 
    damp share), (b) 16 new notes in one block stealing 16 voices, (c) CC123. Best of 3 runs. Pass: max block
    <= 3 x the median block of the same scene. Fix: amortise across control ticks (a release queue serving at most N
    voices per tick, steal work spread into the 4 ms fade), deterministic so item 2 still nulls. B14 inherits it.
+   Measured (H1c, details in plans/h1c.md; `taskset -c 3`, best of 5, max / median at blocks 256 and 32): main (a)
+   8.4-10.2 and 63-67, (b) 2.3-2.4 and 11.5-15, (c) 8.4-9.0 and 63-68; after (a) 1.29 and 1.89, (b) 2.18 and 2.73,
+   (c) 1.31 and 1.89.
 6. **testHostMidi.** Sonnet 5.5 medium (Opus if a fix crosses into PianoVoice). Engine calls in processor order;
    the processor's parsing is covered in H2 item 3. Expected behaviour (today's unless marked NEW):
    - CC64: >= 64 down, < 64 up (JUCE `isSustainPedalOn`); values 0/40/63/64/90/127; repeats of the same state make
