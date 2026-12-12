@@ -1548,6 +1548,7 @@ void PianoVoice::kill() noexcept
     forceLength = forcePos = 0;
     stepAt = -1;
     active = damping = released = stealing = false;
+    uncorrected = 0;
     thunder.on = false;
     thump = Thump{};
     currentRatio = currentBend = currentGlide = 1.0f;
@@ -1886,7 +1887,10 @@ void PianoVoice::controlTick (const WindState& wind, const VoiceWindSettings& ws
         trimSilentModes();
 
     if (contactOver && ! thump.active && energy < 1.0e-10f)
+    {
         active = false;
+        uncorrected = 0;
+    }
 }
 
 //==============================================================================
@@ -1923,6 +1927,24 @@ void PianoVoice::render (float* out, int numSamples) noexcept
             out[done + i] = 0.5f * (monoL[i] + monoR[i]);
         done += n;
     }
+}
+
+void PianoVoice::correctPoles() noexcept
+{
+    // s += s n log(z_exact / z_float) for the n samples since the last pull (the correction is ~1e-8 per sample:
+    // pulled every sample it would round away, so it is pulled per control period).
+    if (poleCorrection && uncorrected > 0)
+    {
+        const float fn = (float) uncorrected;
+        for (int i = 0; i < numModes; ++i)
+        {
+            const float er = fn * corrRe[i], ei = fn * corrIm[i];
+            const float r = re[i], q = im[i];
+            re[i] = r + (r * er - q * ei);
+            im[i] = q + (r * ei + q * er);
+        }
+    }
+    uncorrected = 0;
 }
 
 void PianoVoice::renderMask (int n) noexcept
@@ -2088,19 +2110,11 @@ void PianoVoice::renderChunk (float* left, float* right, int n) noexcept
     if (maskPos < maskEnd)
         renderMask (n);
 
-    // I: pull each mode from its float pole back onto the model's exact one, once per chunk
-    // (s += s n log(z_exact / z_float); the correction is ~1e-8 per sample).
-    if (poleCorrection)
-    {
-        const float fn = (float) n;
-        for (int i = 0; i < count; ++i)
-        {
-            const float er = fn * corrRe[i], ei = fn * corrIm[i];
-            const float r = re[i], q = im[i];
-            re[i] = r + (r * er - q * ei);
-            im[i] = q + (r * ei + q * er);
-        }
-    }
+    // I: pull each mode from its float pole back onto the model's exact one once per kChunk samples, or at the
+    // engine's tick end for a part of one (correctPoles()).
+    uncorrected += n;
+    if (uncorrected >= kChunk)
+        correctPoles();
 
     for (int t = 0; t < n; ++t)
     {
@@ -2133,6 +2147,7 @@ void PianoVoice::renderChunk (float* left, float* right, int n) noexcept
                 std::fill (right + t, right + n, 0.0f);
                 active = false;
                 stealing = false;
+                uncorrected = 0;
                 thunder.on = false;
                 std::fill (std::begin (re), std::end (re), 0.0f);
                 std::fill (std::begin (im), std::end (im), 0.0f);

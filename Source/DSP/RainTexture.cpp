@@ -25,7 +25,7 @@ void RainTexture::prepare (double sampleRate, uint32_t seed)
     fs = (float) sampleRate;
     noiseScale = std::sqrt (fs / 48000.0f); // keep white-noise density (and level) independent of fs
     rng.setSeed (seed);
-    numGrains = numEvents = 0;
+    numGrains = numEvents = nextEvent = spanPos = 0;
     samplesToNextDrop = 0.0f;
     hissL.reset();
     hissR.reset();
@@ -111,7 +111,7 @@ void RainTexture::controlTick (const WindState& wind, const RainSettings& s, con
 
 int RainTexture::beginBlock (int numSamples) noexcept
 {
-    numEvents = 0;
+    numEvents = nextEvent = spanPos = 0;
     if (grainRate <= 0.0f)
         return 0;
 
@@ -208,11 +208,10 @@ void RainTexture::spawnGrain (const PendingDrop& drop) noexcept
 void RainTexture::render (float* left, float* right, int numSamples) noexcept
 {
     const float outGain = 3.15f * level * std::sqrt (level);
-    int nextEvent = 0;
 
     for (int i = 0; i < numSamples; ++i)
     {
-        while (nextEvent < numEvents && events[nextEvent].offset <= i)
+        while (nextEvent < numEvents && events[nextEvent].offset <= spanPos + i)
             spawnGrain (pending[nextEvent++]);
 
         float l = 0.0f, r = 0.0f;
@@ -265,6 +264,7 @@ void RainTexture::render (float* left, float* right, int numSamples) noexcept
         left[i]  += l * outGain;
         right[i] += r * outGain;
     }
+    spanPos += numSamples;
 }
 
 } // namespace petrichor

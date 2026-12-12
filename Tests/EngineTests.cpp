@@ -2,6 +2,8 @@
 //   cmake -B build -DPETRICHOR_ENGINE_ONLY=ON && cmake --build build && ./build/PetrichorTests
 
 #define _USE_MATH_DEFINES // M_PI on MSVC
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +17,7 @@
 
 #include "../Source/DSP/PetrichorEngine.h"
 #include "../Source/DSP/PianoModel.h"
+#include "HostTests.h"
 
 // The embedded Piano I model blob (Tools/BinToCpp.cpp), read by the PianoModel tests.
 namespace petrichor { namespace data { extern const std::uint32_t pianoModelWords[]; extern const std::size_t pianoModelBytes; } }
@@ -2723,33 +2726,48 @@ void testPerformance()
 
 } // namespace
 
-int main()
+int main (int argc, char** argv)
 {
-    testMarshallPalmer();
-    testTerminalVelocity();
-    testStrouhal();
-    testAbsorption();
-    testKolmogorovSpectrum();
-    testPitchAndInharmonicity();
-    testVelocityIsDistance();
-    testThunderIsOnlyTheStrike();
-    testThunderRumbleModulates();
-    testPianoIIsSynthesised();
-    testPianoBody();
-    testPianoVelocityContinuity();
-    testRelease();
-    testReleaseResonance();
-    testStrouhalLfoRate();
-    testRainCoupling();
-    testThunderIsTheHammer();
-    testWindFuse();
-    testRainOverlayAndFuse();
-    testPianoCharacter();
-    testPianoModelRoundTrip();
-    testPianoModelCorrupt();
-    testPianoModelHelpers();
-    testStabilityAndSilence();
-    testPerformance();
+    // `PetrichorTests <substring>` runs only the tests whose name contains it (case-insensitive): `host` runs H1's.
+    std::string filter = argc > 1 ? argv[1] : "";
+    std::transform (filter.begin(), filter.end(), filter.begin(), [] (unsigned char c) { return (char) std::tolower (c); });
+    auto run = [&filter] (std::string name, void (*test)())
+    {
+        std::transform (name.begin(), name.end(), name.begin(), [] (unsigned char c) { return (char) std::tolower (c); });
+        if (name.find (filter) != std::string::npos)
+            test();
+    };
+#define RUN(test) run (#test, test)
+    RUN (testMarshallPalmer);
+    RUN (testTerminalVelocity);
+    RUN (testStrouhal);
+    RUN (testAbsorption);
+    RUN (testKolmogorovSpectrum);
+    RUN (testPitchAndInharmonicity);
+    RUN (testVelocityIsDistance);
+    RUN (testThunderIsOnlyTheStrike);
+    RUN (testThunderRumbleModulates);
+    RUN (testPianoIIsSynthesised);
+    RUN (testPianoBody);
+    RUN (testPianoVelocityContinuity);
+    RUN (testRelease);
+    RUN (testReleaseResonance);
+    RUN (testStrouhalLfoRate);
+    RUN (testRainCoupling);
+    RUN (testThunderIsTheHammer);
+    RUN (testWindFuse);
+    RUN (testRainOverlayAndFuse);
+    RUN (testPianoCharacter);
+    RUN (testPianoModelRoundTrip);
+    RUN (testPianoModelCorrupt);
+    RUN (testPianoModelHelpers);
+    RUN (testStabilityAndSilence);
+    RUN (testPerformance);
+    RUN (hosttests::testHostBlockSizes);
+    RUN (hosttests::testHostParamJumps);
+#undef RUN
+    checks += hosttests::checks();
+    failures += hosttests::failures();
 
     std::printf ("\n%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

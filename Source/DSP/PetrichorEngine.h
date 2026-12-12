@@ -70,17 +70,31 @@ struct EngineTelemetry
 
     Real-time safe after prepare(): no allocation, no locks. Events are applied at block
     boundaries, so split blocks at MIDI timestamps for sample accuracy.
+
+    Block-size invariant: everything that is not per sample happens once per control tick
+    (kControlBlock samples, counted from prepare()), whatever the host's block sizes and split points.
+    Parameters that act continuously glide per tick (SmoothedParams, tau kSmoothSeconds) and the gains
+    ramp per sample inside the tick, so a host's parameter jump does not click.
 */
 class PetrichorEngine
 {
 public:
     static constexpr int kMaxVoices    = 64;
     static constexpr int kControlBlock = 32;
+    /** Time constant (s) of the per-tick glide of the continuous parameters (SmoothedParams). */
+    static constexpr float kSmoothSeconds = 0.02f;
 
     void prepare (double sampleRate, int maxBlockSize);
     void reset();
 
-    void setParams (const EngineParams& p) noexcept { params = p; }
+    /** Sets the target. The continuous parameters glide to it per control tick (SmoothedParams); until the first
+        sample after prepare() they follow it exactly. */
+    void setParams (const EngineParams& p) noexcept
+    {
+        params = p;
+        if (! primed)
+            live = smoothedFrom (p);
+    }
     const EngineParams& getParams() const noexcept  { return params; }
 
     void noteOn (int midiKey, int midiVelocity) noexcept;
@@ -128,6 +142,17 @@ private:
         bool armed = false, held = false;
     };
 
+    /** The parameters that act continuously (not at a strike or an event): each glides toward the target set by
+        setParams() once per control tick, tau kSmoothSeconds. Until the first sample after prepare() they follow
+        the target exactly (nothing has sounded yet), so a constant setting renders as if it had never moved. */
+    struct SmoothedParams
+    {
+        float stereoWidth = 0.7f, tuningA4Hz = 440.0f, resonance = 0.5f, character = 0.0f;
+        float rainLevel = 0.35f, rainBlend = 0.5f, windBlend = 0.7f, turbulence = 0.35f, pianoLevelDb = 0.0f, masterDb = -2.0f;
+    };
+    static SmoothedParams smoothedFrom (const EngineParams& p) noexcept;
+    void advanceSmoothing (float dt) noexcept;
+
     void controlTick (float dt) noexcept;
     void landDrops() noexcept;
     /** The key is up and the pedal too: the damper lands (once per strike) and Piano I's release noise plays. */
@@ -140,7 +165,9 @@ private:
     int findFreeOrStealVoice() noexcept;
 
     double sampleRate = 48000.0;
-    EngineParams params;
+    EngineParams params;          // the target: strike- and event-time reads use it directly
+    SmoothedParams live;          // the continuous parameters, glided per control tick
+    bool primed = false;          // a control tick has run since prepare()
 
     std::vector<VoiceSlot> voices = std::vector<VoiceSlot> (kMaxVoices); // heap: each voice carries its contact buffers
     StormWind wind;
@@ -170,7 +197,13 @@ private:
     int samplesUntilControl = 0;
     bool sustainPedal = false, softPedal = false;
     uint64_t noteCounter = 0;
-    float voiceGainSmoothed = 1.0f, masterGainSmoothed = 0.7f;
+    // Piano and master gains: a one-pole advanced once per control tick (gainCoeff, the same time constant at every
+    // rate), ramped linearly across the tick's samples; the running value carries across a tick split into chunks.
+    float gainCoeff = 0.05f;
+    float voiceGainSmoothed = 1.0f, masterGainSmoothed = 0.7f;     // at the end of the current tick
+    float voiceGainRun = 1.0f, masterGainRun = 0.7f;               // at the next sample
+    float voiceGainStep = 0.0f, masterGainStep = 0.0f;             // per sample in the current tick
+    std::vector<float> voiceGains, masterGains;                    // per-sample gains of the current chunk
 
     EngineTelemetry telemetry;
 };

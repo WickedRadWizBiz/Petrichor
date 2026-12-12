@@ -164,6 +164,11 @@ public:
     /** Bookkeeping once per control period: trims the silent end of the bank and frees silent strike modes. */
     void controlTick() noexcept;
 
+    /** Pulls the bank and the strike modes back onto their exact poles for the samples rendered since the last
+        pull. render() does it each kChunk samples; the engine calls it at the end of each control tick, so the
+        pulls land on the same samples however a host splits its blocks. */
+    void correctPoles() noexcept;
+
     bool isIdle() const noexcept { return activeGroups == 0 && pendingCount == 0 && poolCount == 0 && releaseCount == 0; }
     int  getActiveGlobalPoles() const noexcept { return activeGroups * kLanes; }
     int  getGlobalPoles() const noexcept { return numPoles; }
@@ -225,6 +230,7 @@ private:
 
     double fs = 48000.0;
     int64_t now = 0;                           // absolute sample of the next rendered sample
+    int uncorrected = 0;                       // samples rendered since the last correctPoles()
     bool playGlobal = true, playStrike = true, playRelease = true, playPedal = true;
     float width = 1.0f;                        // stereo_width / 0.7
 

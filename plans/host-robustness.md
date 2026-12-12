@@ -48,6 +48,9 @@ Every item ends with 0 test failures, demos bit-identical (unless the item says 
    fields read the target. Sympathetic `setTuning` glides its delays (tau 20 ms) instead of jumping. `prepare()`
    snaps smoothed = target. Files: PetrichorEngine.h/.cpp, SympatheticResonance.h, PianoVoice.cpp (width ramp),
    PianoBody.cpp (width). Blocks 1 and 512 must still null (item 2 re-run).
+   H1a (as built): frame line = 2 x max(A/B frames within +-8 ms, the weather-alone level: 0.66 s beside the chord, 7.5 s alone),
+   step line = 2 x max(A/B in window, weather); frame by frame only printed (8/216 over: rain/wind draws, string phase). Negative
+   control every run: hard splices A|B at the jump, real = step > 4 x A's and B's largest within +-8 ms: 18 real, 18 flagged.
 4. **testHostDenormals.** Sonnet 5.5 medium. Strike A0 V127 + C4 chord, release with pedal up, then 120 s of tail at
    44.1 kHz, weather off and on; MXCSR cleared (FTZ/DAZ off) outside `process()` before each call. Pass: no
    `FP_SUBNORMAL` sample; with weather off the engine reaches idle (activeVoices 0, `body.isIdle()`) and output is

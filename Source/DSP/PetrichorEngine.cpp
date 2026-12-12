@@ -30,12 +30,15 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     rain.prepare (sampleRate, 0xDA1Bu);
     air.prepare (sampleRate, 0xA1Bu);
 
+    live = smoothedFrom (params);
+    primed = false;
+
     body.prepare (sampleRate);
-    body.setStereoWidth (params.stereoWidth);
+    body.setStereoWidth (live.stereoWidth);
     pedalRng.setSeed (0x9EDA1u);
 
     sympathetic.prepare (sampleRate);
-    for (auto* b : { &voiceLeft, &voiceRight, &bodyLeft, &bodyRight, &pianoMono, &pianoLeft, &pianoRight })
+    for (auto* b : { &voiceLeft, &voiceRight, &bodyLeft, &bodyRight, &pianoMono, &pianoLeft, &pianoRight, &voiceGains, &masterGains })
         b->assign (kControlBlock, 0.0f);
 
     pianoFollow = PianoFollow{};
@@ -44,8 +47,11 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     followPrevious = 0.0f;
 
     samplesUntilControl = 0;
-    voiceGainSmoothed = dbToGain (params.pianoLevelDb);
-    masterGainSmoothed = dbToGain (params.masterDb);
+    // 0.05 per tick at 48 kHz (tau ~13 ms), the same time at every rate.
+    gainCoeff = 0.05f * (float) (48000.0 / sampleRate);
+    voiceGainSmoothed = voiceGainRun = dbToGain (params.pianoLevelDb);
+    masterGainSmoothed = masterGainRun = dbToGain (params.masterDb);
+    voiceGainStep = masterGainStep = 0.0f;
     telemetry = EngineTelemetry{};
 }
 
@@ -69,9 +75,63 @@ StrikeSettings PetrichorEngine::makeStrikeSettings() const noexcept
     s.rumbleLevel    = params.rumbleMix;          // rumble modulation below C4 (pitch sag, darkening): its depth
     s.rumbleSeconds  = params.rumbleDecayS;       // its swell train's time scale T (s)
     s.character      = params.character;
-    s.stereoWidth    = params.stereoWidth;
+    s.stereoWidth    = live.stereoWidth;            // glided: the voices follow it per tick
     s.softPedal      = softPedal;
     return s;
+}
+
+PetrichorEngine::SmoothedParams PetrichorEngine::smoothedFrom (const EngineParams& p) noexcept
+{
+    SmoothedParams s;
+    s.stereoWidth  = p.stereoWidth;
+    s.tuningA4Hz   = p.tuningA4Hz;
+    s.resonance    = p.resonance;
+    s.character    = p.character;
+    s.rainLevel    = p.rainLevel;
+    s.rainBlend    = p.rainBlend;
+    s.windBlend    = p.windBlend;
+    s.turbulence   = p.turbulence;
+    s.pianoLevelDb = p.pianoLevelDb;
+    s.masterDb     = p.masterDb;
+    return s;
+}
+
+void PetrichorEngine::advanceSmoothing (float dt) noexcept
+{
+    const SmoothedParams target = smoothedFrom (params);
+    if (! primed)
+    {
+        live = target;   // nothing has sounded since prepare(): start at the settings
+        primed = true;
+    }
+    else
+    {
+        // One-pole per tick; within `snap` of the target (far below audibility) it lands exactly on it.
+        const float a = 1.0f - std::exp (-dt / kSmoothSeconds);
+        auto glide = [a] (float& v, float to, float snap) noexcept
+        {
+            const float d = to - v;
+            v = std::abs (d) <= snap ? to : v + d * a;
+        };
+        glide (live.stereoWidth,  target.stereoWidth,  1.0e-6f);
+        glide (live.tuningA4Hz,   target.tuningA4Hz,   1.0e-4f);
+        glide (live.resonance,    target.resonance,    1.0e-6f);
+        glide (live.character,    target.character,    1.0e-6f);
+        glide (live.rainLevel,    target.rainLevel,    1.0e-6f);
+        glide (live.rainBlend,    target.rainBlend,    1.0e-6f);
+        glide (live.windBlend,    target.windBlend,    1.0e-6f);
+        glide (live.turbulence,   target.turbulence,   1.0e-6f);
+        glide (live.pianoLevelDb, target.pianoLevelDb, 1.0e-5f);
+        glide (live.masterDb,     target.masterDb,     1.0e-5f);
+    }
+
+    // The gains' one-pole, once per tick; the tick's samples ramp from its start to its end.
+    voiceGainRun = voiceGainSmoothed;
+    voiceGainSmoothed += (dbToGain (live.pianoLevelDb) - voiceGainSmoothed) * gainCoeff;
+    voiceGainStep = (voiceGainSmoothed - voiceGainRun) / (float) kControlBlock;
+    masterGainRun = masterGainSmoothed;
+    masterGainSmoothed += (dbToGain (live.masterDb) - masterGainSmoothed) * gainCoeff;
+    masterGainStep = (masterGainSmoothed - masterGainRun) / (float) kControlBlock;
 }
 
 void PetrichorEngine::strikeVoice (PianoVoice& v, int key, float velocity01, const StrikeSettings& s) noexcept
@@ -314,7 +374,8 @@ void PetrichorEngine::allSoundOff() noexcept
 //==============================================================================
 void PetrichorEngine::controlTick (float dt) noexcept
 {
-    wind.setParameters (params.windSpeedMs, params.turbulence, params.gustLengthM);
+    advanceSmoothing (dt);
+    wind.setParameters (params.windSpeedMs, live.turbulence, params.gustLengthM);
     const WindState& ws = wind.tick (dt);
 
     // What the rain hears of the piano: envelope (fast attack, slow release) and spectral centre.
@@ -338,30 +399,30 @@ void PetrichorEngine::controlTick (float dt) noexcept
     RainSettings rs;
     rs.baseRateMMh = params.rainRateMMh;
     rs.coupling    = params.rainCoupling;
-    rs.level       = params.rainLevel;
+    rs.level       = live.rainLevel;
     rs.surface     = params.rainSurface;
-    rs.overlay     = overlayAmount (params.rainBlend);
-    rs.fuse        = fuseAmount (params.rainBlend);
+    rs.overlay     = overlayAmount (live.rainBlend);
+    rs.fuse        = fuseAmount (live.rainBlend);
     rs.follow      = params.rainFollow;
     rain.controlTick (ws, rs, pianoFollow, dt);
 
-    air.controlTick (ws, params.windAir * overlayAmount (params.windBlend), dt);
+    air.controlTick (ws, params.windAir * overlayAmount (live.windBlend), dt);
 
     // Free strings ring along with the grand (I); a Rhodes (II) has none. With the pedal up only the undamped
     // strings are free, and Piano I's measured body bank already holds them: the combs' pedal-up share is 0 for I.
-    sympathetic.setTuning (params.tuningA4Hz);
-    sympathetic.setState (params.resonance * (1.0f - clampf (params.character, 0.0f, 1.0f)), sustainPedal, dt,
-                          0.25f * clampf (params.character, 0.0f, 1.0f));
+    sympathetic.setTuning (live.tuningA4Hz, kControlBlock);
+    sympathetic.setState (live.resonance * (1.0f - clampf (live.character, 0.0f, 1.0f)), sustainPedal, dt,
+                          0.25f * clampf (live.character, 0.0f, 1.0f));
 
     VoiceWindSettings vw;
-    vw.fuse   = fuseAmount (params.windBlend);
+    vw.fuse   = fuseAmount (live.windBlend);
     vw.pitch  = params.windPitch;
     vw.timbre = params.windTimbre;
     const float rainKick = rain.getFusedKickCents();
 
     const StrikeSettings strikeSettings = makeStrikeSettings();
 
-    body.setStereoWidth (params.stereoWidth);
+    body.setStereoWidth (live.stereoWidth);
     body.controlTick();
 
     for (auto& slot : voices)
@@ -376,10 +437,15 @@ void PetrichorEngine::controlTick (float dt) noexcept
 
         if (slot.voice.isActive())
         {
-            slot.voice.setStereoWidth (params.stereoWidth);
+            slot.voice.setStereoWidth (live.stereoWidth);
             slot.voice.controlTick (ws, vw, rainKick, dt);
         }
     }
+
+    // The drops of this tick, drawn once per tick (whatever the host's block sizes): fused, they land on the
+    // strings now; overlaid, render() spawns each on its sample.
+    numDropEvents = rain.beginBlock (kControlBlock);
+    landDrops();
 }
 
 void PetrichorEngine::landDrops() noexcept
@@ -416,15 +482,15 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
     std::fill (pianoLeft.begin(), pianoLeft.begin() + n, 0.0f);
     std::fill (pianoRight.begin(), pianoRight.begin() + n, 0.0f);
 
-    numDropEvents = rain.beginBlock (n);
-    landDrops();
-
-    const float voiceGainTarget = dbToGain (params.pianoLevelDb);
-    const float masterTarget = dbToGain (params.masterDb);
-
-    const float voiceGainStart = voiceGainSmoothed;
-    voiceGainSmoothed += (voiceGainTarget - voiceGainSmoothed) * 0.05f;
-    const float voiceGainStep = (voiceGainSmoothed - voiceGainStart) / (float) n;
+    // This chunk's share of the tick's gain ramps.
+    for (int i = 0; i < n; ++i)
+    {
+        voiceGains[(size_t) i] = voiceGainRun;
+        voiceGainRun += voiceGainStep;
+        masterGains[(size_t) i] = masterGainRun;
+        masterGainRun += masterGainStep;
+    }
+    const float* vg = voiceGains.data();
 
     for (auto& slot : voices)
     {
@@ -435,12 +501,10 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
         // Each voice is stereo: I carries the recorded image, II its key pan and mode-pair width.
         v.render (voiceLeft.data(), voiceRight.data(), n);
 
-        float g = voiceGainStart;
         for (int i = 0; i < n; ++i)
         {
-            pianoLeft[(size_t) i]  += voiceLeft[(size_t) i] * g;
-            pianoRight[(size_t) i] += voiceRight[(size_t) i] * g;
-            g += voiceGainStep;
+            pianoLeft[(size_t) i]  += voiceLeft[(size_t) i] * vg[i];
+            pianoRight[(size_t) i] += voiceRight[(size_t) i] * vg[i];
         }
     }
 
@@ -448,12 +512,10 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
     if (! body.isIdle())
     {
         body.render (bodyLeft.data(), bodyRight.data(), n);
-        float g = voiceGainStart;
         for (int i = 0; i < n; ++i)
         {
-            pianoLeft[(size_t) i]  += bodyLeft[(size_t) i] * g;
-            pianoRight[(size_t) i] += bodyRight[(size_t) i] * g;
-            g += voiceGainStep;
+            pianoLeft[(size_t) i]  += bodyLeft[(size_t) i] * vg[i];
+            pianoRight[(size_t) i] += bodyRight[(size_t) i] * vg[i];
         }
     }
 
@@ -484,10 +546,7 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
     air.render (left, right, n);
 
     // Master gain with a soft knee above -2 dBFS.
-    const float masterStart = masterGainSmoothed;
-    masterGainSmoothed += (masterTarget - masterGainSmoothed) * 0.05f;
-    const float masterStep = (masterGainSmoothed - masterStart) / (float) n;
-    float mg = masterStart;
+    const float* mg = masterGains.data();
 
     auto shape = [] (float x) noexcept
     {
@@ -501,9 +560,8 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
 
     for (int i = 0; i < n; ++i)
     {
-        left[i]  = shape (left[i] * mg);
-        right[i] = shape (right[i] * mg);
-        mg += masterStep;
+        left[i]  = shape (left[i] * mg[i]);
+        right[i] = shape (right[i] * mg[i]);
     }
 }
 
@@ -526,6 +584,15 @@ void PetrichorEngine::process (float* left, float* right, int numSamples) noexce
         done += chunk;
         clock += (uint64_t) chunk;
         samplesUntilControl -= chunk;
+
+        // The end of a tick: Piano I's modes are pulled back onto their exact poles here (or already were, in
+        // render(), when the tick was rendered whole), never at a host's split point.
+        if (samplesUntilControl == 0)
+        {
+            for (auto& slot : voices)
+                slot.voice.correctPoles();
+            body.correctPoles();
+        }
     }
 
     // Telemetry for the visualiser.

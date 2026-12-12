@@ -9,7 +9,7 @@ Petrichor Piano is a modal piano played inside a storm. Each key is a string bui
 It builds as a VST3, AU and Standalone instrument (JUCE 8) with an offline React UI. The sound comes from a JUCE-free C++17 engine, so you can test it and render audio from the command line without a host.
 
 - 64 voices, each with up to 96 partials and 2 modes per partial. Voices are stolen by kinetic energy.
-- Events are sample accurate, because the plug-in splits every block at MIDI timestamps. Modulation runs at a 32-sample control rate.
+- Events are sample accurate, because the plug-in splits every block at MIDI timestamps. Modulation runs at a 32-sample control rate, counted from `prepare()`, so the output does not depend on the host's block sizes (see [Control rate and host blocks](#control-rate-and-host-blocks)).
 - After `prepare()`, the engine is real-time safe and deterministic: it allocates nothing, takes no locks, and uses fixed seeds.
 
 ### Overlay and Fuse
@@ -109,7 +109,7 @@ $$
 
 The distribution gives a concentration, but what you hear is an arrival rate: drops per second through a surface.
 
-- **Code:** `atmos::dropNumberFlux()` computes the integral with Simpson's rule over 32 intervals. `RainTexture::controlTick()` multiplies the flux by a collector area $A_c$ = `kCollectorArea` = 0.015 m² to get a grain rate $\lambda_g$. `RainTexture::render()` draws exponential inter-arrival gaps, $\Delta t = -\ln u / \lambda_g$, so arrivals form a Poisson process. Because the process is memoryless, the pending gap is rescaled when the rate changes.
+- **Code:** `atmos::dropNumberFlux()` computes the integral with Simpson's rule over 32 intervals. `RainTexture::controlTick()` multiplies the flux by a collector area $A_c$ = `kCollectorArea` = 0.015 m² to get a grain rate $\lambda_g$. `RainTexture::beginBlock()`, called once per control tick, draws exponential inter-arrival gaps, $\Delta t = -\ln u / \lambda_g$, so arrivals form a Poisson process; `RainTexture::render()` spawns each drop on its sample. Because the process is memoryless, the pending gap is rescaled when the rate changes.
 - **Sound:** about 50 grains/s at 1 mm/h, 104 at 8 mm/h, 153 at 25 mm/h and 276 at 150 mm/h. At most 512 grains sound at once, and at most 8 are spawned per sample.
 - **Beyond the spec:** the spec links density to $N(D)$. The code goes one step further and uses the physically correct arrival flux, $N \cdot v_T$.
 
@@ -232,7 +232,7 @@ $$
 
 The storm's large-scale wind is a mean speed $\bar U$ plus von Kármán turbulence $G(t)$, which has unit variance. By Taylor's frozen-turbulence hypothesis, stronger wind or a shorter integral length scale $L_u$ gives faster gusts.
 
-- **Code:** `atmos::vonKarmanCornerHz()` and `StormWind::tick()`. The code uses $I = 0.6 \times$ `turbulence`. The mean glides with a 0.35 s time constant, and the gust factor $1 + I\,G$ is clamped to be at least 0. The corner uses $\max(\bar U, 1\ \mathrm{m/s})$, so even calm air still breathes.
+- **Code:** `atmos::vonKarmanCornerHz()` and `StormWind::tick()`. The code uses $I = 0.6 \times$ `turbulence`. The mean glides with a 0.35 s time constant and the turbulence with the engine's 20 ms parameter glide, and the gust factor $1 + I\,G$ is clamped to be at least 0. The corner uses $\max(\bar U, 1\ \mathrm{m/s})$, so even calm air still breathes.
 - **Sound:** at the defaults (8 m/s, $L_u$ = 12 m) the corner is 0.079 Hz, which means gusts on roughly a 10-second scale. $U(t)$ and the gust factor drive everything else in the storm: rain rate, wire pitch and every voice's LFO.
 
 #### Strouhal-linked note LFO
@@ -378,7 +378,7 @@ Against the recordings (C2, C4, A4, weather off), the resynthesised Piano I matc
 
 #### Sympathetic resonance (I)
 
-After the "virtual resonance modelling" of digital pianos: undamped strings ring along with whatever is played. `SympatheticResonance` is a bank of 24 tuned feedback combs (A1 to G♯3, whose harmonics cover everything above), each with a one-pole loss filter at 2.6 kHz, fed by the dry piano bus. With the pedal down the strings ring for about 3.5 s. With it up only the undamped strings are free, and Piano I's measured body bank already holds them, so the combs are silent for I (the morph brings back a faint 0.5 s bloom, $0.25c$ of the pedal-down level). Level `resonance` × $(1-c)$: a tine piano has no free strings.
+After the "virtual resonance modelling" of digital pianos: undamped strings ring along with whatever is played. `SympatheticResonance` is a bank of 24 tuned feedback combs (A1 to G♯3, whose harmonics cover everything above), each with a one-pole loss filter at 2.6 kHz, fed by the dry piano bus. With the pedal down the strings ring for about 3.5 s. With it up only the undamped strings are free, and Piano I's measured body bank already holds them, so the combs are silent for I (the morph brings back a faint 0.5 s bloom, $0.25c$ of the pedal-down level). Level `resonance` × $(1-c)$: a tine piano has no free strings. When `tuning` moves, each comb's delay glides per sample to its new length (the tuning itself glides, see below), so a retune bends the free strings instead of clicking.
 
 
 The spec treats the hammer strike as an ideal impulse $\delta(t)$ that triggers the weather. Petrichor renders an actual piano for that impulse to strike. The analytic string below is the fallback for Piano I (used only if the measured data cannot be loaded) and the base the tine morphs from.
@@ -476,6 +476,11 @@ When a key's damper lands, the Salamander's sampler plays a second set of record
 - **Voice stealing:** when all 64 voices are busy, the engine steals the voice with the least kinetic energy, $\sum \lvert y \rvert^2$, over all modes. Released and pedal-sustained voices go before held ones. The stolen voice fades out over 4 ms, and the new note starts on the first control tick after the fade. Striking a key that is still sounding adds to the string's existing motion rather than restarting it.
 - **Loudness calibration:** Piano I's output gain is $0.1$ times a per-key trim (`kMeasuredTrimDb`, one value per sampled key, interpolated), measured with `PetrichorRender --calibrate 0 1`: every key from A0 to C8 at V = 80 reads −32.1 dB ± 0.8 dB (a few keys in the top octave, where the attack noise is the nearest sample's, up to 3 dB off). The tine (II) uses $10^{9\max(0,\, k_n - 0.35)/20}$ plus its own trim.
 - **Master stage:** a soft knee that is linear up to 0.8 (−1.9 dBFS) and compressed above with $0.8 + 0.2\tanh\!\bigl((\lvert x\rvert - 0.8)/0.2\bigr)$. The output never exceeds 0 dBFS.
+
+#### Control rate and host blocks
+
+- **Block-size invariance:** everything that is not computed per sample happens once per control tick, every 32 samples counted from `prepare()` (`PetrichorEngine::kControlBlock`), whatever block sizes the host uses and wherever it splits them for MIDI events. The rain's drops are drawn once per tick (`RainTexture::beginBlock()`), fused ones land on the strings at the tick and overlaid ones are spawned on their own sample; the piano and master gains advance once per tick; Piano I's modes are pulled back onto their exact poles at the tick's end (`PianoVoice::correctPoles()`, `PianoBody::correctPoles()`: a per-sample pull would round away). `PetrichorTests host` checks it: at 44.1, 48, 88.2, 96 and 192 kHz, a 2 s scene (Piano I chord, Piano II note, pedal, note-offs at odd offsets, weather at the defaults) rendered in host blocks of 1, 7, 31, 33, 513 and 4096 samples and a seeded random pattern nulls against the 32-sample render to −127 dB or better (Piano II exactly).
+- **Parameter glides:** the parameters that act continuously glide once per control tick toward the host's value with a 20 ms time constant (`PetrichorEngine::SmoothedParams`, `kSmoothSeconds`): `stereo_width`, `tuning` (the sympathetic combs' delays), `resonance`, `piano_character` (the combs' share), `rain_level`, `rain_blend`, `wind_blend`, `turbulence`, `piano_level` and `master`. The two gains then follow their own one-pole (0.05 per tick at 48 kHz, about 13 ms at every rate), ramped linearly across each tick's samples. Wind speed (0.35 s), rain rate (0.25 s) and the air level (one tick) glide in their own models; the strike-time controls (hammer, sustain, unison, crack, absorption, distance, rumble) act at the next strike and the pedal sound at its event, from the host's value. Until the first sample after `prepare()` the glides sit on the host's values, so a setting made before playing renders as if it had never moved. `PetrichorTests host` jumps each of the 27 parameters from its minimum to its maximum and back, under a held chord with the pedal and weather and with the weather alone, at host blocks of 512 and 1: no jump clicks (each 1 ms frame of the first difference within 6 dB of the constant renders' envelope over ±8 ms and the weather's own level, no sample step over twice theirs). A negative control runs with it: the hard splice of the two constant renders at the jump, the click an unsmoothed jump would make, is flagged wherever its step is a real discontinuity (over 4× the renders' largest step within ±8 ms; 18 of 216 splices, all flagged).
 
 ### Spec vs. implementation at a glance
 
@@ -618,7 +623,7 @@ python3 Tools/hybrid/scan_band_regression.py <Samples> --baseline OLD/PetrichorR
 
 `--calibrate [c] [step]` strikes every `step`-th key (default 3, the sampled keys; 1 for all) at piano character c (default 0) from A0 to C8 at V = 80, with all weather off. It prints the RMS level of the first 0.5 s, after a 100 Hz high-pass. Use it after any change that affects level, and keep the curve flat.
 
-The test suite (`Tests/EngineTests.cpp`) has no framework dependency. It runs 66 checks in 17 tests:
+The test suite (`Tests/EngineTests.cpp`, with the host tests in `Tests/HostTests.cpp`) has no framework dependency. `PetrichorTests <name>` runs only the tests whose name contains `<name>` (case-insensitive; `host` runs the host tests). It runs 66 checks in 17 tests:
 
 - the Marshall-Palmer $\Lambda$ and the flux-weighted sampling,
 - $v_T$ and the vector sum,
@@ -639,7 +644,8 @@ The test suite (`Tests/EngineTests.cpp`) has no framework dependency. It runs 66
 - Piano I's release: the dampers (a damped key falls ≥ 20 dB within its fitted time, an undamped one loses < 1 dB in the 100 ms after its release), the release noise at the SFZ's level through the body, an exact sum of its atoms and modes up to its recording's end (keys 60 and 96 against a double-precision synthesis, < −55 dB), still played when the key's voice has gone idle (key 105 after 3 s), and the pedal's sound,
 - Piano I's release string resonance: the 69 harm tables, each release of keys 21–88 playing its zone's harmL or harmS and harmV3 (none above), the two tables at the SFZ's level (a null against their own synthesis, < −55 dB), and the damper on the body bank (nothing changes before the release; 0.5 s after it the note is > 35 dB down, and > 3 dB further down than with the bank left ringing),
 - stability with extreme settings at 96 kHz (finite output, peak ≤ 1),
-- 64 sustained voices with all weather running faster than real time.
+- 64 sustained voices with all weather running faster than real time,
+- the host's view: block sizes and split points that change nothing, and parameter jumps that do not click (see [Control rate and host blocks](#control-rate-and-host-blocks)).
 
 ### In a browser (quick tests)
 
@@ -743,6 +749,7 @@ Petrichor/
 ├── frontend/                 React + Vite + Tailwind UI → dist/index.html (git-ignored)
 │   └── src/juce.js, params.js  bridge to the JUCE web backend; mirror of Parameters.h
 ├── Tests/EngineTests.cpp     physics and behaviour tests
+├── Tests/HostTests.cpp       host tests: block sizes, parameter jumps
 └── Tools/
     ├── RenderDemo.cpp        PetrichorRender: demo renders and loudness calibration
     ├── WavWriter.h           24-bit stereo WAV writer

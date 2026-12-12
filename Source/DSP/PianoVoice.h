@@ -123,6 +123,11 @@ public:
     /** Renders the mid signal (L + R) / 2, overwriting out (tests and analysis). */
     void render (float* out, int numSamples) noexcept;
 
+    /** Pulls I's modes back onto their exact poles for the samples rendered since the last pull. render() does it
+        each kChunk samples; the engine calls it at the end of each control tick, so the pulls land on the same
+        samples however a host splits its blocks. */
+    void correctPoles() noexcept;
+
     bool  isActive() const noexcept            { return active; }
     bool  isStealing() const noexcept          { return stealing; }
     bool  isDamped() const noexcept            { return damping; }
@@ -278,6 +283,7 @@ private:
     alignas (32) float noteIm[kMaxModes] {};
     int numModes = 0;
     bool poleCorrection = false;
+    int uncorrected = 0;   // samples rendered since the last correctPoles()
     // B20, the crossfade's later layer: the strings play both layers' sum from the earlier layer's onset, and this
     // mask takes the later one's part out again until its own onset (exact per channel). Mode i's mask is
     // Re((mid + width side) u) on L, Re((mid - width side) u) on R (x the mode's weight and the level hold's
