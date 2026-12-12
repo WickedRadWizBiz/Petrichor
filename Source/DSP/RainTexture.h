@@ -62,11 +62,13 @@ public:
     void prepare (double sampleRate, uint32_t seed);
     void controlTick (const WindState& wind, const RainSettings& settings, const PianoFollow& piano, float dt) noexcept;
 
-    /** Schedules the drops arriving in the next numSamples. Call before render(). */
+    /** Schedules the drops arriving in the next numSamples (one control tick: the engine calls it once per tick,
+        so the draws do not depend on how the host splits its blocks). render() then spawns each drop on its offset
+        from the start of that span, however the span is rendered in pieces. */
     int beginBlock (int numSamples) noexcept;
     const DropEvent* getEvents() const noexcept { return events; }
 
-    /** Adds the overlay layer to left/right. */
+    /** Adds the overlay layer to left/right: the next numSamples of the span scheduled by beginBlock(). */
     void render (float* left, float* right, int numSamples) noexcept;
 
     float getRainRate() const noexcept        { return rainRate; }
@@ -143,6 +145,8 @@ private:
     DropEvent events[kMaxEvents] {};
     PendingDrop pending[kMaxEvents] {};
     int numEvents = 0;
+    int nextEvent = 0;   // first event of the span not yet spawned
+    int spanPos = 0;     // samples of the span rendered so far
 
     float samplesToNextDrop = 0.0f;
     float rainRate = 0.0f, smoothedRate = 0.0f;

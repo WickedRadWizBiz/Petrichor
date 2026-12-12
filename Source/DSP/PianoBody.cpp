@@ -120,6 +120,7 @@ void PianoBody::clear() noexcept
     std::fill (gRi.begin(), gRi.end(), 0.0f);
     activeGroups = 0;
     pendingCount = 0;
+    uncorrected = 0;
     for (auto* v : { &kZr, &kZi, &kCr, &kCi, &kLr, &kLi, &kRr, &kRi, &kInjLr, &kInjLi, &kInjRr, &kInjRi })
         std::fill (v->begin(), v->end(), 0.0f);
     std::fill (kStart.begin(), kStart.end(), -1);
@@ -903,24 +904,15 @@ void PianoBody::renderChunk (float* left, float* right, int n) noexcept
     }
     renderGlobal (from, n);
 
-    // I: pull each pole from its float value back onto the model's exact one, once per chunk.
-    {
-        const float fn = (float) n;
-        for (int i = 0, end = activeGroups * kLanes; i < end; ++i)
-        {
-            const float er = fn * gCr[(size_t) i], ei = fn * gCi[(size_t) i];
-            float r = gLr[(size_t) i], q = gLi[(size_t) i];
-            gLr[(size_t) i] = r + (r * er - q * ei);
-            gLi[(size_t) i] = q + (r * ei + q * er);
-            r = gRr[(size_t) i]; q = gRi[(size_t) i];
-            gRr[(size_t) i] = r + (r * er - q * ei);
-            gRi[(size_t) i] = q + (r * ei + q * er);
-        }
-    }
-
     // Class K.
     if (poolCount > 0)
         renderPool (n);
+
+    // I: pull each pole from its float value back onto the model's exact one once per kChunk samples, or at the
+    // engine's tick end for a part of one (correctPoles()).
+    uncorrected += n;
+    if (uncorrected >= kChunk)
+        correctPoles();
 
     for (int t = 0; t < n; ++t)
     {
@@ -1023,19 +1015,43 @@ void PianoBody::renderPool (int n) noexcept
                 lr[j] = nlr; li[j] = nli; rr[j] = nrr; ri[j] = nri;
             }
         }
-        const float fn = (float) n;
         for (int j = 0; j < kLanes; ++j)
         {
             const size_t i = (size_t) (base + j);
-            // The pole correction, once per chunk (as the bank's).
-            const float er = fn * kCr[i], ei = fn * kCi[i];
-            kLr[i] = lr[j] + (lr[j] * er - li[j] * ei);
-            kLi[i] = li[j] + (lr[j] * ei + li[j] * er);
-            kRr[i] = rr[j] + (rr[j] * er - ri[j] * ei);
-            kRi[i] = ri[j] + (rr[j] * ei + ri[j] * er);
+            kLr[i] = lr[j]; kLi[i] = li[j]; kRr[i] = rr[j]; kRi[i] = ri[j];   // (pole correction: correctPoles())
             kStart[i] = start[j] >= n ? start[j] - n : -1;
         }
     }
+}
+
+void PianoBody::correctPoles() noexcept
+{
+    // s += s n log(z_exact / z_float) for the n samples since the last pull, the bank's poles and the strike modes'.
+    if (uncorrected > 0)
+    {
+        const float fn = (float) uncorrected;
+        for (int i = 0, end = activeGroups * kLanes; i < end; ++i)
+        {
+            const float er = fn * gCr[(size_t) i], ei = fn * gCi[(size_t) i];
+            float r = gLr[(size_t) i], q = gLi[(size_t) i];
+            gLr[(size_t) i] = r + (r * er - q * ei);
+            gLi[(size_t) i] = q + (r * ei + q * er);
+            r = gRr[(size_t) i]; q = gRi[(size_t) i];
+            gRr[(size_t) i] = r + (r * er - q * ei);
+            gRi[(size_t) i] = q + (r * ei + q * er);
+        }
+        for (int i = 0, end = ((poolCount + kLanes - 1) / kLanes) * kLanes; i < end; ++i)
+        {
+            const float er = fn * kCr[(size_t) i], ei = fn * kCi[(size_t) i];
+            float r = kLr[(size_t) i], q = kLi[(size_t) i];
+            kLr[(size_t) i] = r + (r * er - q * ei);
+            kLi[(size_t) i] = q + (r * ei + q * er);
+            r = kRr[(size_t) i]; q = kRi[(size_t) i];
+            kRr[(size_t) i] = r + (r * er - q * ei);
+            kRi[(size_t) i] = q + (r * ei + q * er);
+        }
+    }
+    uncorrected = 0;
 }
 
 //==============================================================================

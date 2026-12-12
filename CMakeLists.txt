@@ -63,7 +63,7 @@ endif()
 if(PETRICHOR_BUILD_TESTS)
     enable_testing()
 
-    add_executable(PetrichorTests Tests/EngineTests.cpp)
+    add_executable(PetrichorTests Tests/EngineTests.cpp Tests/HostTests.cpp Tests/HostTests.h)
     # Round-trip test data: the blob decoded by Python (independent of the C++ reader), regenerated whenever the
     # blob or blob.py changes. Without Python the test reports itself skipped.
     find_package(Python3 QUIET COMPONENTS Interpreter)

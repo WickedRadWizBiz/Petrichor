@@ -35,11 +35,13 @@ public:
         }
         tuning = -1.0f;
         pedalAmount = 0.0f;
-        setTuning (440.0f);
+        setTuning (440.0f, 0);
         inputHp.setCutoff (60.0f, fs);
     }
 
-    void setTuning (float a4Hz) noexcept
+    /** Retunes the strings to A4 = a4Hz. Each delay glides there linearly over rampSamples (the engine passes its
+        control block and a glided tuning, so a retune is a smooth bend, not a jump); 0 sets it at once. */
+    void setTuning (float a4Hz, int rampSamples) noexcept
     {
         if (std::abs (a4Hz - tuning) < 1.0e-3f)
             return;
@@ -54,7 +56,11 @@ public:
             s.loss.setCutoff (2600.0f, fs);
             const float w = kTwoPi * hz / fs, b = 1.0f - s.loss.a;
             const float lossDelay = std::atan2 (b * std::sin (w), 1.0f - b * std::cos (w)) / w;
-            s.delay = std::min ((float) s.line.size() - 2.0f, fs / hz - lossDelay);
+            s.target = std::min ((float) s.line.size() - 2.0f, fs / hz - lossDelay);
+            s.rampLeft = std::max (rampSamples, 0);
+            if (s.rampLeft == 0)
+                s.delay = s.target;
+            s.delayStep = s.rampLeft > 0 ? (s.target - s.delay) / (float) s.rampLeft : 0.0f;
             s.pan = (i & 1) ? 0.62f : 0.38f;
         }
         lastRt60 = -1.0f;
@@ -74,7 +80,7 @@ public:
         {
             lastRt60 = rt60;
             for (auto& s : strings)
-                s.feedback = std::pow (10.0f, -3.0f * s.delay / (fs * rt60));
+                s.feedback = std::pow (10.0f, -3.0f * s.target / (fs * rt60));
         }
         outputGain = amount * lerpf (pedalUpShare, 1.0f, pedalAmount) * 0.2f;
     }
@@ -92,6 +98,10 @@ public:
 
             for (auto& s : strings)
             {
+                if (s.rampLeft > 0)
+                {
+                    s.delay = --s.rampLeft > 0 ? s.delay + s.delayStep : s.target;
+                }
                 const int size = (int) s.line.size();
                 float readPos = (float) s.write - s.delay;
                 if (readPos < 0.0f)
@@ -128,7 +138,8 @@ private:
     {
         std::vector<float> line;
         int write = 0;
-        float delay = 100.0f, feedback = 0.0f, pan = 0.5f;
+        float delay = 100.0f, target = 100.0f, delayStep = 0.0f, feedback = 0.0f, pan = 0.5f;
+        int rampLeft = 0;
         OnePoleLP loss;
     };
 

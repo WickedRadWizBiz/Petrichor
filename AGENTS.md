@@ -29,7 +29,9 @@ The README has the full mathematics, the parameter and MIDI tables, and the buil
 
 ## 2. Engine conventions
 
-- **Control rate:** `PetrichorEngine::kControlBlock` = 32 samples. Wind, rain and per-voice modulation update in `controlTick()`; audio is rendered in chunks of at most 32 samples.
+- **Control rate:** `PetrichorEngine::kControlBlock` = 32 samples, counted from `prepare()`. Wind, rain and per-voice modulation update in `controlTick()`; audio is rendered in chunks of at most 32 samples, never across a tick.
+- **Block-size invariance:** the output must not depend on the host's block sizes or split points (`PetrichorTests host`: −90 dB null against the 32-sample render at 44.1–192 kHz; today −127 dB, Piano II exact). So anything that is not per sample happens once per tick: the rain's drops are drawn in `controlTick()` (`rain.beginBlock (kControlBlock)`, `landDrops()`) and spawned by their offset in the tick; gains advance per tick and ramp per sample with a running value; Piano I's pole corrections fall at the tick's end (`correctPoles()`). Never compute per call of `process()` or per chunk.
+- **Parameter smoothing:** `setParams()` sets the target. The continuous parameters (`SmoothedParams`: stereo width, tuning, resonance, character, rain level and blend, wind blend, turbulence, piano level, master) glide per tick, τ 20 ms (`kSmoothSeconds`), and sit on the target until the first sample after `prepare()` (so constant settings stay bit-identical). Strike- and event-time reads use the target. A new continuous parameter goes into `SmoothedParams`; `PetrichorTests host` jumps all 27 between their extremes and must not click.
 - **Event timing:** the engine applies events between `process()` calls. The plug-in splits each host block at MIDI timestamps, so events land on the right sample. A note that steals a voice is queued and starts on the first control tick after the voice's 4 ms fade.
 - **Parameter flow:** `Parameters.h` `Spec` → member pointer into `EngineParams` (physical units) → `PetrichorEngine::setParams()` once per block.
 - **Adding a parameter:**
@@ -65,7 +67,7 @@ The README has the full mathematics, the parameter and MIDI tables, and the buil
 | Rain bed | $(0.5\,\mathrm{pink}+0.15\,\mathrm{white})$ → LP $1500\bar v^{0.65}$ Hz (Q 0.6) → HP 120 Hz | gain $0.025\sqrt{\lambda_g/200}\sqrt{\bar v/4}$; rain × $3.15\ell^{1.5}$ | `RainTexture::controlTick/render` |
 | Minnaert bubble | $f=3.26/a$ | a = 0.25 to 0.6 D; P = surface × (0.45 if D > 1 mm, else 0.1) | `atmos::minnaertFrequency` |
 | Kolmogorov noise | $\lvert H\rvert^2\propto f^{-5/3}$ above $f_c$ | 3 pole/zero pairs plus a pole at 12 fc; 128 steps per corner-Hz; time-warped and Hermite-interpolated | `KolmogorovNoise` |
-| Storm gusts | $U(t)=\bar U(1+IG)$, corner $\bar U/(8.41L_u)$ | I = 0.6 × turbulence; mean glide τ 0.35 s | `atmos::vonKarmanCornerHz`, `StormWind::tick` |
+| Storm gusts | $U(t)=\bar U(1+IG)$, corner $\bar U/(8.41L_u)$ | I = 0.6 × turbulence (glided τ 20 ms); mean glide τ 0.35 s | `atmos::vonKarmanCornerHz`, `StormWind::tick` |
 | Note LFO (Strouhal) | $f=St\,U/L$, $L=c/f_0$ | St 0.2, c 343 m/s, clamped 0.02 to 16 Hz | `atmos::strouhalFrequency`, `noteObstacleLength`, `PianoVoice::controlTick` |
 | Wind pitch (fuse) | $f'/f=(U_\mathrm{key}/\bar U)^{\delta\,u^2(3-2u)}$, $u=\min(t/250\,\mathrm{ms},1)$, $U_\mathrm{key}=\bar U g(1+I\ell)$ | $\delta=0.06\,\mathrm{pitch}\,\varphi_w\min(\bar U/8,2)$; total ±3 %; storm bends turn each 4 Hz cluster by its centre (beats keep their rate); onset from the voice's first strike (`kWindPitchOnset`, keeps K strike modes in phase) | `PianoVoice::controlTick`, `applyPitchRatio` |
 | Wind timbre (fuse) | per-mode weight, Q 1.6, centre $4f_1\,2^{1.2s(0.55\ell+0.45G)}$, tilt $(f/f_1)^{1.5\,\mathrm{timbre}\,\varphi_w\ln(U_\mathrm{key}/\bar U)}$; mid output × $\sqrt{\sum_c P_c/\sum_c P_c w_c^2}$, side × the same from side powers (≤ ×2 apart) | tilt ±0.6; $P_c$ open-loop cluster power (refreshed every ≥ 8 ticks, weights every 16 while recoloured) | `PianoVoice::updateWeights`, `updateClusterPower` |
@@ -84,7 +86,7 @@ The README has the full mathematics, the parameter and MIDI tables, and the buil
 | String loss (fallback) | $\sigma_n=\sigma_1+b_3f_n^2$ | T60 = 14 s × 0.045^(k−21)/87; b3 2.6e-7; aftersound 0.22σ at level 0.32 | `PianoVoice::promptT60`, `strike` |
 | Hammer | $F\propto t^{\kappa-1}e^{-t/\theta}$ | speed 0.35·17^v m/s; corner 580 Hz (C4, mf, h = 0.5) → 1.8 kHz tip at II; κ = 2.6 − 0.9v → 2.4; 0 to 1 ms jitter | `PianoVoice::strike`, `buildForce` |
 | Piano I ↔ II | $f_n=f^{\mathrm I}_n(f^{\mathrm{II}}_n/f^{\mathrm I}_n)^c$, $a_n=(1-c)a^{\mathrm I}_n+c\,a^{\mathrm{II}}_n$ (aftersound complex), $\sigma_n$ geometric | II: $\hat g\propto b^{n-1}/\sqrt n\,(1+(nf_1/2\mathrm k)^2)^{-1/2}$, $b=(0.16+0.5v^{1.5}+0.12(1-k_n))(1-0.45k_n)$; bell 6.9 f1, T60 0.35 s, level $(0.1+0.22v)(1-0.75k_n)/\sqrt{1+(6.9f_1/3.5\mathrm k)^2}$; tine T60 10 s·0.25^k; tip 1.8 kHz·2^{0.15(k−60)/12}, order 2.4; onset τ $c(0.8+3.5k_n)$ ms; trim +9 → −10 dB | `PianoVoice::strike` |
-| Sympathetic resonance | 24 tuned combs A1–G♯3, loss LP 2.6 kHz | RT60 0.5 s (pedal up) → 3.5 s (down); gain 0.2 × resonance × (1 − c) × lerp(0.25c, 1, pedal) (I's undamped strings are in its body bank) | `SympatheticResonance` |
+| Sympathetic resonance | 24 tuned combs A1–G♯3, loss LP 2.6 kHz; delays glide per sample on a retune | RT60 0.5 s (pedal up) → 3.5 s (down); gain 0.2 × resonance × (1 − c) × lerp(0.25c, 1, pedal) (I's undamped strings are in its body bank) | `SympatheticResonance` |
 
 ## 4. IPC contract (frontend ↔ backend)
 
