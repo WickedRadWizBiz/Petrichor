@@ -478,6 +478,10 @@ def verify_release(data, model_dir):
     count = 0
     rp = os.path.join(release_dir(model_dir), "release.npz")
     r = decode_rels(sec["RELS"]) if "RELS" in sec else None
+    # The release data of a model directory is <model-dir>/release/ (release.py, pedal.py and harm.py write it; level_cal.py
+    # copies it): a blob that holds RELS or PEDL tables must find its source there, or the check fails instead of passing blind.
+    if not os.path.exists(rp):
+        assert r is None or not r["keys"], f"RELS holds {len(r['keys'])} keys but {rp} does not exist"
     if os.path.exists(rp):
         assert r is not None, "release.npz present but RELS empty"
         z = np.load(rp, allow_pickle=False)
@@ -495,6 +499,8 @@ def verify_release(data, model_dir):
             count += len(k["atoms"]) + len(k["local"])
     pp = os.path.join(release_dir(model_dir), "pedal.npz")
     pd = decode_pedl(sec["PEDL"]) if "PEDL" in sec else None
+    if not os.path.exists(pp):
+        assert pd is None or not pd["tables"], f"PEDL holds {len(pd['tables'])} tables but {pp} does not exist"
     if os.path.exists(pp):
         assert pd is not None, "pedal.npz present but PEDL empty"
         z = np.load(pp, allow_pickle=False)
@@ -983,6 +989,10 @@ def cmd_verify(a):
     hw = verify_harm(open(a.blob, "rb").read(), a.model_dir)
     worst_db, worst_deg = max(worst_db, hw[0]), max(worst_deg, hw[1])
     xw = verify_xfad(open(a.blob, "rb").read(), a.model_dir)
+    assert d["credit"] == CREDIT, f"META credit is {d['credit']!r}"
+    present = set(parse(open(a.blob, "rb").read()))
+    print("verify: sections compared with " + a.model_dir + ": " + " ".join(t for t in TAGS if t in present)
+          + f" (META: the credit {CREDIT!r}); release data read from {release_dir(a.model_dir)}")
     print(f"verify: {len(d['anchors'])} anchors, worst magnitude error {worst_db:.5f} dB, phase {worst_deg:.5f} deg, "
           f"frequency/decay relative {worst_rel:.2e} (GLOB: {gw[3]} poles, STRK: {kw[3]} modes, delays exact; "
           f"RELS + PEDL: {rw[2]} atoms and modes, HARM: {hw[2]}, XFAD: {xw} band records exact)")
