@@ -2794,6 +2794,7 @@ int main (int argc, char** argv)
         if (name.find (filter) != std::string::npos)
             test();
     };
+    hosttests::setStrictTiming (filter == "cpu");   // `PetrichorTests cpu`: the strict wall-clock spike check
 #define RUN(test) run (#test, test)
     RUN (testMarshallPalmer);
     RUN (testTerminalVelocity);
@@ -2826,6 +2827,7 @@ int main (int argc, char** argv)
     RUN (hosttests::testHostDenormals);
     RUN (hosttests::testHostMidi);
     RUN (hosttests::testHostPrepareReset);
+    RUN (hosttests::testHostCpuSpikes);
 #undef RUN
     checks += hosttests::checks();
     failures += hosttests::failures();

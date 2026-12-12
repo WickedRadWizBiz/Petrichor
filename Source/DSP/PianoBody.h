@@ -121,7 +121,7 @@ public:
     static constexpr int kChunk = 32;          // samples per inner block (the engine's control period)
     static constexpr int kPoolSlots = 1024;    // class K transient pool
     static constexpr int kMaxPending = 1024;   // class G injections waiting for their sample (strike x part x tap)
-    static constexpr int kMaxReleases = 96;    // class R tables in flight (release noise, string resonance)
+    static constexpr int kMaxReleases = 192;   // class R tables in flight (release noise, string resonance): 64 x 3
     static constexpr int kMaxOwners = 64;      // owners of class G shares (the engine's voices)
     static constexpr int kMaxFade = 256;       // class G poles one damper moves into the pool
     static constexpr double kEndRate = 100.0;  // 1/s: a release table's fade where its recording ends (-43 dB in 50 ms)
@@ -141,14 +141,49 @@ public:
     /** A Piano I strike (ignored when !s.valid). Its sample 0 is the next sample render() produces. */
     void strike (const BodyStrike& s) noexcept;
 
+    /** H1c: a strike set up ahead of its sample (the engine's stolen voices, during the old note's fade): its strike
+        modes are staged and its contacts' values on the bank computed now; commitStrike() then plays it exactly as
+        strike() would have at that moment (bit for bit). Returns a handle, kNothingPrepared when strike() would do
+        nothing, or -1 when there is no room (the caller strikes as usual then). */
+    int prepareStrike (const BodyStrike& s) noexcept;
+    /** Computes the next of a prepared strike's contacts' values (false: all are); the ones still missing at
+        commitStrike() are computed when they land, as strike()'s are. */
+    bool prepareContact (int handle) noexcept;
+    /** The contacts of a prepared strike whose values are not computed yet (0 for an invalid handle). */
+    int  contactsLeft (int handle) const noexcept
+    {
+        return handle >= 0 && handle < kMaxPrepared && prepared[handle].used ? prepared[handle].contacts - prepared[handle].contactsDone : 0;
+    }
+    void commitStrike (int handle) noexcept;
+    void cancelStrike (int handle) noexcept;
+    static constexpr int kNothingPrepared = -2;
+    static constexpr int kMaxPrepared = 24, kMaxPreparedContacts = 48, kPreparedStaging = 8192;
+
     /** A key's release noise and string resonance (ignored when !r.valid, when the blob has none or they are
-        switched off). */
-    void release (const BodyRelease& r) noexcept;
+        switched off). `streamed` (H1c, a release past the engine's per-tick budget): each table's pool modes are
+        staged at their own starts (at the control tick that holds them) instead of all at once; the same sound
+        but for the pool's slot order and which of its modes give way when it is full. */
+    void release (const BodyRelease& r, bool streamed = false) noexcept;
 
     /** The damper of `owner`'s key lands now: its share of the class G bank leaves the bank and rings on in the
         pool at each pole's decay + PianoModel::damperRate (key, f); contacts of its strike that land later are
         moved at once. Nothing happens for an undamped key. */
     void damp (int owner, int key) noexcept;
+    /** damp() past the engine's per-tick budget (H1c): the damper is noted now (later contacts are moved at once), and
+        the share leaves the bank on one of the next kDamperDelaySeconds' control ticks, summed with the other late
+        dampers of that tick per pole and rate, with the decay it would have had since now (exact from then on). */
+    void dampLater (int owner, int key) noexcept;
+    /** Admits the pool modes the streamed releases staged since the last call (the engine calls it before it renders
+        after its events). */
+    void flushStaged() noexcept;
+    /** Set-up work since the last call (H1c, the engine's per-tick measure; units of about 1 us here). */
+    int takeWork() noexcept { const int w = work; work = 0; return w; }
+    /** The longest a late damper waits (s; it moves at a control tick, at most this long after it lands; at least one tick). */
+    static constexpr double kDamperDelaySeconds = 0.002;
+    // Work units for the engine's deterministic per-tick measure: about 1 us each on the reference machine (a 4-core
+    // x86-64 VM, where a 32-sample tick of 64 voices takes about 400 us), measured per step (callgrind and timing).
+    static constexpr int kWorkTable = 20, kWorkStreamTable = 1, kWorkDamp = 35, kWorkLateDamp = 8, kWorkFlushDamp = 30,
+                         kWorkContact = 80, kWorkStrike = 20, kWorkEnd = 20, kWorkAdmitFull = 12, kWorkCommit = 2;
 
     /** The sustain pedal's sound: PEDL table `table` (PianoModel::pedalKind / pedalVariant) at `gain`
         (recording units -> output, the SFZ's volume included). Its time 0 is the next rendered sample. */
@@ -176,11 +211,14 @@ public:
     int  getActiveReleases() const noexcept { return releaseCount; }
 
 private:
+    struct Staged;
+    struct LateDamp;
     struct Pending
     {
         int64_t when = 0;                      // absolute sample of the injection
         int tap = 0;
         int part = 0;                          // the crossfade's part (BodyStrike::parts)
+        int prepared = -1;                     // H1c: its values' contact slot (prepareStrike()); -1: computed when it lands
         BodyStrike s;
     };
 
@@ -198,6 +236,9 @@ private:
         bool    ending = false;                // every atom is in: the next event is the end
         int     atom = 0, atoms = 0;           // next atom, the table's atom count
         float   gain = 0.0f, distance = 0.0f;
+        // H1c, a streamed table: its pool modes (local modes, atoms with an extra decay) are staged at their starts.
+        bool    streamed = false;
+        int     streamNext = 0, streamEnd = 0; // its entries in streamEntries still to stage
     };
 
     void renderChunk (float* left, float* right, int n) noexcept;
@@ -207,7 +248,7 @@ private:
     /** Moves a release's cursor past the atoms that do not go to the bank, and sets its next event (or ends it). */
     void seekRelease (Release& e) noexcept;
     /** One release table from now: RELS of `key` (table -1) or HARM table `table`, at `gain`. */
-    void playTable (int key, int table, float gain, double distance) noexcept;
+    void playTable (int key, int table, float gain, double distance, bool streamed = false) noexcept;
     /** Ends release slot `slot` at absolute sample `at` (the sampler's region stops with its recording): its pool
         modes fade at kEndRate from there, its atoms on the bank leave the bank, and the slot is free. */
     void endTable (int slot, int64_t at) noexcept;
@@ -216,17 +257,77 @@ private:
     /** damp() at absolute sample `at` (the bank's state is that sample's: between chunks `now`, inside one the
         contact's sample). */
     void dampAt (int owner, int key, int64_t at) noexcept;
+    /** A pool pole: the float pole nearest to exp((-sigma + j omega) / fs) and log(z_exact / z_float) per sample. */
+    struct Pole
+    {
+        float zr = 0.0f, zi = 0.0f, cr = 0.0f, ci = 0.0f;
+    };
     /** Stages one mode for the pool (sigma 1/s, omega rad/s; its value at its first sample; start in samples). */
     void stage (int& count, double sigma, double omega, std::complex<float> l, std::complex<float> r, int start,
                 unsigned char tag = 0) noexcept;
-    /** Moves `count` staged modes into the pool, recycling its quietest slots when it is full. */
-    void admitStaged (int count) noexcept;
+    void stage (int& count, const Pole& pole, std::complex<float> l, std::complex<float> r, int start,
+                unsigned char tag = 0) noexcept;
+    /** The precomputed poles (prepare()): a release table's local mode i (key's RELS for table < 0), a pedal mode, an
+        atom's with extra decay `extra` on bank slot g, the damper's at `rate` on slot g, the end fade's on slot g. */
+    Pole localPole (int key, int table, int i, double sigma, double omega) const noexcept;
+    Pole pedalPole (int table, int i, double sigma, double omega) const noexcept;
+    Pole extraPole (int g, float extra) const noexcept;
+    Pole damperPole (int g, float rate) const noexcept;
+    Pole endPole (int g) const noexcept;
+    void buildPoleCache();
+    /** Moves `count` staged modes (of `from`, the strike staging by default) into the pool, recycling its quietest
+        slots when it is full. */
+    void admitStaged (int count) noexcept { admitStaged (staged.data(), count); }
+    void admitStaged (const Staged* from, int count) noexcept;
+    /** Stages one mode into the streamed staging (flushStaged() admits it), flushing first when it is full. */
+    void stageLater (const Pole& pole, std::complex<float> l, std::complex<float> r, int start, unsigned char tag) noexcept;
+    /** A streamed table's pool modes that start before absolute sample `until`, staged with their offsets from now. */
+    void streamTable (int slot, int64_t until) noexcept;
+    /** A free release slot (the oldest ends at once when every slot is busy). */
+    int takeReleaseSlot() noexcept;
+    /** playTable() for a streamed table. */
+    void playStreamed (int key, int table, float gain, double distance) noexcept;
+    /** The release slot is free. */
+    void releaseOff (Release& e) noexcept;
+    /** The streamed tables whose recordings have ended by now end together (controlTick(): at most a control tick
+        after their ends; their bank atoms' values at the end are precomputed, endEntries). */
+    void endStreamed() noexcept;
+    /** endTable()'s last step: the atoms' sums in endL / endR (`touched` slots) leave the bank, the largest (up to
+        `maxKeep`) into the pool from `start` at decay + kEndRate. */
+    void moveEnded (int touched, int start, int maxKeep) noexcept;
+    /** The late dampers due by this tick and those the spread gives it, then their sums into the pool (controlTick()). */
+    void runLateDampers() noexcept;
+    /** A late damper: its owner's share (carried to now by the power table) into the sums, damped since its sample. */
+    void lateDamp (const LateDamp& d) noexcept;
+    /** Removes owner o's late damper from the queue (an exact damper takes its share instead). */
+    void unqueueLate (int owner) noexcept;
+    /** Carries owner o's share to `at` with the power table (float; the late dampers): its first `count` slots (the
+        others are left as they are). */
+    void advanceShareFast (int o, int64_t at, int count) noexcept;
     void renderGlobal (int from, int to) noexcept;
     void renderPool (int n) noexcept;
     /** Adds contact e to the bank's states (and to its owner's share), which are those of absolute sample `at`. */
     void inject (const Pending& e, int64_t at) noexcept;
+    /** strike()'s steps: the strike as played (false: nothing to play), the owner's share, a contact's offset from
+        the strike's sample 0, its strike modes staged into `out`, a strike mode's pole, a contact's values on the bank
+        into contact slot c (kMaxPreparedContacts: the live one). */
+    bool normalise (const BodyStrike& in, BodyStrike& s) const noexcept;
+    void startShare (const BodyStrike& s) noexcept;
+    int contactOffset (const BodyStrike& s, int part, int tap) const noexcept;
+    int stageStrike (const BodyStrike& s, Staged* out, int capacity) noexcept;
+    Pole strikePole (int anchor, int i, double r, double sigma, double omega) const noexcept;
+    void contactValues (const BodyStrike& s, int part, int tap, int c) noexcept;
+    void freePrepared (int handle) noexcept;
     /** log of tap k's factor g_k H_k(z) F_cur / F_meas at a pole (sigma 1/s, omega rad/s): real and imaginary part. */
-    void tapFactor (const BodyStrike& s, int k, double sigma, double omega, double& logRe, double& logIm) const noexcept;
+    struct TapConstants
+    {
+        double gainLog = 0.0, ratioLog = 0.0;  // log g_k, log of F_cur / F_meas's impulse ratio
+    };
+    static TapConstants tapConstants (const BodyStrike& s, int k) noexcept;
+    void tapFactor (const BodyStrike& s, int k, const TapConstants& tc, double sigma, double omega, double& logRe,
+                    double& logIm) const noexcept;
+    /** The first of anchor a's strike poles transposed by r in strikeShiftedPoles (-1: not cached). */
+    int shiftedFirst (int a, double r) const noexcept;
 
     double fs = 48000.0;
     int64_t now = 0;                           // absolute sample of the next rendered sample
@@ -243,6 +344,8 @@ private:
     std::vector<float> gAlpha;                 // air absorption coefficient alpha(f), Np/m
     std::vector<std::uint8_t> gBand;           // the pole's crossfade band (PianoModel::bodyCrossfadeBand)
     std::vector<float> bandGains;              // rank1 scratch
+    std::vector<float> logScratch, phaseScratch;   // contactValues(): each pole's log amplitude and phase, L and R
+    std::vector<std::uint8_t> okScratch;
     std::vector<Pending> pending;
     int pendingCount = 0;
 
@@ -278,6 +381,89 @@ private:
     std::vector<unsigned char> endMark;
     std::vector<int> endSlots;
 
+    // H1c: streamed releases' staging (admitted by flushStaged()), the late dampers' queue and sums, the power table
+    // (z^(2^b) per bank slot, float) and the work counter.
+    std::vector<Staged> later;
+    int laterCount = 0;
+    // A streamed table's pool modes, per RELS key and HARM table in start order (prepare(): the modes playTable()
+    // would stage, with their poles; amplitudes before the table's gain and the distance's absorption).
+    struct StreamEntry
+    {
+        int start = 0;                         // samples from the table's time 0
+        Pole pole;
+        std::complex<float> l, r;
+        float alpha = 0.0f;                    // absorption coefficient alpha(f), Np/m
+    };
+    std::vector<StreamEntry> streamEntries;
+    std::vector<int> relStreamFirst, harmStreamFirst;
+    // A table's bank atoms at its recording's end, summed per slot (sum of amp z^(length - start), before the table's
+    // gain and absorption), per RELS key and HARM table.
+    struct EndEntry
+    {
+        int slot = 0;
+        std::complex<double> l, r;
+    };
+    std::vector<EndEntry> endEntries;
+    std::vector<int> relEndFirst, harmEndFirst;
+    unsigned char endingTag[256] {};
+    int streamingCount = 0;                    // releases still streaming
+    int releaseHigh = 0;                       // the release slots in use are below this
+    int64_t tickEnd = 0;                       // the next control tick's sample (controlTick())
+    struct LateDamp
+    {
+        int owner = -1, key = 0;
+        int64_t at = 0;                        // the damper's sample
+        int64_t dueTick = 0;                   // the control tick by which it is moved
+        int64_t queuedTick = 0;                // tickCount when it was queued (the tick before the next)
+    };
+    LateDamp lateQueue[kMaxOwners];
+    int lateCount = 0;
+    int64_t tickCount = 0;                     // control ticks since clear()
+    int lateDelaySamples = 88;                 // floor (kDamperDelaySeconds fs), at least kChunk
+    // The late dampers' sums per rate and slot ([rate * padded + slot]): A, damped as the pool mode starts; B, as the
+    // bank holds it.
+    std::vector<float> lateAr, lateAi, lateAq, lateAs, lateBr, lateBi, lateBq, lateBs;
+    std::vector<unsigned char> lateMark;
+    std::vector<int> lateList;
+    int lateListCount = 0;
+    static constexpr int kPowBits = 32;
+    std::vector<float> powZr, powZi;           // [b * padded + slot]: z^(2^b), z the slot's exact pole
+    std::vector<std::uint8_t> slotAboveSplit;  // the slot's frequency is at or above PianoModel::damperSplitHz()
+    int work = 0;
+    static constexpr int kMaxLateFade = 2 * kMaxFade;   // the late dampers' sums one tick moves into the pool
+
+    // H1c: prepared strikes (prepareStrike()): their contacts' values (slot kMaxPreparedContacts: the live contact's)
+    // and their strike modes (an arena, free again once nothing is prepared).
+    struct PreparedStrike
+    {
+        static constexpr int kMaxContacts = 2 * BodyStrike::kMaxTaps;
+        bool used = false, global = false, strikeModes = false;
+        BodyStrike s;
+        int contacts = 0, contactsDone = 0;
+        int contact[kMaxContacts] {};
+        int stagedFirst = 0, stagedCount = 0;
+    };
+    PreparedStrike prepared[kMaxPrepared];
+    int preparedCount = 0, stagingUsed = 0;
+    std::vector<Staged> preparedStaging;
+    std::vector<float> contactLr, contactLi, contactRr, contactRi;
+    std::vector<unsigned char> contactOk;     // bit 0: the left channel's value, bit 1: the right's
+    unsigned char contactUsed[kMaxPreparedContacts] {};
+    std::vector<Pole> strikePoles;            // the anchors' strike modes' poles, untransposed
+    std::vector<int> strikeFirst;
+    std::vector<Pole> strikeShiftedPoles;     // ... transposed by the shifts the keys use
+    std::vector<int> shiftFirst;              // [anchor x (2 maxShift + 1) + shift + maxShift]
+    int maxShift = 0, numShiftAnchors = 0;
+
+    // H1c: the pool poles a release's, a damper's, an end's and the pedal's set-up needs, computed once per sample rate
+    // (makePole()'s complex log is most of their staging). A pole whose cr is NaN was not precomputed (computed then).
+    static constexpr int kMaxRates = 8;
+    double cacheFs = 0.0;
+    std::vector<Pole> relLocalPoles, harmLocalPoles, pedalPoles, extraPoles, damperPoles, endPoles;
+    std::vector<int> relLocalFirst, harmLocalFirst, pedalFirst;     // each key's / table's first entry
+    float extraRates[kMaxRates] {}, damperRates[kMaxRates] {};
+    int extraRateCount = 0, damperRateCount = 0;
+
     // The damper on the bank (B18): each owner's share of the class G states (owner-major, padded slots), as at
     // sample shareAt[o]; the key whose damper has landed on it (-1: none; its later contacts are moved at once).
     std::vector<float> sLr, sLi, sRr, sRi;
@@ -290,6 +476,7 @@ private:
         int slot;
     };
     std::vector<FadeRank> fadeRank;            // damp() scratch, per slot
+    std::vector<FadeRank> lateRank;            // runLateDampers() scratch, per rate and slot (slot: rate x padded + slot)
     static constexpr double kFadeResidual = 1.0e-4;   // the damper leaves at most this share of the benefit
 
     alignas (32) float accL[kChunk][kLanes] {};

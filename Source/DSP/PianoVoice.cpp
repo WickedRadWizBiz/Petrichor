@@ -1,6 +1,7 @@
 #include "PianoVoice.h"
 
 #include <complex>
+#include <cstring>
 
 namespace petrichor
 {
@@ -25,6 +26,93 @@ namespace
 
     using cfloat = std::complex<float>;
     using cdouble = std::complex<double>;
+
+#if (defined (__GNUC__) || defined (__clang__)) && (defined (__x86_64__) || defined (__i386__))
+ #define PETRICHOR_CRACK_AVX 1
+#endif
+#if defined (__GNUC__) || defined (__clang__)
+    /** H1c: the crack's deposit h_m = sum_p f[p] z_m^(L-1-p) by Horner for every mode, as startReference()'s plain
+        loop does it (t = h_r a_r - h_i a_i + f; h_i = h_r a_i + h_i a_r), in explicit vectors and several independent
+        groups of modes at a time (each step waits on the one before it). The same operations in the same order per
+        mode, so the same values: the plain loop's 8-lane blocks, from `modes` rounded up to 8. */
+    typedef float Lanes4 __attribute__ ((vector_size (4 * sizeof (float))));
+    void crackDeposit (const float* zr, const float* zi, const float* force, int length, int modes, float* re,
+                       float* im) noexcept
+    {
+        constexpr int kGroups = 8;   // x 4 lanes
+        const int padded = (modes + 7) / 8 * 8;
+        for (int base = 0; base < padded; base += 4 * kGroups)
+        {
+            const int groups = std::min (kGroups, (padded - base) / 4);
+            Lanes4 ar[kGroups], ai[kGroups], hr[kGroups] {}, hq[kGroups] {};
+            for (int g = 0; g < kGroups; ++g)
+            {
+                const int at = base + 4 * std::min (g, groups - 1);   // (a spare group repeats the last one)
+                std::memcpy (&ar[g], zr + at, sizeof (Lanes4));
+                std::memcpy (&ai[g], zi + at, sizeof (Lanes4));
+            }
+            for (int p = 0; p < length; ++p)
+            {
+                const float f = force[p];
+                const Lanes4 fv = { f, f, f, f };
+                for (int g = 0; g < kGroups; ++g)
+                {
+                    const Lanes4 t = hr[g] * ar[g] - hq[g] * ai[g] + fv;
+                    hq[g] = hr[g] * ai[g] + hq[g] * ar[g];
+                    hr[g] = t;
+                }
+            }
+            for (int g = 0; g < groups; ++g)
+            {
+                std::memcpy (re + base + 4 * g, &hr[g], sizeof (Lanes4));
+                std::memcpy (im + base + 4 * g, &hq[g], sizeof (Lanes4));
+            }
+        }
+    }
+#endif
+#if PETRICHOR_CRACK_AVX
+    /** The same in 8-lane AVX vectors (no FMA: the same roundings), where the CPU has AVX (PianoVoice::prepare()). */
+    typedef float Lanes8 __attribute__ ((vector_size (8 * sizeof (float))));
+    __attribute__ ((target ("avx"))) void crackDepositAvx (const float* zr, const float* zi, const float* force,
+                                                           int length, int modes, float* re, float* im) noexcept
+    {
+        constexpr int kGroups = 4;   // x 8 lanes
+        const int padded = (modes + 7) / 8 * 8;
+        for (int base = 0; base < padded; base += 8 * kGroups)
+        {
+            const int groups = std::min (kGroups, (padded - base) / 8);
+            Lanes8 ar[kGroups], ai[kGroups], hr[kGroups] {}, hq[kGroups] {};
+            for (int g = 0; g < kGroups; ++g)
+            {
+                const int at = base + 8 * std::min (g, groups - 1);
+                std::memcpy (&ar[g], zr + at, sizeof (Lanes8));
+                std::memcpy (&ai[g], zi + at, sizeof (Lanes8));
+            }
+            for (int p = 0; p < length; ++p)
+            {
+                const float f = force[p];
+                const Lanes8 fv = { f, f, f, f, f, f, f, f };
+                for (int g = 0; g < kGroups; ++g)
+                {
+                    const Lanes8 t = hr[g] * ar[g] - hq[g] * ai[g] + fv;
+                    hq[g] = hr[g] * ai[g] + hq[g] * ar[g];
+                    hr[g] = t;
+                }
+            }
+            for (int g = 0; g < groups; ++g)
+            {
+                std::memcpy (re + base + 8 * g, &hr[g], sizeof (Lanes8));
+                std::memcpy (im + base + 8 * g, &hq[g], sizeof (Lanes8));
+            }
+        }
+    }
+
+    bool cpuHasAvx() noexcept
+    {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports ("avx") != 0;
+    }
+#endif
 
     float keyPosition (int key) noexcept
     {
@@ -95,6 +183,9 @@ void PianoVoice::prepare (double sampleRate, uint32_t seed)
 {
     fs = (float) sampleRate;
     PianoModel::instance(); // parse the model here, never on the audio thread
+#if PETRICHOR_CRACK_AVX
+    useAvx = cpuHasAvx();
+#endif
     rng.setSeed (seed);
     voiceSeed = seed;
     strikeCount = 0;
@@ -1166,6 +1257,14 @@ void PianoVoice::startReference (bool continuing) noexcept
     float* crackIm = clusterRe[1];
     if (cracked)
     {
+#if defined (__GNUC__) || defined (__clang__)
+#if PETRICHOR_CRACK_AVX
+        if (useAvx)
+            crackDepositAvx (zr0, zi0, crackForce.data(), forceLength, numModes, crackRe, crackIm);
+        else
+#endif
+            crackDeposit (zr0, zi0, crackForce.data(), forceLength, numModes, crackRe, crackIm);
+#else
         for (int base = 0; base < numModes; base += kLanes)
         {
             alignas (32) float ar[kLanes], ai[kLanes], hr[kLanes] {}, hq[kLanes] {};
@@ -1190,6 +1289,7 @@ void PianoVoice::startReference (bool continuing) noexcept
                 crackIm[base + j] = hq[j];
             }
         }
+#endif
     }
 
     for (int i = 0; i < kMaxModes; ++i)
@@ -1496,11 +1596,17 @@ void PianoVoice::startDamper() noexcept
     {
         const float rateII = 6.91f / t60, c = clampf (character, 0.0f, 1.0f);
         float slowest = rateII;
+        float lastRate = -1.0f, lastG = 1.0f;   // (the key has two rates: each exp once)
         for (int i = 0; i < numModes; ++i)
         {
             const float rateI = pm.damperRate (key, modeHz[i]);
             const float rate = rateI >= 0.0f ? (1.0f - c) * rateI + c * rateII : rateII;
-            const float g = std::exp (-rate / fs);
+            if (rate != lastRate)
+            {
+                lastRate = rate;
+                lastG = std::exp (-rate / fs);
+            }
+            const float g = lastG;
             zr[i] *= g;
             zi[i] *= g;
             zr0[i] *= g;
@@ -1559,6 +1665,27 @@ void PianoVoice::kill() noexcept
     std::fill (std::begin (detune), std::end (detune), 0.0f);
     detuning = false;
     energy = level = 0.0f;
+}
+
+void PianoVoice::endFade() noexcept
+{
+    active = false;
+    stealing = false;
+    uncorrected = 0;
+    thunder.on = false;
+    std::fill (std::begin (re), std::end (re), 0.0f);
+    std::fill (std::begin (im), std::end (im), 0.0f);
+    thump = Thump{};
+    forceLength = forcePos = 0;
+    stepAt = -1;
+    maskStart = maskEnd = maskPos = 0;
+    referenceEnergy = energy = 0.0f;
+}
+
+void PianoVoice::standInFor (const PianoVoice& from) noexcept
+{
+    *this = from;   // (equal sizes: the buffers are copied, never reallocated)
+    endFade();
 }
 
 void PianoVoice::beginSteal() noexcept
@@ -2148,17 +2275,7 @@ void PianoVoice::renderChunk (float* left, float* right, int n) noexcept
             {
                 std::fill (left + t, left + n, 0.0f);
                 std::fill (right + t, right + n, 0.0f);
-                active = false;
-                stealing = false;
-                uncorrected = 0;
-                thunder.on = false;
-                std::fill (std::begin (re), std::end (re), 0.0f);
-                std::fill (std::begin (im), std::end (im), 0.0f);
-                thump = Thump{};
-                forceLength = forcePos = 0;
-                stepAt = -1;
-                maskStart = maskEnd = maskPos = 0;
-                referenceEnergy = energy = 0.0f;
+                endFade();
                 return; // (the rain's detune is cleared by the next fresh strike)
             }
             yL *= stealGain;

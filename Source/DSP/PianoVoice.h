@@ -106,6 +106,13 @@ public:
     /** Fade out quickly so the voice can be reused (voice stealing). */
     void beginSteal() noexcept;
 
+    /** H1c: this voice stands in for `from`, a voice being stolen, so that the stolen voice's next note can be struck
+        here during the fade: everything `from` holds, as the fade will leave it (endFade()). The engine then strikes
+        this one and, when the fade has ended, takes `from`'s wind LFO (takeWindLfo(), it runs on during the fade) and
+        puts this voice in `from`'s place: the note is the one `from` would have played (bit for bit). */
+    void standInFor (const PianoVoice& from) noexcept;
+    void takeWindLfo (const PianoVoice& from) noexcept { lfo = from.lfo; lfoValue = from.lfoValue; }
+
     /** Called every control period. rainKickCents is the fused rain's detune kick for a drop of typical
         strength (cents, 0 = no fused rain); the drops themselves arrive through rainDrop(). */
     void controlTick (const WindState& wind, const VoiceWindSettings& settings, float rainKickCents, float dt) noexcept;
@@ -130,6 +137,8 @@ public:
 
     bool  isActive() const noexcept            { return active; }
     bool  isStealing() const noexcept          { return stealing; }
+    /** H1c: about how many samples the steal's fade has left (0 when not stealing): the engine's schedule only. */
+    int   stealSamplesLeft() const noexcept    { return stealing && stealStep > 0.0f ? (int) std::ceil (stealGain / stealStep) : 0; }
     bool  isDamped() const noexcept            { return damping; }
     bool  isReleased() const noexcept          { return released; }
     int   getKey() const noexcept              { return key; }
@@ -214,6 +223,8 @@ private:
     void  updateCoefficients() noexcept;
     void  trimSilentModes() noexcept;
     void  startThunder (const StrikeSettings& s, int midiKey) noexcept;
+    /** The state a stolen voice's fade leaves (renderChunk() at its end). */
+    void  endFade() noexcept;
     void  startReference (bool continuing) noexcept;
     void  updateClusterPower() noexcept;
     void  flushReference() noexcept;
@@ -341,6 +352,7 @@ private:
     float fundamentalHz = 261.6f;
     float dampCoef = 1.0f;
     float stealGain = 1.0f, stealStep = 0.0f;
+    bool useAvx = false;   // the crack's deposit in AVX vectors (the CPU has them; the same values either way)
     float energy = 0.0f, level = 0.0f;
     float outputGain = 1.0f;
     float distanceFraction = 0.0f, strikeDistance = 0.0f;

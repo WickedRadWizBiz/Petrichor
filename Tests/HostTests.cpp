@@ -1279,8 +1279,120 @@ void runPrepareReset()
     }
 }
 
+//==============================================================================
+// Item 5: CPU spikes. 64 sustained voices (struck one per 1024 samples, the pedal down), then one event inside one
+// host block: (a) the pedal up, releasing all 64 (64 x the release noise and two resonance tables, 64 dampers on the
+// body bank); (b) 16 notes, each stealing a voice; (c) CC123. Each host block is timed with the event call inside it.
+// Each scene runs 5 times and keeps, per block, the least of the 5 identical runs (best of 5). Wall-clock time on a
+// shared machine is noisy, so the default run gates on the engine's own deterministic count of set-up work (the
+// busiest control tick's, PetrichorEngine::getSetupPeak(), the same in every run) and prints the timing (median,
+// p99, max / median) as information; `PetrichorTests cpu` adds the strict wall-clock check, the slowest block
+// <= 3 x the scene's median. Run it on an otherwise idle core (`taskset -c 3`).
+bool gStrictTiming = false;
+
+struct SpikeScene
+{
+    double medianUs = 0.0, p99Us = 0.0, maxUs = 0.0;
+    int maxBlock = 0;           // the slowest block, counted from the event's
+    int setupPeak = 0;          // the busiest control tick's set-up work (units), every run
+    bool deterministic = true;  // the same set-up peak in every run
+};
+
+SpikeScene runSpikeScene (char scene, int block, int runs)
+{
+    constexpr double fs = 44100.0;
+    const int64_t eventAt = (int64_t) (2.0 * fs) / block * block;
+    const int64_t from = eventAt - (int64_t) (0.5 * fs) / block * block;
+    const int64_t to = eventAt + (int64_t) (0.5 * fs);
+    SpikeScene r;
+    std::vector<double> best;
+    for (int run = 0; run < runs; ++run)
+    {
+        auto e = std::make_unique<PetrichorEngine>();
+        e->setParams (EngineParams{});
+        e->prepare (fs, block);
+        e->setSustainPedal (true);
+        std::vector<float> l ((size_t) block), rr ((size_t) block);
+        int64_t pos = 0;
+        auto renderTo = [&] (int64_t t)
+        {
+            while (pos < t)
+            {
+                e->process (l.data(), rr.data(), block);
+                pos += block;
+            }
+        };
+        for (int i = 0; i < 64; ++i)
+        {
+            e->noteOn (24 + i, 70 + (i * 37) % 50);
+            renderTo (pos + 1024);
+            e->noteOff (24 + i);   // the pedal holds it
+        }
+        renderTo (from);
+        e->resetSetupPeak();
+        std::vector<double> times;
+        while (pos < to)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (pos == eventAt)
+            {
+                if (scene == 'a')
+                    e->setSustainPedal (false);
+                else if (scene == 'b')
+                    for (int k = 0; k < 16; ++k)
+                        e->noteOn (90 + k, 100);
+                else
+                    e->allNotesOff();
+            }
+            e->process (l.data(), rr.data(), block);
+            const auto t1 = std::chrono::steady_clock::now();
+            times.push_back (std::chrono::duration<double, std::micro> (t1 - t0).count());
+            pos += block;
+        }
+        if (best.empty())
+            best = times;
+        for (size_t i = 0; i < times.size(); ++i)
+            best[i] = std::min (best[i], times[i]);
+        const int peak = e->getSetupPeak();
+        r.deterministic = r.deterministic && (run == 0 || peak == r.setupPeak);
+        r.setupPeak = peak;
+    }
+    std::vector<double> sorted = best;
+    std::sort (sorted.begin(), sorted.end());
+    r.medianUs = sorted[sorted.size() / 2];
+    r.p99Us = sorted[(size_t) (0.99 * (double) (sorted.size() - 1))];
+    const auto slowest = std::max_element (best.begin(), best.end());
+    r.maxUs = *slowest;
+    r.maxBlock = (int) (slowest - best.begin()) - (int) ((eventAt - from) / block);
+    return r;
+}
+
+void runCpuSpikes()
+{
+    const int runs = 5;
+    std::printf ("Host CPU spikes (44.1 kHz, 64 sustained voices, then one event; best of 5; %s)\n",
+                 gStrictTiming ? "strict: max <= 3 x median" : "set-up work gated, timing for information");
+    const char* names[] = { "(a) pedal up, 64 releases", "(b) 16 notes stealing 16 voices", "(c) CC123, all notes off" };
+    for (int s = 0; s < 3; ++s)
+        for (const int block : { 256, 32 })
+        {
+            const SpikeScene r = runSpikeScene ((char) ('a' + s), block, runs);
+            std::printf ("  %-32s block %3d: median %7.1f us, p99 %7.1f us, max %7.1f us at block %+d (x%.2f); set-up peak %d units\n",
+                         names[s], block, r.medianUs, r.p99Us, r.maxUs, r.maxBlock, r.maxUs / r.medianUs, r.setupPeak);
+            HCHECK (r.deterministic, "the set-up work is the same in every run");
+            HCHECK (r.setupPeak <= PetrichorEngine::kSetupBudget,
+                    "%s, block %d: the busiest tick's set-up work %d <= %d units", names[s], block, r.setupPeak,
+                    PetrichorEngine::kSetupBudget);
+            if (gStrictTiming)
+                HCHECK (r.maxUs <= 3.0 * r.medianUs, "%s, block %d: max %.1f us <= 3 x median %.1f us", names[s], block,
+                        r.maxUs, r.medianUs);
+        }
+}
+
 } // namespace
 
+void setStrictTiming (bool strict) { gStrictTiming = strict; }
+void testHostCpuSpikes() { runCpuSpikes(); }
 void testHostBlockSizes() { runBlockSizes(); }
 void testHostParamJumps() { runParamJumps(); }
 void testHostDenormals() { runDenormals(); }

@@ -171,7 +171,6 @@ public:
     bool  bodyDbPhase (int a, int i, int ch, int p, double& db, double& phase) const noexcept;
     /** rank1 only: the band gain (dB) of anchor a at layer index l (0..15). */
     float bodyBandGainDb (int a, int l, int band) const noexcept;
-
     /** A velocity blend over the stored layers (free forms) or the 16 layers (rank1 band gains). */
     struct BodyBlend
     {
@@ -185,6 +184,10 @@ public:
         rank1 needs the band gains of the blend (bodyGainsDb) in `bandGainDb` (nullptr for the free forms). */
     bool  bodyLogAmplitude (int a, int p, int ch, const BodyBlend& b, const float* bandGainDb,
                             float& logMag, float& phase) const noexcept;
+    /** H1c: bodyLogAmplitude() of both channels for `count` poles at once (poles[i]: the model's pole index), into
+        logMag / phase [2 i + ch] and ok[i] (bit ch: that channel sounds): the same values, without a call per pole. */
+    void  bodyLogAmplitudes (int a, const int* poles, int count, const BodyBlend& b, const float* bandGainDb,
+                             float* logMag, float* phase, std::uint8_t* ok) const noexcept;
     /** rank1: the blend's gain per band (dB), into out[bodyBands()]. */
     void  bodyGainsDb (int a, const BodyBlend& b, float* out) const noexcept;
 
@@ -258,6 +261,8 @@ public:
     int   firstUndampedKey() const noexcept           { return hasRelease() ? rels.firstUndamped : 128; }
     /** The damper's added decay rate (1/s) for a string mode at `hz` of `key`; -1 when the blob has none for it. */
     float damperRate (int key, float hz) const noexcept;
+    /** The frequency (Hz) that splits a key's two damper rates (damperRate: below it the first, from it the second). */
+    float damperSplitHz() const noexcept              { return rels.split; }
     ReleaseRule releaseRule() const noexcept;
     double releaseStep() const noexcept               { return rels.step; }
     int   releaseAtomCount (int key) const noexcept   { return relKeyOk (key) ? rels.atoms[key - rels.firstKey] : 0; }
@@ -401,7 +406,9 @@ private:
     float readF32 (std::size_t at) const noexcept;
     std::int16_t readI16 (std::size_t at) const noexcept;
     bool parse() noexcept;
-    /** The tables derived at load (after parse): the poles' crossfade bands and the strike modes' companion flags. */
+    /** The tables derived at load (after parse): the poles' crossfade bands and the strike modes' companion flags, and
+        every RELS / HARM atom and local mode and every PEDL mode decoded once (H1c: a release's set-up reads them as
+        copies, the same values as decoding the bytes). */
     void derive();
 
     bool valid = false;
@@ -409,6 +416,12 @@ private:
     std::vector<Anchor> anchors;
     std::vector<std::uint8_t> poleBands;   // bodyCrossfadeBand
     std::vector<std::uint8_t> companions;  // strikeFollowsBody, per strike mode of every anchor
+    // The decoded release tables (derive()): each key's / table's entries from its base index.
+    std::vector<ReleaseAtom> relAtomList, harmAtomList;
+    std::vector<ReleaseMode> relLocalList, harmLocalList, pedalModeList;
+    std::size_t relAtomBase[kMaxRelKeys] {}, relLocalBase[kMaxRelKeys] {};
+    std::size_t harmAtomBase[kMaxHarmTables] {}, harmLocalBase[kMaxHarmTables] {};
+    std::size_t pedalModeBase[kMaxPedalTables] {};
     int centres[kLayers] {};
     float magStepDb = 0.01f;
     Glob glob;
