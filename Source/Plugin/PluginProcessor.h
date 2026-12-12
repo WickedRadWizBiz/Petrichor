@@ -22,6 +22,10 @@ public:
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
+    /** A host's transport stop / flush. Hosts may call it from a thread other than the audio thread (the AU wrapper takes
+        no lock), so it only raises a flag; the next processBlock clears every voice, the body and the combs at once
+        (the weather goes on) before it handles MIDI. */
+    void reset() override;
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
@@ -44,6 +48,13 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
+    /** Version of the saved state. 1: root PETRICHOR with stateVersion and pluginVersion attributes. A state with no
+        stateVersion is v0 (the bare APVTS tree of builds before versioning; same parameter ids). */
+    static constexpr int kStateVersion = 1;
+
+    /** The tail: how long the piano rings after its last note at the current Sustain, in seconds. */
+    static double tailSeconds (double sustain, double rumbleDecaySeconds) noexcept;
+
     juce::AudioProcessorValueTreeState apvts;
 
     /** Notes played on the editor's on-screen keyboard are merged into the MIDI stream here. */
@@ -57,6 +68,7 @@ private:
 
     petrichor::PetrichorEngine engine;
     std::vector<std::atomic<float>*> rawParams;
+    std::atomic<bool> resetPending { false };
     TelemetrySnapshot telemetry;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PetrichorAudioProcessor)

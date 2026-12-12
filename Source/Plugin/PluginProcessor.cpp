@@ -1,11 +1,20 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Parameters.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <optional>
+
+#ifndef PETRICHOR_VERSION
+ #define PETRICHOR_VERSION "0"
+#endif
 
 PetrichorAudioProcessor::PetrichorAudioProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "PETRICHOR", petrichor::params::createLayout())
 {
+    setLatencySamples (0); // no look-ahead; the hammer's 0 to 1 ms jitter is the instrument, not latency
     for (const auto& spec : petrichor::params::all())
         rawParams.push_back (apvts.getRawParameterValue (spec.id));
 }
@@ -19,13 +28,28 @@ bool PetrichorAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts
 void PetrichorAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     engine.prepare (sampleRate, samplesPerBlock);
+    resetPending.store (false); // a freshly prepared engine needs no reset
     keyboardState.reset();
+}
+
+void PetrichorAudioProcessor::reset()
+{
+    resetPending.store (true); // done on the audio thread, at the start of the next processBlock
+}
+
+double PetrichorAudioProcessor::tailSeconds (double sustain, double rumbleDecaySeconds) noexcept
+{
+    // Measured by PetrichorPluginTests ("tail"): A0 at V127, pedal down, weather off, takes 59.5 s (Sustain 0.3 to 0.5),
+    // 65 s (1), 115 s (2) and 170 s (3) after its note-off to fall below -90 dBFS, the longest ring of any key. The
+    // bound is a floor and a slope in Sustain; the rumble's swell time scale (Rumble Decay) comes on top.
+    constexpr double kFloorSeconds = 66.0, kSecondsPerSustain = 58.0;
+    return std::max (kFloorSeconds, kSecondsPerSustain * sustain) + rumbleDecaySeconds;
 }
 
 double PetrichorAudioProcessor::getTailLengthSeconds() const
 {
-    // The measured bass strings' aftersound rings for half a minute; the rumble's swell time scale on top.
-    return 30.0 + (double) apvts.getRawParameterValue ("rumble_decay")->load();
+    return tailSeconds ((double) apvts.getRawParameterValue ("sustain")->load(),
+                        (double) apvts.getRawParameterValue ("rumble_decay")->load());
 }
 
 void PetrichorAudioProcessor::handleMidi (const juce::MidiMessage& m) noexcept
@@ -58,6 +82,9 @@ void PetrichorAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     juce::ScopedNoDenormals noDenormals;
     const int numSamples = buffer.getNumSamples();
 
+    if (resetPending.exchange (false))
+        engine.reset();
+
     keyboardState.processNextMidiBuffer (midi, 0, numSamples, true);
 
     petrichor::EngineParams p;
@@ -67,6 +94,8 @@ void PetrichorAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     engine.setParams (p);
 
     const int numChannels = buffer.getNumChannels();
+    if (numChannels == 0)
+        return;
     float* left = buffer.getWritePointer (0);
     float* right = numChannels > 1 ? buffer.getWritePointer (1) : nullptr;
 
@@ -137,15 +166,69 @@ juce::AudioProcessorEditor* PetrichorAudioProcessor::createEditor()
 
 void PetrichorAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    if (auto xml = apvts.copyState().createXml())
+    auto state = apvts.copyState();
+    state.setProperty ("stateVersion", kStateVersion, nullptr);
+    state.setProperty ("pluginVersion", juce::String (PETRICHOR_VERSION), nullptr);
+    if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
+}
+
+namespace
+{
+    /** A number from state text: digits, sign, point and exponent only, and finite. Anything else is not a number. */
+    std::optional<double> parseNumber (const juce::String& text)
+    {
+        const auto t = text.trim();
+        if (t.isEmpty() || ! t.containsOnly ("0123456789+-.eE") || ! t.containsAnyOf ("0123456789"))
+            return std::nullopt;
+        const double v = t.getDoubleValue();
+        if (! std::isfinite (v))
+            return std::nullopt;
+        return v;
+    }
 }
 
 void PetrichorAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    if (auto xml = getXmlFromBinary (data, sizeInBytes))
-        if (xml->hasTagName (apvts.state.getType()))
-            apvts.replaceState (juce::ValueTree::fromXml (*xml));
+    // Parse everything first; data that is empty, truncated, random or not ours changes nothing.
+    if (data == nullptr || sizeInBytes <= 0)
+        return;
+    // A binary state is a magic number, the text's length and the text; one whose text is cut short is not ours.
+    juce::uint32 magic = 0, length = 0;
+    if (sizeInBytes <= 8)
+        return;
+    std::memcpy (&magic, data, 4);
+    std::memcpy (&length, static_cast<const char*> (data) + 4, 4);
+    if (juce::ByteOrder::swapIfBigEndian (magic) != 0x21324356u
+        || juce::ByteOrder::swapIfBigEndian (length) == 0
+        || juce::ByteOrder::swapIfBigEndian (length) > (juce::uint32) (sizeInBytes - 8))
+        return;
+    const auto xml = getXmlFromBinary (data, sizeInBytes);
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType()))
+        return;
+
+    // No stateVersion: v0, the bare APVTS tree (same ids). A newer version loads the ids this build knows and
+    // ignores the rest. Every id of this build is then set explicitly: a missing one, or one whose value is not a
+    // number (NaN, inf, text), goes to its default; a number out of range is clamped.
+    const auto& specs = petrichor::params::all();
+    std::vector<float> values (specs.size());
+    for (size_t i = 0; i < specs.size(); ++i)
+        values[i] = specs[i].defaultValue;
+
+    for (const auto* child : xml->getChildIterator())
+    {
+        if (! child->hasTagName ("PARAM") || ! child->hasAttribute ("id") || ! child->hasAttribute ("value"))
+            continue;
+        const auto id = child->getStringAttribute ("id");
+        for (size_t i = 0; i < specs.size(); ++i)
+            if (id == specs[i].id)
+                if (const auto v = parseNumber (child->getStringAttribute ("value")))
+                    values[i] = (float) juce::jlimit ((double) specs[i].min, (double) specs[i].max, *v);
+    }
+
+    for (size_t i = 0; i < specs.size(); ++i)
+        if (auto* parameter = apvts.getParameter (specs[i].id))
+            parameter->setValueNotifyingHost (parameter->convertTo0to1 (values[i]));
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(PETRICHOR_ENGINE_ONLY  "Build only the JUCE-free engine, tests and offline renderer" OFF)
 option(PETRICHOR_BUILD_TESTS  "Build the engine tests and the offline renderer" ON)
+option(PETRICHOR_PLUGIN_TESTS "Build PetrichorPluginTests, the console app that drives the plug-in's processor and editor (needs JUCE; run it under xvfb-run -a on Linux)" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -181,6 +182,7 @@ target_sources(PetrichorPiano PRIVATE
 )
 
 target_compile_definitions(PetrichorPiano PUBLIC
+    PETRICHOR_VERSION="${PROJECT_VERSION}"
     JUCE_WEB_BROWSER=1
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
@@ -199,3 +201,38 @@ target_link_libraries(PetrichorPiano
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags
 )
+
+#==============================================================================
+# PetrichorPluginTests: the processor and editor exercised the way a host does (Tests/PluginTests.cpp). The plug-in's
+# sources are compiled into the console app next to the plug-in's shared code (JUCE settings, defines, modules).
+if(PETRICHOR_PLUGIN_TESTS)
+    juce_add_console_app(PetrichorPluginTests PRODUCT_NAME "PetrichorPluginTests" NEEDS_WEB_BROWSER TRUE)
+    juce_generate_juce_header(PetrichorPluginTests)
+    target_sources(PetrichorPluginTests PRIVATE
+        Tests/PluginTests.cpp
+        Source/Plugin/Parameters.h
+        Source/Plugin/PluginEditor.cpp
+        Source/Plugin/PluginEditor.h
+        Source/Plugin/PluginProcessor.cpp
+        Source/Plugin/PluginProcessor.h
+    )
+    target_include_directories(PetrichorPluginTests PRIVATE Source/Plugin)
+    target_compile_definitions(PetrichorPluginTests PRIVATE
+        PETRICHOR_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Tests/fixtures"
+        JucePlugin_Name="Petrichor Piano"
+        PETRICHOR_VERSION="${PROJECT_VERSION}"
+        JUCE_WEB_BROWSER=1
+        JUCE_USE_CURL=0
+        JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=$<BOOL:${PETRICHOR_USE_WEBVIEW2}>
+    )
+    target_link_libraries(PetrichorPluginTests
+        PRIVATE
+            petrichor_engine
+            PetrichorFrontend
+            juce::juce_audio_utils
+            juce::juce_gui_extra
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_warning_flags
+    )
+endif()
