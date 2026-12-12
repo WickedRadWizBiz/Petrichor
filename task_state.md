@@ -577,6 +577,10 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   minus renders/) and git-ignored renders/. Web test build 13 (B14) published to the same link. Open: only node's
   V8 measured (not Chrome / Firefox / Safari): to the manual checklist.
 
+- B16 docs round 1 (Sonnet 5.5 medium): b8c5d0a on its worktree branch. Director: check_docs 5/5 PASS on a detached copy; mutations caught (stale terms in README / AGENTS / docs / Source, params.js default / max / centre / order, a Parameters.h name, the credit, a missing path: each exit 1); blob.py verify exact on b13/m_lc3 (every section named, 0.005 dB, 0.003 deg). blob.py verify already read <model-dir>/release/ (the stale model_final path was in this log, not the code). Judge: Opus 5.5 medium (accuracy of every rewritten fact against the code, commands, AGENTS rules kept).
+
+- B16 docs: judge (Opus 5.5 medium) round 1 fix_needed (1 blocker: an unclosed README code fence that check_docs could not see; 2 majors: components per partial, the I <-> II morph text; 7 minors); round 2 (same builder) fixed all, added check f (even ``` fences; fails on round 1's README); judge round 2 found the component count newly wrong and one untested claim; the director decoded STRG itself (below A4 1-11 components per partial, 106 partials over 6; from A4 2-75) and fixed both lines (83341e6). Merged 3b942e5 (docs, Python and check script only; the engine is untouched). check_docs a-f ALL PASS on main.
+
 ## Next action
 - B15 final stimuli (director, self-check: running the existing pipeline): build_abtest.py --inline (full, 8.78 MB,
   46 trials) and --lite with today's engine (build-engine at f4f4835; native, which nulls the Wasm engine at
@@ -587,7 +591,7 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   the viewer's downloads capability when it is there (a plain link elsewhere). Published as a fragment (document
   wrapper stripped) with capabilities {downloads}: https://claude.ai/artifact/583cmCi8UqrwtW89qwsEV7. Waiting on the
   user's listening (acceptance b): the exported JSON names the trials.
-- B16 next
+- B16 running (2026-12-12): two builders in parallel worktrees. B16 docs (Sonnet 5.5 medium; class docs, normal, checklist + judgment: script check_docs.py first, then an Opus 5.5 medium judge; final second opinion Opus 5.5 high, Codex absent): README/AGENTS.md to the current model, Tools/check_docs.py, blob.py verify's RELS source, the B18 research scripts, docs/manual-checklist.md, a Known limits section. H1d (Sonnet 5.5 medium; code, normal, script): the click negative control at several jump times, a local step line if needed, no limit loosened. Final run script: scratchpad/b16/final.sh (every gate, clean builds, check_h2 0-6). Carried into B16:
   (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
   soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); H1's click negative control away
   from 1.0 s (H2b); a manual checklist of what the container
