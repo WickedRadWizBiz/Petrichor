@@ -5,15 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Petrichor listening test</title>
+<meta name="claude:search" content="A blind listening test for a synthesized piano: each trial plays two short piano clips, A and B, and the listener picks the real recording. A plain, quiet page with two large play buttons, a progress bar and a results table with binomial statistics and a JSON export. Also known as a two-alternative forced choice (2AFC) or ABX-style test.">
 <style>
 :root {
   --bg: #f7f5f0; --panel: #ffffff; --ink: #1d2327; --muted: #5b6770; --line: #d8d4ca;
   --accent: #2f6f6a; --accent-ink: #ffffff; --accent-soft: #dcebe9; --warn: #8a4b12; --ok: #1f6b3a; --bad: #9a2b2b;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #14181a; --panel: #1d2326; --ink: #e8ecee; --muted: #9aa7ae; --line: #323c41;
+  :root:not([data-theme="light"]) { color-scheme: dark; --bg: #14181a; --panel: #1d2326; --ink: #e8ecee; --muted: #9aa7ae; --line: #323c41;
           --accent: #6fb5ae; --accent-ink: #0f1a19; --accent-soft: #23403d; --warn: #e0a76a; --ok: #7fd09a; --bad: #e88a8a; }
 }
+:root[data-theme="dark"] { color-scheme: dark; --bg: #14181a; --panel: #1d2326; --ink: #e8ecee; --muted: #9aa7ae; --line: #323c41;
+          --accent: #6fb5ae; --accent-ink: #0f1a19; --accent-soft: #23403d; --warn: #e0a76a; --ok: #7fd09a; --bad: #e88a8a; }
+:root[data-theme="light"] { color-scheme: light; }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: var(--bg); color: var(--ink);
@@ -133,6 +137,7 @@ footer { margin-top: 32px; }
       <button id="export" class="primary" type="button">Export JSON</button>
       <button id="again" type="button">New session</button>
     </div>
+    <p id="exportmsg" class="small" role="status" hidden></p>
   </div>
 </section>
 

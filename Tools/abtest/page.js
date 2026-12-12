@@ -215,9 +215,20 @@
                            detectControlTrials: s.cats[1].n, detectControlCorrect: s.cats[1].k, chanceControlTrials: s.cats[2].n,
                            chanceControlChoseA: s.cats[2].k, verdict: s.verdict },
                 trials: results };
-    var blob = new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' });
+    var text = JSON.stringify(out, null, 1), name = 'petrichor-abtest-' + seed + '.json', msg = $('exportmsg');
+    msg.hidden = true;
+    if (saver) {   // inside the claude.ai viewer: its downloads capability (a plain link is blocked there)
+      saver.save({ filename: name, data: text }).then(function () {
+        msg.textContent = 'Saved ' + name + '.'; msg.hidden = false;
+      }, function (e) {
+        msg.textContent = e && e.code === 'declined' ? 'Not saved.' : 'Saving a file is not available in this view.';
+        msg.hidden = false;
+      });
+      return;
+    }
+    var blob = new Blob([text], { type: 'application/json' });
     var a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = 'petrichor-abtest-' + seed + '.json';
+    a.href = URL.createObjectURL(blob); a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
   }
@@ -238,6 +249,10 @@
   $('playB').addEventListener('click', function () { play(1); });
   $('chooseA').addEventListener('click', function () { choose(0); });
   $('chooseB').addEventListener('click', function () { choose(1); });
+  // The claude.ai viewer's downloads capability, when the page runs there (null elsewhere: the plain link is used).
+  var saver = null;
+  if (window.claude && typeof window.claude.use === 'function')
+    window.claude.use('downloads').then(function (d) { saver = d; }, function () {});
   $('export').addEventListener('click', exportJson);
   $('stop').addEventListener('click', stop);
   $('again').addEventListener('click', function () {

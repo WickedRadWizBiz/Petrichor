@@ -578,7 +578,16 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   V8 measured (not Chrome / Firefox / Safari): to the manual checklist.
 
 ## Next action
-- B15 next: final stimuli with today's engine, check_abtest, the page to the user. Then B16
+- B15 final stimuli (director, self-check: running the existing pipeline): build_abtest.py --inline (full, 8.78 MB,
+  46 trials) and --lite with today's engine (build-engine at f4f4835; native, which nulls the Wasm engine at
+  -110 to -130 dB, so render_note.mjs was not needed) and build-baseline as the detect control; check_abtest 27/27 on
+  both pages (loudness max 0.0000 dB, onset max 0.042 ms, 10,000 sessions 50.057 %, no leak, 26 clips decode in
+  Chromium, keyboard session to JSON, no external requests, lite 2.51 MB). For the artifact viewer: page.html
+  follows data-theme as well as prefers-color-scheme and has a claude:search tag; page.js exports the JSON through
+  the viewer's downloads capability when it is there (a plain link elsewhere). Published as a fragment (document
+  wrapper stripped) with capabilities {downloads}: https://claude.ai/artifact/583cmCi8UqrwtW89qwsEV7. Waiting on the
+  user's listening (acceptance b): the exported JSON names the trials.
+- B16 next
   (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
   soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); H1's click negative control away
   from 1.0 s (H2b); a manual checklist of what the container
