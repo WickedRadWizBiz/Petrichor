@@ -514,8 +514,9 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   the wall-clock pass behind `PetrichorTests cpu` (the machine is a shared VM).
 
 ## Next action
-- H1c (CPU spikes, Opus 5.5 high, running). H2b (automation through the relays, editor lifecycle under Xvfb,
-  pluginval 10 kept green, the allocation counter on malloc + a self-check, the UI keyboard's MIDI merge). B14 (CPU, Wasm, release-block spikes), B15 (A/B page), B16
+- H1c (CPU spikes, Opus 5.5 high, running). H2b (Opus 5.5 high, running beside H1c, builds pinned to cores 0-1:
+  automation through the relays, editor lifecycle under Xvfb, pluginval 10, the allocation counter on malloc + a
+  self-check, UI notes through a lock-free FIFO). B14 (CPU, Wasm, release-block spikes), B15 (A/B page), B16
   (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
   soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); a manual checklist of what the container
   cannot verify). Web test build republished after each verified merge (11: B13; https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
