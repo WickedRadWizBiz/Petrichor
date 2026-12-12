@@ -471,6 +471,13 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   -DFETCHCONTENT_SOURCE_DIR_JUCE); pluginval 1.0.4 at scratchpad/host/pluginval/pluginval. H1b (Sonnet 5.5 medium,
   items 4 / 6 / 7) running; H1c (CPU spikes, Opus 5.5 high) waits for a quieter machine (after B13).
 
+- H1b round 1 (Sonnet 5.5 medium): pass; merged. testHostDenormals / testHostMidi / testHostPrepareReset; CC120 =
+  PetrichorEngine::fadeSoundOff (3 ms piano-bus fade, then allSoundOff; the weather keeps sounding; the combs' input
+  high-pass now cleared too); Nyquist guard 0.45 fs; prepare() restores the full power-on state (pedals, noteCounter,
+  dropRng, queued drops, fade, wind and rain state); arm64 FPCR.FZ (compile-checked only). Director, clean build of
+  48e83d9: 0 warnings; 3015 checks, 0 failures; 146 renders and the 7 demos bit-identical; calibrate identical; K1
+  0.67 / 0.93; CPU within noise; weather off: 0 subnormals, idle and exact zeros at 14.8 s; CC120 last sample 3.00 ms.
+
 ## Next action
 - B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
   (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
