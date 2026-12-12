@@ -501,6 +501,9 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - H2a round 2 (20cea32): reset() only raises the flag; processBlock clears before MIDI; prepareToPlay clears the flag;
   a thread test (1000 resets against 1000 blocks: finite, 0 allocations). Builder: 168 checks, 0 failures; pluginval
   10 SUCCESS. Director verification running (merge onto main, clean plug-in build).
+- Web test build 11 (B13) published to the same link. H1c class: code, large, script (start Opus 5.5 high as
+  planned; H1a finished there in 2 rounds); builder started with a deterministic work gate in the default suite and
+  the wall-clock pass behind `PetrichorTests cpu` (the machine is a shared VM).
 
 ## Next action
 - H2a: director verification, then merge. H1c (CPU spikes, Opus 5.5 high). H2b (automation through the relays,
