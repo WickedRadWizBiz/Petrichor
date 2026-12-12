@@ -438,6 +438,15 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   transport stop. Half-pedalling, sample-accurate automation and a channel filter: new features, not done (user).
   H1a runs beside B13 in its own worktree (tests in a new file to limit merge conflicts).
 
+- B13 round 1 (Sonnet 5.5 medium; WIP c0a0584 on its worktree branch): check_calibration.py (30 anchors at V80 vs the
+  recordings interpolated, V1's measure), --calibrate prints the mean (-31.91 dB over 88 keys, global gain unchanged),
+  testAbsorptionOnClasses (S, G, K within 0.3 dB of atmos::absorptionGain), AGENTS directive 8 and README calibration
+  text rewritten; every other pass line as the base (builder's numbers). Miss: A3 +0.57, C5 -0.59 dB at V80 (> 0.5).
+  Cause: the model's layer-centre level residual (main's V1: worst per anchor mostly 0.05-0.38 dB; A3 0.75, C5 0.98,
+  F#6 0.57, F#7 2.55, C8 3.08). Director: round 2 (same tier, fewer blockers) adds a measured per-(anchor, layer)
+  level calibration to the analysis (gain to the recorded level at each layer centre on S, G and K; XFAD recomputed),
+  which should also close V1's carried F#7 / C8 layer-1 item; D1 must lose no cell.
+
 ## Next action
 - B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
   (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
