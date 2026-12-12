@@ -22,6 +22,11 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
+    /** The on-screen keyboard's notes (what the UI's noteOn / noteOff native functions call). The editor releases
+        any key it still holds when it is destroyed. Message thread only. */
+    void uiNoteOn (int key, int velocity);
+    void uiNoteOff (int key);
+
 private:
     void timerCallback() override;
     juce::WebBrowserComponent::Options createWebOptions();

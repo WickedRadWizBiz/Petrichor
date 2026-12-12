@@ -52,6 +52,20 @@ PetrichorAudioProcessorEditor::~PetrichorAudioProcessorEditor()
             processorRef.keyboardState.noteOff (1, key, 0.0f);
 }
 
+void PetrichorAudioProcessorEditor::uiNoteOn (int key, int velocity)
+{
+    key = juce::jlimit (0, 127, key);
+    uiHeldKeys.set ((size_t) key);
+    processorRef.keyboardState.noteOn (1, key, juce::jlimit (1, 127, velocity) / 127.0f);
+}
+
+void PetrichorAudioProcessorEditor::uiNoteOff (int key)
+{
+    key = juce::jlimit (0, 127, key);
+    uiHeldKeys.reset ((size_t) key);
+    processorRef.keyboardState.noteOff (1, key, 0.0f);
+}
+
 juce::WebBrowserComponent::Options PetrichorAudioProcessorEditor::createWebOptions()
 {
     auto options = juce::WebBrowserComponent::Options{}
@@ -67,21 +81,13 @@ juce::WebBrowserComponent::Options PetrichorAudioProcessorEditor::createWebOptio
         .withNativeFunction ("noteOn", [this] (const juce::Array<juce::var>& args, auto complete)
         {
             if (args.size() >= 2)
-            {
-                const int key = juce::jlimit (0, 127, (int) args[0]);
-                uiHeldKeys.set ((size_t) key);
-                processorRef.keyboardState.noteOn (1, key, juce::jlimit (1, 127, (int) args[1]) / 127.0f);
-            }
+                uiNoteOn ((int) args[0], (int) args[1]);
             complete ({});
         })
         .withNativeFunction ("noteOff", [this] (const juce::Array<juce::var>& args, auto complete)
         {
             if (args.size() >= 1)
-            {
-                const int key = juce::jlimit (0, 127, (int) args[0]);
-                uiHeldKeys.reset ((size_t) key);
-                processorRef.keyboardState.noteOff (1, key, 0.0f);
-            }
+                uiNoteOff ((int) args[0]);
             complete ({});
         });
 

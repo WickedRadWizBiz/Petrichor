@@ -540,7 +540,7 @@ All 27 parameters are defined in `Source/Plugin/Parameters.h`, which is the sing
 | `crack_level` | Crack | 0 – 1 | 0.3 | | The strike's edge: amplitude $A$ of the crack in the hammer's force (heard through the string), the hammer's re-contacts ($\mu = 0.67\,d \cdot$ value) and II's soundboard knock. |
 | `air_absorption` | Air Absorption | 0 – 1 | 0.35 | | Fraction $a$ of the strike distance applied to every partial's excitation as $e^{-\alpha(f_n)xa}$. |
 | `rumble_mix` | Rumble | 0 – 1 | 0.5 | | Depth of the rumble's modulation below middle C, $D$ = value × (0.6 + 0.4 d) × thunder's register: during each swell the pitch sags 20 D cents and the tone darkens toward the rumble spectrum (exponent 0.45 D), at a held level; 0 = off. About 4 cents and −3.5 dB above 8 $f_1$ at A1, V 80, by default. |
-| `rumble_decay` | Rumble Decay | 0.5 – 12 s | 3.5 | 4.0 | Time scale $T$ of the rumble's 2–4 swells, × (0.5 + 0.5 d): distant strikes roll longer. The plug-in reports a tail of 30 s plus this value. |
+| `rumble_decay` | Rumble Decay | 0.5 – 12 s | 3.5 | 4.0 | Time scale $T$ of the rumble's 2–4 swells, × (0.5 + 0.5 d): distant strikes roll longer. The plug-in's tail is `max(66, 58 × Sustain)` s plus this value (see Building). |
 | `wind_speed` | Wind Speed | 0 – 30 m/s | 8.0 | 8.0 | Mean wind $\bar U$, which glides with a 0.35 s time constant. |
 | `turbulence` | Turbulence | 0 – 1 | 0.35 | | Turbulence intensity $I = \sigma_u/\bar U = 0.6 \times$ value. |
 | `gust_length` | Gust Length | 2 – 100 m | 12 | 15 | Integral length scale $L_u$. The gust corner is $\bar U/(8.41 L_u)$, so longer means slower gusts. |
@@ -678,9 +678,16 @@ What this build does:
 |--------------|---------|--------|
 | `PETRICHOR_ENGINE_ONLY` | `OFF` | Build only the engine, tests and renderer, with no JUCE and no npm |
 | `PETRICHOR_BUILD_TESTS` | `ON` | Build `PetrichorTests` and `PetrichorRender` |
+| `PETRICHOR_PLUGIN_TESTS` | `OFF` | Also build `PetrichorPluginTests`, the console app that drives the processor and editor (needs JUCE) |
 | `FETCHCONTENT_SOURCE_DIR_JUCE` | unset | Use a local JUCE checkout instead of fetching one |
 
 The engine is always compiled with `-O3` on GCC and Clang, even in Debug, because the modal bank relies on auto-vectorisation.
+
+**Plug-in tests.** `-DPETRICHOR_PLUGIN_TESTS=ON` adds `PetrichorPluginTests` (`Tests/PluginTests.cpp`), which runs the real `PetrichorAudioProcessor` and editor the way a host does and must report `0 failures`. On Linux it needs a display, so run it under Xvfb: `xvfb-run -a build/PetrichorPluginTests_artefacts/Release/PetrichorPluginTests [state|hygiene|midi]`. Its sections: **state** (versioning, the v0 fixture `Tests/fixtures/state_v0.bin`, a newer version, missing ids, NaN, out-of-range, empty, truncated and random data, the 27-parameter round trip), **hygiene** (latency, `reset()`, the measured tail, 0 samples, more samples than prepared, a mono bus, no allocation in `processBlock`) and **midi** (MidiBuffers on all 16 channels, V0, CC64/67/120/121/123, same-sample note pairs, 1000 events in one block, the on-screen keyboard, the editor releasing held keys). `Tools/host/check_h2.sh` builds everything and prints one PASS or FAIL line per item (set `PETRICHOR_JUCE_DIR` to a local JUCE checkout, and `PETRICHOR_PLUGINVAL` to a pluginval binary to add its strictness-10 run as an information line). `Tools/host/run_pluginval.sh [pluginval] [plug-in.vst3]` runs pluginval headless and keeps its log in `out/pluginval/`; nothing is downloaded by the repo.
+
+**Saved state.** The plug-in's state is the APVTS tree as XML in JUCE's binary wrapper: root `PETRICHOR` with `stateVersion="1"` and `pluginVersion`, and one `PARAM id value` per parameter (27). A state with no `stateVersion` is v0 (builds before versioning: the same ids) and loads as is. A newer version loads the ids this build knows and ignores the rest. Every id is then set explicitly: a missing id, or one whose value is not a finite number (NaN, inf, text), goes to its default, and a number outside its range is clamped. Empty, truncated, random or wrong-root data changes nothing.
+
+**Latency and tail.** The plug-in reports a latency of 0 (the engine has no look-ahead). It reports a tail of $\max(66,\ 58\,s) + T_r$ seconds for Sustain $s$ and Rumble Decay $T_r$: measured, A0 at V127 with the pedal down and no weather takes 59.5 s (Sustain 0.3 to 0.5), 64 s (1), 115 s (2) and 170 s (3) to fall below −90 dBFS after its note-off. `reset()` silences every voice, the body and the combs at once; the weather goes on.
 
 ---
 
@@ -751,9 +758,11 @@ Petrichor/
 │   └── src/juce.js, params.js  bridge to the JUCE web backend; mirror of Parameters.h
 ├── Tests/EngineTests.cpp     physics and behaviour tests
 ├── Tests/HostTests.cpp       host tests: block sizes, parameter jumps
+├── Tests/PluginTests.cpp     plug-in tests (processor and editor; PETRICHOR_PLUGIN_TESTS); fixtures in Tests/fixtures/
 └── Tools/
     ├── RenderDemo.cpp        PetrichorRender: demo renders and loudness calibration
     ├── WavWriter.h           24-bit stereo WAV writer
+    ├── host/                 check_h2.sh (plug-in host checks, PASS / FAIL per item), run_pluginval.sh
     ├── BinToCpp.cpp          build-time helper: embeds the data blob as C++
     └── hybrid/analyse_salamander.py  the analysis that turns the recordings into Piano I
 ```

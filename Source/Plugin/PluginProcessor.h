@@ -22,6 +22,8 @@ public:
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
+    /** A host's transport stop / flush: every voice, the body and the combs go silent at once (the weather goes on). */
+    void reset() override;
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
@@ -43,6 +45,13 @@ public:
 
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
+
+    /** Version of the saved state. 1: root PETRICHOR with stateVersion and pluginVersion attributes. A state with no
+        stateVersion is v0 (the bare APVTS tree of builds before versioning; same parameter ids). */
+    static constexpr int kStateVersion = 1;
+
+    /** The tail: how long the piano rings after its last note at the current Sustain, in seconds. */
+    static double tailSeconds (double sustain, double rumbleDecaySeconds) noexcept;
 
     juce::AudioProcessorValueTreeState apvts;
 
