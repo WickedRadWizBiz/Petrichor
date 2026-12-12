@@ -64,7 +64,7 @@ endif()
 if(PETRICHOR_BUILD_TESTS)
     enable_testing()
 
-    add_executable(PetrichorTests Tests/EngineTests.cpp Tests/HostTests.cpp Tests/HostTests.h)
+    add_executable(PetrichorTests Tests/EngineTests.cpp Tests/HostTests.cpp Tests/HostTests.h Tests/ClickMetric.h)
     # Round-trip test data: the blob decoded by Python (independent of the C++ reader), regenerated whenever the
     # blob or blob.py changes. Without Python the test reports itself skipped.
     find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -210,6 +210,7 @@ if(PETRICHOR_PLUGIN_TESTS)
     juce_generate_juce_header(PetrichorPluginTests)
     target_sources(PetrichorPluginTests PRIVATE
         Tests/PluginTests.cpp
+        Tests/ClickMetric.h
         Source/Plugin/Parameters.h
         Source/Plugin/PluginEditor.cpp
         Source/Plugin/PluginEditor.h
@@ -224,6 +225,7 @@ if(PETRICHOR_PLUGIN_TESTS)
         JUCE_WEB_BROWSER=1
         JUCE_USE_CURL=0
         JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=$<BOOL:${PETRICHOR_USE_WEBVIEW2}>
+        JUCE_MODAL_LOOPS_PERMITTED=1   # the tests pump the message loop (runDispatchLoopUntil) while the editor is open
     )
     target_link_libraries(PetrichorPluginTests
         PRIVATE

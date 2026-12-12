@@ -22,8 +22,9 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    /** The on-screen keyboard's notes (what the UI's noteOn / noteOff native functions call). The editor releases
-        any key it still holds when it is destroyed. Message thread only. */
+    /** The on-screen keyboard's notes (what the UI's noteOn / noteOff native functions call): queued for the audio
+        thread as channel-1 notes (PetrichorAudioProcessor::queueUiNoteOn). A note-off releases only a key this keyboard
+        pressed. The editor releases any key it still holds when it is destroyed. Message thread only. */
     void uiNoteOn (int key, int velocity);
     void uiNoteOff (int key);
 

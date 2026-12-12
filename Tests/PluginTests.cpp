@@ -1,9 +1,12 @@
-// Plug-in tests (plans/host-robustness.md, stage H2 items 1 to 3): PetrichorAudioProcessor and PetrichorAudioProcessorEditor
+// Plug-in tests (plans/host-robustness.md, stage H2 items 1 to 5): PetrichorAudioProcessor and PetrichorAudioProcessorEditor
 // driven the way a host drives them. A console app: on Linux run it under `xvfb-run -a` (the editor needs a display).
 //
-//   state     versioning, round trips, bad input        (item 1)
-//   hygiene   reset, latency, tail, block sizes, mono   (item 2)
-//   midi      MidiBuffers through the processor         (item 3)
+//   state       versioning, round trips, bad input                             (item 1)
+//   hygiene     reset, latency, tail, block sizes, mono, the allocation counter (item 2)
+//   midi        MidiBuffers through the processor, the on-screen keyboard       (item 3)
+//   automation  parameters automated from the message thread, and through the UI's slider relays (item 4)
+//   lifecycle   20 cycles of the editor in a window, resized, closed (item 5; run the Debug build for JUCE's leak
+//               detector, under `xvfb-run -a -s "-screen 0 2560x1600x24"`)
 //
 // `PetrichorPluginTests <substr>` runs only the sections whose name contains the argument.
 
@@ -11,6 +14,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Parameters.h"
+#include "ClickMetric.h"
 
 #include <atomic>
 #include <cmath>
@@ -19,43 +23,178 @@
 #include <cstring>
 #include <algorithm>
 #include <functional>
+#include <chrono>
+#include <fstream>
 #include <memory>
 #include <new>
+#include <optional>
 #include <random>
+#include <string>
 #include <thread>
+#if JUCE_LINUX
+ #include <unistd.h>
+#endif
 
 #ifndef PETRICHOR_FIXTURE_DIR
  #define PETRICHOR_FIXTURE_DIR "Tests/fixtures"
 #endif
 
 //==============================================================================
-// Allocation counter: counts operator new on the calling thread only while armed (around processBlock).
+// Allocation counter. Counts, on the armed thread only, every operator new (plain, array, aligned, nothrow) and, on
+// glibc, every malloc / calloc / realloc / reallocarray / memalign / aligned_alloc / posix_memalign / valloc / pvalloc:
+// the test binary defines them and forwards to glibc's __libc_* entry points, and an executable's definitions
+// interpose for every caller (JUCE compiled into it, libstdc++, GTK). JUCE's HeapBlock, MidiBuffer and Array use
+// malloc / realloc, so counting operator new alone could pass vacuously; runAllocationSelfCheck() proves the counter
+// sees each kind. free stays glibc's (the same allocator). Not under AddressSanitizer, which owns these functions.
+#if defined(__SANITIZE_ADDRESS__)
+ #define PETRICHOR_ASAN 1
+#elif defined(__has_feature)
+ #if __has_feature(address_sanitizer)
+  #define PETRICHOR_ASAN 1
+ #endif
+#endif
+#if defined(__GLIBC__) && ! defined(PETRICHOR_ASAN)
+ #define PETRICHOR_COUNT_MALLOC 1
+ #include <cerrno>
+ #include <cstdint>
+ #include <malloc.h>
+ #include <unistd.h>
+extern "C"
+{
+void* __libc_malloc (std::size_t);
+void* __libc_calloc (std::size_t, std::size_t);
+void* __libc_realloc (void*, std::size_t);
+void* __libc_memalign (std::size_t, std::size_t);
+}
+#else
+ #define PETRICHOR_COUNT_MALLOC 0
+#endif
+
 namespace
 {
+// Constant-initialised thread_locals of the executable: local-exec TLS, safe to touch inside malloc.
 thread_local bool tArmed = false;
-std::atomic<long> gAllocations { 0 };
+thread_local long tAllocations = 0;
 
-struct AllocationScope
-{
-    AllocationScope()  { gAllocations = 0; tArmed = true; }
-    ~AllocationScope() { tArmed = false; }
-    long count() const { return gAllocations.load(); }
-};
-} // namespace
-
-void* operator new (std::size_t n)
+inline void noteAllocation() noexcept
 {
     if (tArmed)
-        ++gAllocations;
-    if (void* p = std::malloc (n ? n : 1))
+        ++tAllocations;
+}
+
+/** Counts the allocations of the calling thread while it lives (another thread's scope never sees them). */
+struct AllocationScope
+{
+    AllocationScope() noexcept : start (tAllocations) { tArmed = true; }
+    ~AllocationScope() { tArmed = false; }
+    long count() const noexcept { return tAllocations - start; }
+    AllocationScope (const AllocationScope&) = delete;
+    AllocationScope& operator= (const AllocationScope&) = delete;
+    const long start;
+};
+
+#if PETRICHOR_COUNT_MALLOC
+void* rawMalloc (std::size_t n) noexcept                       { return __libc_malloc (n); }
+void* rawAligned (std::size_t n, std::size_t align) noexcept   { return __libc_memalign (align, n); }
+#elif ! defined(_WIN32)
+void* rawMalloc (std::size_t n) noexcept                       { return std::malloc (n); }
+void* rawAligned (std::size_t n, std::size_t align) noexcept
+{
+    void* p = nullptr;
+    return posix_memalign (&p, std::max (align, sizeof (void*)), n) == 0 ? p : nullptr;
+}
+#else
+void* rawMalloc (std::size_t n) noexcept                       { return std::malloc (n); }
+#endif
+
+void* countedNew (std::size_t n)
+{
+    noteAllocation();
+    if (void* p = rawMalloc (n > 0 ? n : 1))
         return p;
     throw std::bad_alloc();
 }
-void* operator new[] (std::size_t n) { return operator new (n); }
-void operator delete (void* p) noexcept { std::free (p); }
-void operator delete[] (void* p) noexcept { std::free (p); }
-void operator delete (void* p, std::size_t) noexcept { std::free (p); }
-void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
+
+#if ! defined(_WIN32)
+void* countedAlignedNew (std::size_t n, std::align_val_t a)
+{
+    noteAllocation();
+    if (void* p = rawAligned (n > 0 ? n : 1, (std::size_t) a))
+        return p;
+    throw std::bad_alloc();
+}
+#endif
+} // namespace
+
+void* operator new (std::size_t n)                                     { return countedNew (n); }
+void* operator new[] (std::size_t n)                                   { return countedNew (n); }
+void* operator new (std::size_t n, const std::nothrow_t&) noexcept     { noteAllocation(); return rawMalloc (n > 0 ? n : 1); }
+void* operator new[] (std::size_t n, const std::nothrow_t&) noexcept   { noteAllocation(); return rawMalloc (n > 0 ? n : 1); }
+void operator delete (void* p) noexcept                                { std::free (p); }
+void operator delete[] (void* p) noexcept                              { std::free (p); }
+void operator delete (void* p, std::size_t) noexcept                   { std::free (p); }
+void operator delete[] (void* p, std::size_t) noexcept                 { std::free (p); }
+void operator delete (void* p, const std::nothrow_t&) noexcept         { std::free (p); }
+void operator delete[] (void* p, const std::nothrow_t&) noexcept       { std::free (p); }
+#if ! defined(_WIN32)
+void* operator new (std::size_t n, std::align_val_t a)                 { return countedAlignedNew (n, a); }
+void* operator new[] (std::size_t n, std::align_val_t a)               { return countedAlignedNew (n, a); }
+void* operator new (std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept
+{
+    noteAllocation();
+    return rawAligned (n > 0 ? n : 1, (std::size_t) a);
+}
+void* operator new[] (std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept
+{
+    noteAllocation();
+    return rawAligned (n > 0 ? n : 1, (std::size_t) a);
+}
+void operator delete (void* p, std::align_val_t) noexcept                          { std::free (p); }
+void operator delete[] (void* p, std::align_val_t) noexcept                        { std::free (p); }
+void operator delete (void* p, std::size_t, std::align_val_t) noexcept             { std::free (p); }
+void operator delete[] (void* p, std::size_t, std::align_val_t) noexcept           { std::free (p); }
+void operator delete (void* p, std::align_val_t, const std::nothrow_t&) noexcept   { std::free (p); }
+void operator delete[] (void* p, std::align_val_t, const std::nothrow_t&) noexcept { std::free (p); }
+#endif
+
+#if PETRICHOR_COUNT_MALLOC
+extern "C"
+{
+void* malloc (std::size_t n) noexcept                          { noteAllocation(); return __libc_malloc (n); }
+void* calloc (std::size_t n, std::size_t size) noexcept        { noteAllocation(); return __libc_calloc (n, size); }
+void* realloc (void* p, std::size_t n) noexcept                { noteAllocation(); return __libc_realloc (p, n); }
+void* reallocarray (void* p, std::size_t n, std::size_t size) noexcept
+{
+    noteAllocation();
+    if (size != 0 && n > SIZE_MAX / size)
+    {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    return __libc_realloc (p, n * size);
+}
+void* memalign (std::size_t align, std::size_t n) noexcept      { noteAllocation(); return __libc_memalign (align, n); }
+void* aligned_alloc (std::size_t align, std::size_t n) noexcept { noteAllocation(); return __libc_memalign (align, n); }
+int posix_memalign (void** out, std::size_t align, std::size_t n) noexcept
+{
+    noteAllocation();
+    if (align < sizeof (void*) || (align & (align - 1)) != 0)
+        return EINVAL;
+    void* p = __libc_memalign (align, n);
+    if (p == nullptr)
+        return ENOMEM;
+    *out = p;
+    return 0;
+}
+void* valloc (std::size_t n) noexcept                          { noteAllocation(); return __libc_memalign ((std::size_t) sysconf (_SC_PAGESIZE), n); }
+void* pvalloc (std::size_t n) noexcept
+{
+    noteAllocation();
+    const auto page = (std::size_t) sysconf (_SC_PAGESIZE);
+    return __libc_memalign (page, (n + page - 1) / page * page);
+}
+}
+#endif
 
 //==============================================================================
 namespace
@@ -200,8 +339,11 @@ struct Host
 };
 
 /** Renders numSamples through processBlock in blocks of blockSize, delivering `events` (absolute sample positions, in
-    the order given for equal positions) as MidiBuffers with block-relative positions. */
-Output renderProcessor (Proc& p, int numSamples, int blockSize, const std::vector<Event>& events)
+    the order given for equal positions) as MidiBuffers with block-relative positions. `beforeBlock` (if given) is
+    called with each block's first sample before its processBlock. `firstBlock` (if > 0) is the first block's length,
+    as a host that starts with a partial block. */
+Output renderProcessor (Proc& p, int numSamples, int blockSize, const std::vector<Event>& events,
+                        const std::function<void (int)>& beforeBlock = nullptr, int firstBlock = 0)
 {
     Output out;
     out.l.assign ((size_t) numSamples, 0.0f);
@@ -210,15 +352,17 @@ Output renderProcessor (Proc& p, int numSamples, int blockSize, const std::vecto
     juce::AudioBuffer<float> buffer (mono ? 1 : 2, blockSize);
     juce::MidiBuffer midi;
     midi.ensureSize (1 << 16);
-    for (int start = 0; start < numSamples; start += blockSize)
+    for (int start = 0, n = 0; start < numSamples; start += n)
     {
-        const int n = std::min (blockSize, numSamples - start);
+        n = std::min (start == 0 && firstBlock > 0 ? firstBlock : blockSize, numSamples - start);
         midi.clear();
         for (const auto& e : events)
             if (e.sample >= start && e.sample < start + n)
                 midi.addEvent (e.message, e.sample - start);
         buffer.setSize (buffer.getNumChannels(), n, false, false, true);
         buffer.clear();
+        if (beforeBlock)
+            beforeBlock (start);
         p.processBlock (buffer, midi);
         for (int i = 0; i < n; ++i)
         {
@@ -283,6 +427,69 @@ juce::MidiMessage off (int ch, int key)          { return juce::MidiMessage::not
 juce::MidiMessage cc (int ch, int number, int v) { return juce::MidiMessage::controllerEvent (ch, number, v); }
 
 int samples (double seconds) { return (int) std::lround (seconds * kFs); }
+
+//==============================================================================
+// The allocation counter's self-check: each kind of allocation counts inside a scope, and only on the armed thread.
+// Without it every "0 allocations" check could pass vacuously. Run at the start of each section that counts.
+void* volatile gSink = nullptr; // escapes the self-check's allocations so the optimiser cannot remove them
+
+void runAllocationSelfCheck (const char* section)
+{
+    long vectorGrowth = 0, midiGrowth = 0, plainMalloc = 0, otherThread = -1;
+    {
+        std::vector<int> v;
+        AllocationScope scope;
+        for (int i = 0; i < 100; ++i)
+            v.push_back (i);
+        gSink = v.data();
+        vectorGrowth = scope.count();
+    }
+    {
+        juce::MidiBuffer mb;
+        AllocationScope scope;
+        for (int i = 0; i < 64; ++i)
+            mb.addEvent (on (1, 60, 100), i); // MidiBuffer's Array grows through HeapBlock: malloc / realloc
+        gSink = &mb;
+        midiGrowth = mb.getNumEvents() == 64 ? scope.count() : -1;
+    }
+    {
+        AllocationScope scope;
+        void* volatile p = std::malloc (64);
+        plainMalloc = scope.count();
+        std::free (p);
+    }
+    {
+        // Another thread allocates (new and malloc) while this one is armed: not counted here.
+        std::atomic<int> stage { 0 };
+        std::thread t ([&stage]
+        {
+            while (stage.load() == 0)
+                std::this_thread::yield();
+            std::vector<int> w (1000, 1);
+            gSink = w.data();
+            void* volatile q = std::malloc (100);
+            std::free (q);
+            stage = 2;
+        });
+        {
+            AllocationScope scope;
+            stage = 1;
+            while (stage.load() != 2)
+                std::this_thread::yield();
+            otherThread = scope.count();
+        }
+        t.join();
+    }
+    std::printf ("  allocation counter (%s): vector growth %ld, MidiBuffer::addEvent growth %ld, malloc %ld, another thread %ld%s\n",
+                 section, vectorGrowth, midiGrowth, plainMalloc, otherThread,
+                 PETRICHOR_COUNT_MALLOC ? "" : " (malloc not interposed on this platform: only operator new is counted)");
+    CHECK (vectorGrowth > 0, "%s: the counter sees a std::vector growth (%ld)", section, vectorGrowth);
+    CHECK (otherThread == 0, "%s: the counter counts the armed thread only (%ld from another thread)", section, otherThread);
+   #if PETRICHOR_COUNT_MALLOC
+    CHECK (midiGrowth > 0, "%s: the counter sees a MidiBuffer::addEvent growth (%ld)", section, midiGrowth);
+    CHECK (plainMalloc > 0, "%s: the counter sees a malloc (%ld)", section, plainMalloc);
+   #endif
+}
 
 //==============================================================================
 // State
@@ -599,6 +806,7 @@ double tailOfA0 (double sustain, double rumbleDecay, double* peakDbOut = nullptr
 void runHygiene()
 {
     std::printf ("Processor hygiene\n");
+    runAllocationSelfCheck ("hygiene");
 
     // Latency 0; the buses.
     {
@@ -744,7 +952,7 @@ void runHygiene()
             juce::MidiBuffer m3;
             m3.ensureSize (4096);
             juce::AudioBuffer<float> blk (2, 512);
-            a.p.keyboardState.noteOn (1, 64, 0.7f);
+            CHECK (a.p.queueUiNoteOn (64, 89), "the UI key is queued");
             long total = 0;
             for (int i = 0; i < 40; ++i)
             {
@@ -821,9 +1029,50 @@ bool matchesEngine (const char* what, const std::vector<Event>& events, double s
     return diff <= 0.0;
 }
 
+void runUiKeyboard();
+
 void runMidi()
 {
     std::printf ("MIDI through the processor\n");
+    runAllocationSelfCheck ("midi");
+
+    // A block with host MIDI, in a buffer the host sized for its own events, plus pending notes of the on-screen
+    // keyboard: no allocation (and no lock the message thread can hold) on the audio thread.
+    {
+        Host h (true);
+        juce::AudioBuffer<float> blk (2, 512);
+        long allocs = 0;
+        int blocks = 0;
+        for (int round = 0; round < 20; ++round)
+        {
+            juce::MidiBuffer host;
+            host.addEvent (on (1, 30 + round, 90), 0);
+            host.addEvent (cc (1, 64, round % 2 ? 127 : 0), 100);
+            host.addEvent (on (1, 70 + round, 80), 300);
+            for (int k = 0; k < 16; ++k)
+                h.p.queueUiNoteOn (40 + k, 89);
+            blk.clear();
+            {
+                AllocationScope scope;
+                h.p.processBlock (blk, host);
+                allocs += scope.count();
+            }
+            ++blocks;
+            juce::MidiBuffer host2;
+            host2.addEvent (off (1, 30 + round), 10);
+            for (int k = 0; k < 16; ++k)
+                h.p.queueUiNoteOff (40 + k);
+            blk.clear();
+            {
+                AllocationScope scope;
+                h.p.processBlock (blk, host2);
+                allocs += scope.count();
+            }
+            ++blocks;
+        }
+        std::printf ("  host MIDI + 16 pending UI notes per block, %d blocks: %ld allocations on the audio thread\n", blocks, allocs);
+        CHECK (allocs == 0, "host MIDI + pending UI notes: %ld allocations in %d blocks", allocs, blocks);
+    }
 
     // Notes on all 16 channels (one key each), a note-off on another channel than its note-on; the channel is ignored.
     {
@@ -1096,58 +1345,951 @@ void runMidi()
         CHECK (late.p.getTelemetry().strikeCount.load() == 1, "an event beyond its block is applied (%u strikes)", late.p.getTelemetry().strikeCount.load());
     }
 
-    // The editor's keyboard: keyboardState merges into the block at sample 0, and the editor's destructor releases held keys.
+    // The on-screen keyboard (H2b, finding B): UI notes come from a lock-free queue, at sample 0 after the host's events
+    // there, as channel-1 notes. (H2a fed MidiKeyboardState, whose processNextMidiBuffer injected them into the host's
+    // buffer at the same place for one note; several notes in a block it spread over the block by their arrival in ms.)
+    runUiKeyboard();
+}
+
+//==============================================================================
+// The editor in a test, shown the way a host shows it
+//==============================================================================
+
+#if JUCE_LINUX
+juce::JUCEApplicationBase* noApplication() { return nullptr; }
+#endif
+
+/** Deletes an editor the way a host (and every JUCE wrapper) does: editorBeingDeleted first, so the processor no
+    longer holds it as its active editor. */
+struct EditorCloser
+{
+    void operator() (PetrichorAudioProcessorEditor* editor) const
+    {
+        if (editor == nullptr)
+            return;
+        editor->processor.editorBeingDeleted (editor);
+        delete editor;
+    }
+};
+using EditorPtr = std::unique_ptr<PetrichorAudioProcessorEditor, EditorCloser>;
+
+/** Creates the editor through createEditorIfNeeded, as a host does. On Linux JUCE starts the editor's WebKit helper with
+    fork + execv of this binary (`--juce-gtkwebkitfork-child`, handled in main) only when isStandaloneApp(), as in the
+    Standalone format (the VST3 execs JUCE's helper, which runs the same entry point); a console app would fork a
+    multithreaded process and run GTK in it without exec (JUCE asserts there), which no shipped format does. So
+    isStandaloneApp() is made true while the editor is constructed, and only then. */
+EditorPtr makeEditor (Proc& p)
+{
+   #if JUCE_LINUX
+    const auto previous = juce::JUCEApplicationBase::createInstance;
+    juce::JUCEApplicationBase::createInstance = &noApplication;
+   #endif
+    EditorPtr editor (dynamic_cast<PetrichorAudioProcessorEditor*> (p.createEditorIfNeeded()));
+   #if JUCE_LINUX
+    juce::JUCEApplicationBase::createInstance = previous;
+   #endif
+    return editor;
+}
+
+/** A host's plug-in window: a DocumentWindow on the desktop holding the editor (not owned), sized to it. */
+struct EditorWindow final : juce::DocumentWindow
+{
+    explicit EditorWindow (juce::Component& editor)
+        : DocumentWindow ("Petrichor Piano", juce::Colours::black, 0, true)
+    {
+        setContentNonOwned (&editor, true);
+        setTopLeftPosition (10, 10);
+        setVisible (true);
+    }
+    void closeButtonPressed() override {}
+};
+
+void pump (int milliseconds) { juce::MessageManager::getInstance()->runDispatchLoopUntil (milliseconds); }
+
+template <typename Predicate>
+bool waitUntil (Predicate&& done, int timeoutMs)
+{
+    const auto end = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
+    while (! done())
+    {
+        if (juce::Time::getMillisecondCounter() > end)
+            return false;
+        pump (5);
+    }
+    return true;
+}
+
+juce::WebBrowserComponent* findWebView (juce::Component& c)
+{
+    if (auto* web = dynamic_cast<juce::WebBrowserComponent*> (&c))
+        return web;
+    for (auto* child : c.getChildren())
+        if (auto* web = findWebView (*child))
+            return web;
+    return nullptr;
+}
+
+/** Runs `script` in the page; its result as text ("timeout" or "error: ..." otherwise). Pumps messages meanwhile. */
+juce::String evaluate (juce::WebBrowserComponent& web, const juce::String& script, int timeoutMs)
+{
+    auto result = std::make_shared<std::optional<juce::String>>();
+    web.evaluateJavascript (script, [result] (juce::WebBrowserComponent::EvaluationResult r)
+    {
+        if (const auto* value = r.getResult())
+            *result = value->toString();
+        else if (const auto* error = r.getError())
+            *result = "error: " + error->message;
+        else
+            *result = juce::String ("error");
+    });
+    waitUntil ([&result] { return result->has_value(); }, timeoutMs);
+    return result->value_or ("timeout");
+}
+
+/** The page is the UI: loaded, the JUCE backend injected, and React mounted into #root. */
+bool waitForPage (juce::WebBrowserComponent& web, int timeoutMs)
+{
+    const juce::String script = "(typeof window.__JUCE__ === 'object' && window.__JUCE__.backend && document.readyState === 'complete'"
+                                " && document.getElementById('root') && document.getElementById('root').childElementCount > 0)"
+                                " ? 'ready' : 'waiting'";
+    const auto end = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
+    while (juce::Time::getMillisecondCounter() < end)
+    {
+        if (evaluate (web, script, 2000) == "ready")
+            return true;
+        pump (100);
+    }
+    return false;
+}
+
+//==============================================================================
+// The on-screen keyboard (finding B of the H2a review)
+//==============================================================================
+
+void runUiKeyboard()
+{
+    // One UI note is a channel-1 note-on at the block's start; its note-off a note-off there.
     {
         Host a, b;
-        a.p.keyboardState.noteOn (1, 60, 0.8f);
-        const int vel = juce::MidiMessage::floatValueToMidiByte (0.8f);
-        const auto viaKeyboard = renderProcessor (a.p, samples (0.5), 512, {});
-        const auto viaMidi = renderProcessor (b.p, samples (0.5), 512, { { 0, on (1, 60, vel) } });
-        CHECK (viaKeyboard.same (viaMidi), "a keyboardState note-on is merged as a MIDI note-on at the block's start");
-        a.p.keyboardState.noteOff (1, 60, 0.0f);
-        b.p.keyboardState.noteOff (1, 60, 0.0f);
+        CHECK (a.p.queueUiNoteOn (60, 102), "a UI note-on is queued");
+        const auto viaUi = renderProcessor (a.p, samples (0.5), 512, {});
+        const auto viaMidi = renderProcessor (b.p, samples (0.5), 512, { { 0, on (1, 60, 102) } });
+        CHECK (viaUi.same (viaMidi), "a UI note-on is a MIDI note-on at the block's start");
+        CHECK (a.p.isUiKeyDown (60), "the UI key is held");
+        CHECK (a.p.queueUiNoteOff (60), "its note-off is queued");
         const auto k2 = renderProcessor (a.p, samples (0.5), 512, {});
         const auto m2 = renderProcessor (b.p, samples (0.5), 512, { { 0, off (1, 60) } });
-        CHECK (k2.same (m2), "a keyboardState note-off is merged too");
-        CHECK (a.p.keyboardState.isNoteOn (1, 60) == false, "the keyboard state shows the key up");
+        CHECK (k2.same (m2), "a UI note-off is a MIDI note-off at the block's start");
+        CHECK (! a.p.isUiKeyDown (60), "the UI key is up");
+        CHECK (! a.p.queueUiNoteOff (60) && ! a.p.queueUiNoteOff (61), "a key the keyboard does not hold has nothing to release");
+    }
 
-        // The editor.
+    // The order at sample 0: the host's events there first, then the UI's notes in theirs; later host events stay put.
+    {
+        Host a, b;
+        a.p.queueUiNoteOn (60, 100);
+        a.p.queueUiNoteOn (64, 90);
+        a.p.queueUiNoteOff (60);
+        a.p.queueUiNoteOn (67, 80);
+        const std::vector<Event> host { { 0, off (1, 64) }, { 0, cc (1, 64, 127) }, { 100, on (1, 72, 70) }, { 300, off (1, 67) } };
+        const std::vector<Event> expected { { 0, off (1, 64) }, { 0, cc (1, 64, 127) }, { 0, on (1, 60, 100) }, { 0, on (1, 64, 90) },
+                                            { 0, off (1, 60) }, { 0, on (1, 67, 80) }, { 100, on (1, 72, 70) }, { 300, off (1, 67) } };
+        const auto x = renderProcessor (a.p, samples (1.0), 512, host);
+        const auto y = renderProcessor (b.p, samples (1.0), 512, expected);
+        CHECK (x.same (y), "UI notes land at sample 0 after the host's events there, in their order (diff %.2e)", x.maxDiff (y));
+        Host c, d;
+        c.p.queueUiNoteOn (60, 100);
+        const auto u = renderProcessor (c.p, samples (0.5), 512, { { 100, on (1, 64, 90) } });
+        const auto v = renderProcessor (d.p, samples (0.5), 512, { { 0, on (1, 60, 100) }, { 100, on (1, 64, 90) } });
+        CHECK (u.same (v), "UI notes come before a host event later in the block");
+    }
+
+    // A block of 0 samples, and a block with no channels, read the queue and the host's MIDI: nothing is lost.
+    {
+        Host a;
+        a.p.queueUiNoteOn (60, 100);
+        juce::AudioBuffer<float> zero (2, 0);
+        juce::MidiBuffer none;
+        a.p.processBlock (zero, none);
+        CHECK (a.p.getTelemetry().strikeCount.load() == 1, "a 0-sample block plays the queued UI note (%u strikes)", a.p.getTelemetry().strikeCount.load());
+        Host b;
+        b.p.queueUiNoteOn (60, 100);
+        juce::AudioBuffer<float> noChannels (0, 64);
+        juce::MidiBuffer m;
+        m.addEvent (on (1, 62, 90), 10);
+        b.p.processBlock (noChannels, m);
+        CHECK (b.p.getTelemetry().strikeCount.load() == 2, "a block with no channels handles its MIDI and the UI's notes (%u strikes)",
+               b.p.getTelemetry().strikeCount.load());
+    }
+
+    // The reserve: with the queue full of note-ons, every held key's note-off still fits.
+    {
+        Host h;
+        int accepted = 0;
+        for (int i = 0; i < 2000; ++i)
+            accepted += h.p.queueUiNoteOn (i % 128, 100) ? 1 : 0;
+        const int expectedOn = UiNoteQueue::kCapacity - 1 - UiNoteQueue::kNoteOffReserve;
+        CHECK (accepted == expectedOn, "note-ons stop at the reserve: %d accepted (expected %d)", accepted, expectedOn);
+        CHECK (! h.p.queueUiNoteOn (5, 100), "a queue full up to the reserve refuses a note-on");
+        int released = 0;
+        for (int k = 0; k < 128; ++k)
+            released += h.p.queueUiNoteOff (k) ? 1 : 0;
+        CHECK (released == 128, "every held key's note-off fits (%d of 128)", released);
+        juce::AudioBuffer<float> blk (2, 512);
+        juce::MidiBuffer none;
+        blk.clear();
+        long allocs = 0;
+        {
+            AllocationScope scope;
+            h.p.processBlock (blk, none);
+            allocs = scope.count();
+        }
+        CHECK (allocs == 0, "reading 1023 queued UI notes: %ld allocations", allocs);
+        CHECK ((int) h.p.getTelemetry().strikeCount.load() == expectedOn, "all %d note-ons were played (%u strikes)", expectedOn,
+               h.p.getTelemetry().strikeCount.load());
+        CHECK (h.p.queueUiNoteOn (60, 100) && h.p.queueUiNoteOff (60), "the queue has room again after the block");
+        int idleAt = -1;
+        bool finite = true;
+        for (int s = 1; s <= 40 && idleAt < 0; ++s)
+        {
+            const auto o = renderProcessor (h.p, samples (1.0), 512, {});
+            finite = finite && o.finite() && o.peak() <= 1.0f;
+            if (h.p.getTelemetry().activeVoices.load() == 0)
+                idleAt = s;
+        }
+        CHECK (finite, "the burst stays finite and within 1");
+        CHECK (idleAt > 0, "every released UI key goes quiet: no stuck note (idle at %d s)", idleAt);
+        std::printf ("  UI queue: %d note-ons accepted up to the reserve, 128 note-offs still fit, idle %d s after\n", accepted, idleAt);
+    }
+
+    // A note-on that waited more than 500 ms (the host was not processing) is dropped; its note-off is delivered; a
+    // fresh note plays. prepareToPlay discards what is queued.
+    {
+        Host h;
+        CHECK (h.p.queueUiNoteOn (60, 100) && h.p.queueUiNoteOn (62, 100) && h.p.queueUiNoteOff (62), "queued");
+        std::this_thread::sleep_for (std::chrono::milliseconds (UiNoteQueue::kStaleMilliseconds + 150));
+        const auto o = renderProcessor (h.p, samples (0.3), 512, {});
+        CHECK (h.p.getTelemetry().strikeCount.load() == 0 && o.zeroBetween (0, o.l.size()), "stale UI note-ons are dropped (%u strikes)",
+               h.p.getTelemetry().strikeCount.load());
+        CHECK (h.p.isUiKeyDown (60) && h.p.queueUiNoteOff (60), "the keyboard still holds the key and releases it");
+        renderProcessor (h.p, samples (0.1), 512, {});
+        CHECK (h.p.queueUiNoteOn (61, 100), "queued");
+        const auto fresh = renderProcessor (h.p, samples (0.3), 512, {});
+        CHECK (h.p.getTelemetry().strikeCount.load() == 1 && fresh.levelDb (kFs, 0.1, 0.3) > -60.0, "a fresh UI note plays");
+
+        Host g;
+        g.p.queueUiNoteOn (60, 100);
+        g.p.prepareToPlay (kFs, 512);
+        const auto afterPrepare = renderProcessor (g.p, samples (0.2), 512, {});
+        CHECK (afterPrepare.zeroBetween (0, afterPrepare.l.size()) && g.p.getTelemetry().strikeCount.load() == 0,
+               "prepareToPlay discards queued UI notes");
+    }
+
+    // A writer thread against the audio thread: every accepted note is played, every key released, no allocation.
+    {
+        Host h;
+        std::atomic<bool> stop { false };
+        long allocs = 0;
+        bool finite = true;
+        std::thread audio ([&]
+        {
+            juce::AudioBuffer<float> blk (2, 64);
+            juce::MidiBuffer none;
+            AllocationScope scope;
+            while (! stop.load())
+            {
+                blk.clear();
+                h.p.processBlock (blk, none);
+                for (int c = 0; c < 2; ++c)
+                    for (int i = 0; i < 64; ++i)
+                        finite = finite && std::isfinite (blk.getSample (c, i));
+            }
+            allocs = scope.count();
+        });
+        std::mt19937 rng (99u);
+        int accepted = 0, acceptedFirst = 0;
+        // Until every accepted note-on has been played (strikeCount is published at each block's end), or 10 s.
+        auto waitUntilPlayed = [&h, &accepted]
+        {
+            const auto end = juce::Time::getMillisecondCounter() + 10000u;
+            while ((int) h.p.getTelemetry().strikeCount.load() < accepted && juce::Time::getMillisecondCounter() < end)
+                std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        };
+        for (int i = 0; i < 3000; ++i)
+        {
+            if (i == 1500)
+            {
+                acceptedFirst = accepted;
+                waitUntilPlayed();
+            }
+            const int key = 21 + (int) (rng() % 88u);
+            accepted += h.p.queueUiNoteOn (key, 1 + (int) (rng() % 127u)) ? 1 : 0;
+            if (rng() % 4u == 0)
+                std::this_thread::yield();
+            if (i >= 1500 && i % 10 == 0)  // the first half is a burst that fills the queue; the second is paced
+                std::this_thread::sleep_for (std::chrono::milliseconds (1));
+            h.p.queueUiNoteOff (key);
+        }
+        waitUntilPlayed(); // the audio thread reads the rest
+        stop = true;
+        audio.join();
+        bool anyHeld = false;
+        for (int k = 0; k < 128; ++k)
+            anyHeld = anyHeld || h.p.isUiKeyDown (k);
+        CHECK (allocs == 0, "writer thread against the audio thread: %ld allocations on the audio thread", allocs);
+        CHECK (finite, "writer thread against the audio thread: finite output");
+        CHECK ((int) h.p.getTelemetry().strikeCount.load() == accepted, "every accepted UI note-on was played (%u of %d)",
+               h.p.getTelemetry().strikeCount.load(), accepted);
+        CHECK (! anyHeld, "no UI key is left held");
+        int idleAt = -1;
+        for (int s = 1; s <= 40 && idleAt < 0; ++s)
+        {
+            renderProcessor (h.p, samples (1.0), 512, {});
+            if (h.p.getTelemetry().activeVoices.load() == 0)
+                idleAt = s;
+        }
+        CHECK (idleAt > 0, "no stuck note after 3000 UI note pairs from another thread (idle at %d s)", idleAt);
+        std::printf ("  writer thread: %d of 3000 UI note-ons accepted and played (%d of the 1500 in a burst, %d of the 1500 paced),"
+                     " 0 held after, %ld allocations, idle at %d s\n", accepted, acceptedFirst, accepted - acceptedFirst, allocs, idleAt);
+    }
+
+    // The editor: its native functions queue the notes, and its destructor releases the keys it holds.
+    {
         Host h;
         double heldDb = 0.0;
         {
-            std::unique_ptr<PetrichorAudioProcessorEditor> editor (static_cast<PetrichorAudioProcessorEditor*> (h.p.createEditor()));
+            auto editor = makeEditor (h.p);
             CHECK (editor != nullptr, "the editor was created");
-            CHECK (editor->getWidth() == 1120 && editor->getHeight() == 740, "the editor opens at 1120 x 740 (%d x %d)", editor->getWidth(), editor->getHeight());
-            editor->uiNoteOn (60, 100);
-            editor->uiNoteOn (64, 80);
-            editor->uiNoteOn (200, 500); // clamped to 127 and 127
-            editor->uiNoteOff (64);
-            CHECK (h.p.keyboardState.isNoteOn (1, 60) && ! h.p.keyboardState.isNoteOn (1, 64) && h.p.keyboardState.isNoteOn (1, 127),
-                   "the UI's notes reach keyboardState");
-            const auto played = renderProcessor (h.p, samples (0.3), 512, {});
-            heldDb = played.levelDb (kFs, 0.1, 0.3);
-            CHECK (heldDb > -60.0, "the UI's notes sound (%.1f dB)", heldDb);
+            if (editor != nullptr)
+            {
+                CHECK (editor->getWidth() == 1120 && editor->getHeight() == 740, "the editor opens at 1120 x 740 (%d x %d)",
+                       editor->getWidth(), editor->getHeight());
+                editor->uiNoteOn (60, 100);
+                editor->uiNoteOn (64, 80);
+                editor->uiNoteOn (200, 500); // clamped to 127 and 127
+                editor->uiNoteOff (64);
+                editor->uiNoteOff (65);      // never pressed: nothing to release
+                CHECK (h.p.isUiKeyDown (60) && ! h.p.isUiKeyDown (64) && h.p.isUiKeyDown (127) && ! h.p.isUiKeyDown (65),
+                       "the UI's notes reach the processor");
+                const auto played = renderProcessor (h.p, samples (0.3), 512, {});
+                heldDb = played.levelDb (kFs, 0.1, 0.3);
+                CHECK (heldDb > -60.0, "the UI's notes sound (%.1f dB)", heldDb);
+            }
             // Destroyed here with C4 and the clamped top key still held.
         }
-        CHECK (! h.p.keyboardState.isNoteOn (1, 60) && ! h.p.keyboardState.isNoteOn (1, 127), "the editor's destructor released the keys it held");
+        CHECK (! h.p.isUiKeyDown (60) && ! h.p.isUiKeyDown (127), "the editor's destructor released the keys it held");
         const auto afterwards = renderProcessor (h.p, samples (3.0), 512, {});
         CHECK (afterwards.levelDb (kFs, 2.7, 3.0) < heldDb - 20.0, "the released keys are damped (%.1f dB)", afterwards.levelDb (kFs, 2.7, 3.0));
     }
 }
 
+//==============================================================================
+// Automation smoothness (H2 item 4)
+//==============================================================================
+
+/** H1's context 0: a held Piano I chord with the pedal down (the weather at its defaults). */
+std::vector<Event> heldChord()
+{
+    std::vector<Event> ev { { 960, cc (1, 64, 127) } };
+    int i = 0;
+    for (int key : { 36, 48, 55, 60, 64, 67, 76 })
+        ev.push_back ({ 2400 + 37 * i++, on (1, key, 96) });
+    return ev;
+}
+
+/** A processor with the weather at its defaults and `id` at `value`, prepared for blocks of `block`. */
+std::unique_ptr<Proc> preparedWith (const char* id, float value, int block)
+{
+    auto p = std::make_unique<Proc>();
+    setParam (*p, id, value);
+    p->setPlayConfigDetails (0, 2, kFs, block);
+    p->prepareToPlay (kFs, block);
+    return p;
+}
+
+/** A host's loop on two threads: an audio thread renders `total` samples in blocks of `block` after a first block of
+    `firstBlock` (the events at their samples) while this thread, the message thread, pumps its messages and sets `id`
+    to `to` with setValueNotifyingHost (the attachments' and the hosts' path).
+    - Synchronous: the audio thread, having finished the block that ends at 1.0 s, waits for its next callback until
+      the call is made, as a host's audio thread sits between callbacks: the jump lands at 1.0 s, H1's jump time, in
+      every run.
+    - Free-running: the call is made once 0.97 s are rendered, racing the audio thread (nearly always inside a
+      processBlock); the audio thread waits for it only from 1.25 s on, so that it lands before then. */
+struct ThreadedAutomation
+{
+    Output out;
+    int changedStart = -1;      // the first sample of the first block after which the value read had changed
+    int nextStart = -1;         // ... and of the block after it
+    bool changedBefore = false; // the value had already changed before that block began (that block took it)
+    long audioAllocations = 0;
+};
+
+ThreadedAutomation automateOnThreads (Proc& p, const char* id, float to, int total, int block, int firstBlock,
+                                      const std::vector<Event>& events, bool synchronous)
+{
+    ThreadedAutomation r;
+    r.out.l.assign ((size_t) total, 0.0f);
+    r.out.r.assign ((size_t) total, 0.0f);
+    auto* raw = p.apvts.getRawParameterValue (id);
+    const float initial = raw->load();
+    auto changed = [raw, initial] { return ! juce::exactlyEqual (raw->load(), initial); };
+    std::atomic<int> rendered { 0 };
+    std::atomic<bool> called { false };
+    const int callAfter = samples (synchronous ? 1.0 : 0.97), holdFrom = synchronous ? callAfter : samples (1.25);
+
+    std::thread audio ([&]
+    {
+        // The host's own memory, wrapped per block as hosts do (AudioBuffer::setSize would reallocate when a block
+        // grows back to the constructed size: its channel list is rounded differently there).
+        std::vector<float> left ((size_t) block), right ((size_t) block);
+        float* const channels[2] = { left.data(), right.data() };
+        juce::MidiBuffer midi;
+        midi.ensureSize (4096);
+        size_t next = 0;
+        AllocationScope scope;
+        for (int start = 0, n = 0; start < total; start += n)
+        {
+            n = std::min (start == 0 ? firstBlock : block, total - start);
+            if (r.changedStart >= 0 && r.nextStart < 0)
+                r.nextStart = start;
+            midi.clear();
+            for (; next < events.size() && events[next].sample < start + n; ++next)
+                midi.addEvent (events[next].message, events[next].sample - start);
+            juce::AudioBuffer<float> buffer (channels, 2, n); // refers to the memory: no allocation
+            buffer.clear();
+            const bool before = changed();
+            p.processBlock (buffer, midi);
+            if (r.changedStart < 0 && changed())
+            {
+                r.changedStart = start;
+                r.changedBefore = before;
+            }
+            std::copy (buffer.getReadPointer (0), buffer.getReadPointer (0) + n, r.out.l.begin() + start);
+            std::copy (buffer.getReadPointer (1), buffer.getReadPointer (1) + n, r.out.r.begin() + start);
+            rendered.store (start + n);
+            if (start + n >= callAfter && r.changedStart < 0)
+            {
+                std::this_thread::yield();                     // leave the message thread room near the jump
+                while (start + n >= holdFrom && ! called.load()) // and wait for it (synchronous: at once)
+                    std::this_thread::sleep_for (std::chrono::microseconds (100));
+            }
+        }
+        r.audioAllocations = scope.count();
+    });
+
+    while (rendered.load() < callAfter)
+        pump (1);
+    auto* parameter = p.apvts.getParameter (id);
+    parameter->setValueNotifyingHost (parameter->convertTo0to1 (to));
+    called = true;
+    while (rendered.load() < total)
+        pump (1);
+    audio.join();
+    return r;
+}
+
+void runHostAutomation()
+{
+    // The host's blocks: a first block of 1.0 s mod `block` samples (none at 32; 2944 at 4096), then whole blocks, so
+    // that a block boundary falls at 1.0 s, H1's jump time, for both sizes; 1.512 s in all (whole blocks for both).
+    constexpr int jumpAt = 48000, total = 72576;
+    auto firstBlockOf = [] (int block) { return jumpAt % block == 0 ? block : jumpAt % block; };
+    constexpr size_t frame = 48, spread = 8, frames = 102; // 1 ms frames; +-8 ms envelope; [jump - 2 ms, jump + 100 ms]
+    // The weather's own level beside the chord, as H1 measures it: the weather-alone renders' largest frame and step
+    // over 0.66 s around the jump, from 0.5 s before it to 0.16 s after (H1: [0.5 s, 1.16 s) with the jump at 1.0 s).
+    // The span keeps H1's length: the rain's rare large drops make the largest step of a longer span larger, and the
+    // criterion and its negative control less sensitive.
+    const size_t weatherBefore = (size_t) samples (0.5), weatherAfter = (size_t) samples (0.16);
+    const auto chord = heldChord();
+    int cases = 0, clicks = 0, syncMismatch = 0, raceUnmatched = 0, insideBlock = 0;
+    int splicesReal = 0, splicesCaught = 0, splicesFlagged = 0;
+    long audioAllocations = 0;
+    double worstFrame = -400.0, worstStep = 0.0, raceEarliest = 1.0e9, raceLatest = 0.0;
+    std::string worstFrameCase, worstStepCase;
+
+    for (const auto& spec : all())
+    {
+        for (int block : { 32, 4096 })
+        {
+            const float values[2] = { spec.min, spec.max };
+            const int firstBlock = firstBlockOf (block);
+            Output constant[2], weatherAlone[2];
+            for (int v = 0; v < 2; ++v)
+            {
+                constant[v] = renderProcessor (*preparedWith (spec.id, values[v], block), total, block, chord, nullptr, firstBlock);
+                weatherAlone[v] = renderProcessor (*preparedWith (spec.id, values[v], block), total, block, {}, nullptr, firstBlock);
+            }
+            // The offline render with the jump at the start of the block that starts at sample `at`.
+            auto offlineJump = [&] (int from, int to, int at)
+            {
+                auto q = preparedWith (spec.id, values[from], block);
+                Proc& qp = *q;
+                return renderProcessor (qp, total, block, chord, [&] (int start)
+                {
+                    if (start == at)
+                        setParam (qp, spec.id, values[to]);
+                }, firstBlock);
+            };
+            for (int dir = 0; dir < 2; ++dir)
+            {
+                const int from = dir, to = 1 - dir;
+                const std::string name = std::string (spec.id) + " b" + std::to_string (block) + (dir == 0 ? " min->max" : " max->min");
+                ++cases;
+
+                // 1. Synchronous: the jump at 1.0 s, judged by H1's criterion.
+                const size_t j = (size_t) jumpAt;
+                {
+                    auto p = preparedWith (spec.id, values[from], block);
+                    const auto run = automateOnThreads (*p, spec.id, values[to], total, block, firstBlock, chord, true);
+                    audioAllocations += run.audioAllocations;
+                    const bool atBoundary = run.changedStart == jumpAt && run.changedBefore;
+                    const bool same = atBoundary && offlineJump (from, to, jumpAt).same (run.out);
+                    syncMismatch += same ? 0 : 1;
+                    CHECK (same, "%s, synchronous: the block at %d takes the value (taken by the block at %d%s) and the render equals"
+                           " the offline one", name.c_str(), jumpAt, run.changedStart, run.changedBefore ? "" : ", during it");
+                    if (! same)
+                        continue;
+                    const size_t w0 = j - 2 * frame;
+                    double weatherFrame[2] = {}, weatherStep[2] = {};
+                    for (int v = 0; v < 2; ++v)
+                        for (int ch = 0; ch < 2; ++ch)
+                        {
+                            const auto& x = ch == 0 ? weatherAlone[v].l : weatherAlone[v].r;
+                            const size_t s0 = j - weatherBefore, s1 = j + weatherAfter;
+                            const auto fx = clickmetric::clickFrames (x, kFs, s0, (s1 - s0) / frame);
+                            weatherFrame[ch] = std::max (weatherFrame[ch], *std::max_element (fx.begin(), fx.end()));
+                            weatherStep[ch] = std::max (weatherStep[ch], clickmetric::maxStep (x, s0, s1));
+                        }
+
+                    // H1's criterion, both channels, against the constant renders A (old value) and B (new value).
+                    clickmetric::ClickResult res;
+                    char detail[256] = "";
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        clickmetric::ClickResult cr;
+                        clickmetric::judgeClicks (ch == 0 ? run.out.l : run.out.r, ch == 0 ? constant[from].l : constant[from].r,
+                                                  ch == 0 ? constant[to].l : constant[to].r, kFs, w0, frames, spread,
+                                                  weatherFrame[ch], weatherStep[ch], cr);
+                        if (! cr.enforced && res.enforced)
+                            std::snprintf (detail, sizeof detail, "ch %d %s", ch, cr.detail);
+                        res.enforced = res.enforced && cr.enforced;
+                        res.frameMargin = std::max (res.frameMargin, cr.frameMargin);
+                        res.stepRatio = std::max (res.stepRatio, cr.stepRatio);
+                    }
+                    if (res.frameMargin > worstFrame) { worstFrame = res.frameMargin; worstFrameCase = name; }
+                    if (res.stepRatio > worstStep)    { worstStep = res.stepRatio; worstStepCase = name; }
+                    clicks += res.enforced ? 0 : 1;
+                    CHECK (res.enforced, "%s (jump at %.3f s): %s", name.c_str(), (double) j / kFs, detail);
+
+                    // The negative control: the hard splice A | B at the jump must be flagged where it is a real step.
+                    clickmetric::SpliceResult sr;
+                    for (int ch = 0; ch < 2; ++ch)
+                        clickmetric::judgeSplice (ch == 0 ? constant[from].l : constant[from].r, ch == 0 ? constant[to].l : constant[to].r,
+                                                  j, (size_t) total, kFs, w0, frames, spread, weatherFrame[ch], weatherStep[ch], sr);
+                    splicesReal += sr.real ? 1 : 0;
+                    splicesCaught += (sr.real && sr.flagged) ? 1 : 0;
+                    splicesFlagged += sr.flagged ? 1 : 0;
+                    CHECK (! sr.real || sr.flagged, "negative control: the hard splice of %s (step %.1f x local) must be flagged",
+                           name.c_str(), sr.ratio);
+                }
+
+                // 2. Free-running: the call races processBlock. The render must equal, bit for bit, the offline render
+                // with the jump at the start of the block that took the new value (the next block if the call fell
+                // inside one): the value is read once per block, whole, at its start.
+                {
+                    auto p = preparedWith (spec.id, values[from], block);
+                    const auto run = automateOnThreads (*p, spec.id, values[to], total, block, firstBlock, chord, false);
+                    audioAllocations += run.audioAllocations;
+                    std::vector<int> candidates;
+                    if (run.changedStart >= 0)
+                    {
+                        candidates.push_back (run.changedStart);
+                        if (! run.changedBefore && run.nextStart >= 0)
+                            candidates.push_back (run.nextStart);
+                    }
+                    int took = -1;
+                    for (int at : candidates)
+                        if (offlineJump (from, to, at).same (run.out))
+                        {
+                            took = at;
+                            break;
+                        }
+                    raceUnmatched += took >= 0 ? 0 : 1;
+                    insideBlock += run.changedBefore ? 0 : 1;
+                    if (took >= 0)
+                    {
+                        raceEarliest = std::min (raceEarliest, took / kFs);
+                        raceLatest = std::max (raceLatest, took / kFs);
+                    }
+                    CHECK (took >= 0, "%s, free-running: the render equals the offline render with the jump at the block at %d%s",
+                           name.c_str(), run.changedStart, run.changedBefore ? "" : " or the next");
+                }
+            }
+        }
+    }
+    std::printf ("  host loop, synchronous (the call between the blocks that meet at 1.000 s; block 4096 after a first block of"
+                 " 2944): %d jumps,"
+                 " %d click, %d not at the expected block or not equal to the offline render\n", cases, clicks, syncMismatch);
+    std::printf ("  worst frame %+.1f dB against its line (%s), worst step %.2f of its line (%s)\n", worstFrame, worstFrameCase.c_str(),
+                 worstStep, worstStepCase.c_str());
+    std::printf ("  negative control (hard splices A | B at the jump): %d real (step > %.0f x local), %d of them flagged; %d of %d flagged in all\n",
+                 splicesReal, clickmetric::kRealStep, splicesCaught, splicesFlagged, cases);
+    std::printf ("  host loop, free-running (the call races processBlock): %d jumps, %d called inside a block, %d not equal to the"
+                 " offline render with the jump at the block that took it; jumps at %.3f to %.3f s\n", cases, insideBlock, raceUnmatched,
+                 raceEarliest, raceLatest);
+    std::printf ("  allocations on the audio thread over all %d runs: %ld\n", 2 * cases, audioAllocations);
+    CHECK (splicesReal > 0 && splicesCaught == splicesReal, "every real splice must be flagged (%d of %d)", splicesCaught, splicesReal);
+    CHECK (audioAllocations == 0, "no allocation on the audio thread while the message thread automates (%ld)", audioAllocations);
+}
+
+/** What a host sees of the parameters: gesture begin ('b') and end ('e') and value changes ('v'), by index. */
+struct HostListener final : juce::AudioProcessorListener
+{
+    void audioProcessorParameterChanged (juce::AudioProcessor*, int index, float) override          { add ('v', index); }
+    void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&) override              {}
+    void audioProcessorParameterChangeGestureBegin (juce::AudioProcessor*, int index) override     { add ('b', index); }
+    void audioProcessorParameterChangeGestureEnd (juce::AudioProcessor*, int index) override       { add ('e', index); }
+
+    void add (char what, int index)
+    {
+        const juce::ScopedLock sl (lock);
+        log.push_back ({ what, index });
+    }
+    /** The sequence for one parameter, e.g. "bvve". */
+    std::string of (int index) const
+    {
+        const juce::ScopedLock sl (lock);
+        std::string s;
+        for (const auto& e : log)
+            if (e.second == index)
+                s += e.first;
+        return s;
+    }
+    void clear()
+    {
+        const juce::ScopedLock sl (lock);
+        log.clear();
+    }
+
+    juce::CriticalSection lock;
+    std::vector<std::pair<char, int>> log;
+};
+
+/** "b", one or more "v", "e", repeated `gestures` times. */
+bool isGestures (const std::string& s, int gestures)
+{
+    size_t i = 0;
+    for (int g = 0; g < gestures; ++g)
+    {
+        if (i >= s.size() || s[i++] != 'b')
+            return false;
+        const size_t firstValue = i;
+        while (i < s.size() && s[i] == 'v')
+            ++i;
+        if (i == firstValue || i >= s.size() || s[i++] != 'e')
+            return false;
+    }
+    return i == s.size();
+}
+
+void runRelayAutomation()
+{
+    Host h (true);
+    HostListener host;
+    h.p.addListener (&host);
+
+    // An audio thread runs throughout, as in a host.
+    std::atomic<bool> stop { false };
+    long allocs = 0;
+    bool finite = true;
+    std::thread audio ([&]
+    {
+        juce::AudioBuffer<float> blk (2, 512);
+        juce::MidiBuffer none;
+        AllocationScope scope;
+        while (! stop.load())
+        {
+            blk.clear();
+            h.p.processBlock (blk, none);
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < 512; ++i)
+                    finite = finite && std::isfinite (blk.getSample (c, i));
+            std::this_thread::sleep_for (std::chrono::milliseconds (5));
+        }
+        allocs = scope.count();
+    });
+
+    {
+        auto editor = makeEditor (h.p);
+        CHECK (editor != nullptr, "the editor was created");
+        if (editor != nullptr)
+        {
+            EditorWindow window (*editor);
+            auto* web = findWebView (*editor);
+            const auto t0 = juce::Time::getMillisecondCounter();
+            const bool ready = web != nullptr && waitForPage (*web, 60000);
+            CHECK (ready, "the editor's page loaded with the JUCE backend under Xvfb");
+            std::printf ("  relays: page %s after %.1f s\n", ready ? "ready" : "NOT ready", (juce::Time::getMillisecondCounter() - t0) / 1000.0);
+            if (ready)
+            {
+                // UI -> plug-in: the slider events of frontend/src/juce.js, emitted in the page.
+                int followed = 0, gestured = 0;
+                for (const auto& s : all())
+                {
+                    auto* parameter = h.p.apvts.getParameter (s.id);
+                    const int index = parameter->getParameterIndex();
+                    const float tolerance = 1.0e-4f * (s.max - s.min);
+                    const float mid = s.min + 0.25f * (s.max - s.min);
+                    auto gesture = [&] (std::initializer_list<float> values)
+                    {
+                        juce::String js = "(function(){const b=window.__JUCE__.backend,id='__juce__slider" + juce::String (s.id) + "';"
+                                          "b.emitEvent(id,{eventType:'sliderDragStarted'});";
+                        for (float v : values)
+                            js << "b.emitEvent(id,{eventType:'valueChanged',value:" << juce::String (v, 6) << "});";
+                        js << "b.emitEvent(id,{eventType:'sliderDragEnded'});return 'sent';})()";
+                        return evaluate (*web, js, 5000);
+                    };
+                    host.clear();
+                    const auto sent1 = gesture ({ mid, s.max });
+                    waitUntil ([&] { return host.of (index).find ('e') != std::string::npos; }, 5000);
+                    const float afterFirst = getPlain (h.p, s.id);
+                    const auto sent2 = gesture ({ s.defaultValue });
+                    waitUntil ([&] { const auto q = host.of (index); return std::count (q.begin(), q.end(), 'e') >= 2; }, 5000);
+                    const float afterSecond = getPlain (h.p, s.id);
+                    const auto sequence = host.of (index);
+                    const bool follows = sent1 == "sent" && sent2 == "sent" && std::abs (afterFirst - s.max) <= tolerance
+                                         && std::abs (afterSecond - s.defaultValue) <= tolerance;
+                    const bool gestures = isGestures (sequence, 2);
+                    followed += follows ? 1 : 0;
+                    gestured += gestures ? 1 : 0;
+                    CHECK (follows, "%s follows its relay: %.5f after the drag to max %.5f, %.5f after the drag to default %.5f (%s, %s)", s.id,
+                           afterFirst, s.max, afterSecond, s.defaultValue, sent1.toRawUTF8(), sent2.toRawUTF8());
+                    CHECK (gestures, "%s: the host sees begin, value changes, end, twice (\"%s\")", s.id, sequence.c_str());
+                }
+                std::printf ("  relays, UI -> plug-in: %d of %zu parameters follow their sliders; %d show begin / change / end twice to the host\n",
+                             followed, all().size(), gestured);
+
+                // Plug-in -> UI: a host-side change arrives in the page as the relay's valueChanged.
+                juce::String install = "(function(){window.__petrichorSeen={};const ids=[";
+                for (const auto& s : all())
+                    install << "'" << s.id << "',";
+                install << "];for(const id of ids)window.__JUCE__.backend.addEventListener('__juce__slider'+id,function(e){"
+                           "if(e&&e.eventType==='valueChanged')window.__petrichorSeen[id]=e.value;});return 'ok';})()";
+                CHECK (evaluate (*web, install, 5000) == "ok", "listeners installed in the page");
+                int arrived = 0;
+                for (const auto& s : all())
+                {
+                    setParam (h.p, s.id, s.min + 0.6f * (s.max - s.min));
+                    const float expected = getPlain (h.p, s.id);
+                    const float tolerance = 1.0e-4f * (s.max - s.min);
+                    juce::String seen;
+                    const bool ok = waitUntil ([&]
+                    {
+                        seen = evaluate (*web, "String(window.__petrichorSeen['" + juce::String (s.id) + "'])", 2000);
+                        return seen.containsOnly ("0123456789.-+eE") && seen.isNotEmpty()
+                               && std::abs (seen.getFloatValue() - expected) <= tolerance;
+                    }, 5000);
+                    arrived += ok ? 1 : 0;
+                    CHECK (ok, "%s: the host's change (%.5f) reaches the page (\"%s\")", s.id, expected, seen.toRawUTF8());
+                }
+                std::printf ("  relays, plug-in -> UI: %d of %zu host-side changes arrive in the page as valueChanged\n", arrived, all().size());
+            }
+        }
+    }
+    stop = true;
+    audio.join();
+    h.p.removeListener (&host);
+    CHECK (finite, "the audio thread's output stayed finite while the UI automated");
+    CHECK (allocs == 0, "no allocation on the audio thread while the UI automated (%ld)", allocs);
+}
+
+void runAutomation()
+{
+    std::printf ("Automation smoothness\n");
+    runAllocationSelfCheck ("automation");
+    runHostAutomation();
+    runRelayAutomation();
+}
+
+//==============================================================================
+// Editor lifecycle (H2 item 5)
+//==============================================================================
+
+/** The resident set of this process (kB), from /proc/self/status. */
+long residentKb()
+{
+    std::ifstream f ("/proc/self/status");
+    std::string line;
+    while (std::getline (f, line))
+        if (line.rfind ("VmRSS:", 0) == 0)
+            return std::atol (line.c_str() + 6);
+    return -1;
+}
+
+/** Live processes started by this run (their environment carries this run's PETRICHOR_TEST_TAG, which they keep when
+    reparented) whose command line contains `what`. Linux only. */
+std::vector<int> processesOfThisRun (const std::string& what)
+{
+    std::vector<int> found;
+   #if JUCE_LINUX
+    const char* tag = std::getenv ("PETRICHOR_TEST_TAG");
+    if (tag == nullptr)
+        return found;
+    const std::string needle = std::string ("PETRICHOR_TEST_TAG=") + tag;
+    for (const auto& dir : juce::File ("/proc").findChildFiles (juce::File::findDirectories, false))
+    {
+        const auto name = dir.getFileName();
+        if (! name.containsOnly ("0123456789") || name.getIntValue() == (int) getpid())
+            continue;
+        std::ifstream envFile ((dir.getFullPathName() + "/environ").toStdString(), std::ios::binary);
+        const std::string env ((std::istreambuf_iterator<char> (envFile)), std::istreambuf_iterator<char>());
+        bool tagged = false;
+        for (size_t at = 0; at < env.size();)
+        {
+            const size_t endOfEntry = env.find ('\0', at);
+            const auto entry = env.substr (at, endOfEntry == std::string::npos ? std::string::npos : endOfEntry - at);
+            tagged = tagged || entry == needle;
+            if (endOfEntry == std::string::npos)
+                break;
+            at = endOfEntry + 1;
+        }
+        if (! tagged)
+            continue;
+        std::ifstream cmdFile ((dir.getFullPathName() + "/cmdline").toStdString(), std::ios::binary);
+        std::string cmd ((std::istreambuf_iterator<char> (cmdFile)), std::istreambuf_iterator<char>());
+        std::replace (cmd.begin(), cmd.end(), '\0', ' ');
+        if (cmd.find (what) != std::string::npos)
+            found.push_back (name.getIntValue());
+    }
+   #else
+    juce::ignoreUnused (what);
+   #endif
+    return found;
+}
+
+void runLifecycle()
+{
+    std::printf ("Editor lifecycle\n");
+    constexpr int cycles = 20;
+    struct Size { int w, h, expectedW, expectedH; };
+    const Size sizes[] = { { 1120, 740, 1120, 740 }, { 900, 600, 900, 600 }, { 2000, 1400, 2000, 1400 },
+                           { 800, 500, 900, 600 }, { 2100, 1500, 2000, 1400 } };
+    Proc p; // one processor for all cycles, as a host keeps the plug-in while its window opens and closes
+    p.setPlayConfigDetails (0, 2, kFs, 512);
+    p.prepareToPlay (kFs, 512);
+    std::vector<long> rss;
+    int loaded = 0, sizedOk = 0, helpersSeen = 0, helpersLeft = 0, released = 0;
+    bool constrainerOk = true;
+    for (int cycle = 1; cycle <= cycles; ++cycle)
+    {
+        bool pageReady = false;
+        int webProcesses = 0;
+        std::string sizeReport;
+        {
+            auto editor = makeEditor (p);
+            if (editor == nullptr)
+            {
+                CHECK (false, "cycle %d: the editor was created", cycle);
+                break;
+            }
+            if (auto* c = editor->getConstrainer())
+                constrainerOk = constrainerOk && c->getMinimumWidth() == 900 && c->getMinimumHeight() == 600
+                                && c->getMaximumWidth() == 2000 && c->getMaximumHeight() == 1400;
+            else
+                constrainerOk = false;
+            // JUCE opens the X display here, in the editor, after its WebKit helper has started GTK (as in a host,
+            // where the plug-in's JUCE is its own). On a bare Xvfb (no window manager) the test must not open it
+            // first: JUCE would then look up the _NET_WM atoms before any client created them, and write a window
+            // property with atom 0 later (BadAtom; JUCE 8.0.9 XWindowSystem::removeWindowDecorations).
+            auto window = std::make_unique<EditorWindow> (*editor);
+            if (cycle == 1)
+                if (const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+                    std::printf ("  display %d x %d\n", display->totalArea.getWidth(), display->totalArea.getHeight());
+            auto* web = findWebView (*editor);
+            pageReady = web != nullptr && waitForPage (*web, 60000);
+            loaded += pageReady ? 1 : 0;
+            webProcesses = (int) processesOfThisRun ("WebKitWebProcess").size();
+            helpersSeen += webProcesses > 0 ? 1 : 0;
+            for (const auto& s : sizes)
+            {
+                // A host's resize request goes through the editor's constrainer (AudioProcessorEditor::setBoundsConstrained).
+                editor->setBoundsConstrained ({ editor->getX(), editor->getY(), s.w, s.h });
+                pump (1000);
+                const bool ok = editor->getWidth() == s.expectedW && editor->getHeight() == s.expectedH && web != nullptr
+                                && web->getBounds() == editor->getLocalBounds()
+                                && window->getContentComponent() == editor.get();
+                sizedOk += ok ? 1 : 0;
+                sizeReport += (sizeReport.empty() ? "" : ", ") + std::to_string (s.w) + "x" + std::to_string (s.h) + "->"
+                            + std::to_string (editor->getWidth()) + "x" + std::to_string (editor->getHeight()) + (ok ? "" : " (!)");
+            }
+            window.reset(); // a host closes its window, then deletes the editor (editorBeingDeleted first)
+            editor.reset();
+            released += p.getActiveEditor() == nullptr ? 1 : 0;
+        }
+        // The editor's helper and WebKit's processes exit (JUCE waits for its helper; WebKit's follow it).
+        int left = 0;
+        for (int i = 0; i < 100; ++i)
+        {
+            left = (int) (processesOfThisRun ("WebKit").size() + processesOfThisRun ("--juce-gtkwebkitfork-child").size());
+            if (left == 0)
+                break;
+            pump (100);
+        }
+        helpersLeft += left;
+        rss.push_back (residentKb());
+        std::printf ("  cycle %2d: page %s, %d WebKitWebProcess while open, %d helper processes left after closing, RSS %.1f MB; %s\n",
+                     cycle, pageReady ? "ready" : "NOT ready", webProcesses, left, (double) rss.back() / 1024.0, sizeReport.c_str());
+    }
+    const double growthMb = rss.size() >= 20 ? (double) (rss[19] - rss[1]) / 1024.0 : 1.0e9;
+    std::printf ("  RSS after cycle 2: %.1f MB, after cycle 20: %.1f MB, growth over 18 cycles %.1f MB\n",
+                 rss.size() >= 2 ? (double) rss[1] / 1024.0 : 0.0, rss.size() >= 20 ? (double) rss[19] / 1024.0 : 0.0, growthMb);
+    CHECK ((int) rss.size() == cycles, "all %d cycles ran (%zu)", cycles, rss.size());
+    CHECK (constrainerOk, "the editor's constrainer limits are 900 x 600 to 2000 x 1400");
+    CHECK (loaded == cycles, "the page loaded in every cycle (%d of %d)", loaded, cycles);
+    CHECK (sizedOk == cycles * 5, "every size is exact or clamped to the limits (%d of %d)", sizedOk, cycles * 5);
+    CHECK (helpersSeen == cycles, "WebKitWebProcess was found while the editor was open, every cycle (%d of %d): the leftover check can see it",
+           helpersSeen, cycles);
+    CHECK (released == cycles, "the processor holds no editor after each close (%d of %d)", released, cycles);
+    CHECK (helpersLeft == 0, "no helper or WebKit process is left after closing (%d in all)", helpersLeft);
+    CHECK (growthMb <= 30.0, "RSS growth after cycle 2 over 18 cycles: %.1f MB (<= 30)", growthMb);
+}
+
 } // namespace
 
 //==============================================================================
+#if JUCE_LINUX
+extern "C" int juce_gtkWebkitMain (int argc, const char* const* argv); // JUCE's WebKit helper (juce_gui_extra)
+#endif
+
 int main (int argc, char** argv)
 {
+   #if JUCE_LINUX
+    // The editor's WebKit helper: makeEditor has JUCE fork and exec this binary with this flag, as the Standalone does.
+    if (argc >= 2 && std::strcmp (argv[1], "--juce-gtkwebkitfork-child") == 0)
+        return juce_gtkWebkitMain (argc, argv);
+    // Processes started by this run carry this tag in their environment (the lifecycle's leftover check).
+    setenv ("PETRICHOR_TEST_TAG", std::to_string ((long) getpid()).c_str(), 1);
+   #endif
     std::setvbuf (stdout, nullptr, _IOLBF, 0); // the editor's web helper forks: no unflushed text to duplicate
     juce::ScopedJuceInitialiser_GUI juceInit;
     const juce::String filter = argc > 1 ? juce::String (argv[1]).toLowerCase() : juce::String();
     auto wanted = [&] (const char* name) { return filter.isEmpty() || juce::String (name).contains (filter); };
 
-    if (wanted ("state"))   runState();
-    if (wanted ("hygiene")) runHygiene();
-    if (wanted ("midi"))    runMidi();
+    // The positive control of the lifecycle's leak check (check_h2.sh item 5): one processor leaked on purpose, which
+    // a Debug build's leak detector must report ("Leaked objects") at exit. Only when asked for by its exact name.
+    if (filter == "leakcontrol")
+    {
+        auto* leaked = new Proc();
+        juce::ignoreUnused (leaked);
+        std::printf ("leak control: one PetrichorAudioProcessor leaked on purpose\n");
+        return 0;
+    }
+
+    if (wanted ("state"))      runState();
+    if (wanted ("hygiene"))    runHygiene();
+    if (wanted ("midi"))       runMidi();
+    if (wanted ("automation")) runAutomation();
+    if (wanted ("lifecycle"))  runLifecycle();
 
     std::printf ("%d checks, %d failures\n", nChecks, nFailures);
     return nFailures == 0 ? 0 : 1;

@@ -25,11 +25,57 @@ bool PetrichorAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts
     return out == juce::AudioChannelSet::stereo() || out == juce::AudioChannelSet::mono();
 }
 
+//==============================================================================
+bool UiNoteQueue::noteOn (int key, int velocity)
+{
+    key = juce::jlimit (0, 127, key);
+    velocity = juce::jlimit (1, 127, velocity);
+    const juce::ScopedLock sl (writerLock);
+    if (fifo.getFreeSpace() <= kNoteOffReserve)
+        return false;
+    write ({ key, velocity, juce::Time::getMillisecondCounter() });
+    held.set ((size_t) key);
+    return true;
+}
+
+bool UiNoteQueue::noteOff (int key)
+{
+    key = juce::jlimit (0, 127, key);
+    const juce::ScopedLock sl (writerLock);
+    if (! held.test ((size_t) key))
+        return false;
+    // Cannot be full: every accepted note-on left kNoteOffReserve (>= 128) slots, and at most 128 keys are held.
+    jassert (fifo.getFreeSpace() > 0);
+    if (fifo.getFreeSpace() <= 0)
+        return false;
+    write ({ key, 0, juce::Time::getMillisecondCounter() });
+    held.reset ((size_t) key);
+    return true;
+}
+
+bool UiNoteQueue::isKeyDown (int key) const
+{
+    const juce::ScopedLock sl (writerLock);
+    return juce::isPositiveAndBelow (key, 128) && held.test ((size_t) key);
+}
+
+void UiNoteQueue::write (const Note& note) noexcept
+{
+    int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+    fifo.prepareToWrite (1, start1, size1, start2, size2);
+    if (size1 > 0)
+        notes[(size_t) start1] = note;
+    else if (size2 > 0)
+        notes[(size_t) start2] = note;
+    fifo.finishedWrite (size1 + size2);
+}
+
+//==============================================================================
 void PetrichorAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     engine.prepare (sampleRate, samplesPerBlock);
     resetPending.store (false); // a freshly prepared engine needs no reset
-    keyboardState.reset();
+    uiNotes.discardPending();   // (never concurrent with processBlock: prepareToPlay may read the queue)
 }
 
 void PetrichorAudioProcessor::reset()
@@ -85,8 +131,6 @@ void PetrichorAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     if (resetPending.exchange (false))
         engine.reset();
 
-    keyboardState.processNextMidiBuffer (midi, 0, numSamples, true);
-
     petrichor::EngineParams p;
     const auto& specs = petrichor::params::all();
     for (size_t i = 0; i < specs.size(); ++i)
@@ -94,13 +138,12 @@ void PetrichorAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     engine.setParams (p);
 
     const int numChannels = buffer.getNumChannels();
-    if (numChannels == 0)
-        return;
-    float* left = buffer.getWritePointer (0);
+    float* left = numChannels > 0 ? buffer.getWritePointer (0) : nullptr;
     float* right = numChannels > 1 ? buffer.getWritePointer (1) : nullptr;
 
-    // Mono hosts: render the right channel into a small scratch buffer and fold down.
-    float scratch[256];
+    // Mono hosts: the right channel is rendered into a small scratch buffer and folded down. A block with no channels
+    // still advances the engine and handles its MIDI (into scratch, discarded), so no note-off is lost.
+    float scratchLeft[256], scratchRight[256];
 
     int position = 0;
     auto renderUpTo = [&] (int end)
@@ -109,27 +152,45 @@ void PetrichorAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
         {
             if (right != nullptr)
             {
-                const int n = end - position;
-                engine.process (left + position, right + position, n);
+                engine.process (left + position, right + position, end - position);
                 position = end;
             }
             else
             {
-                const int n = std::min (end - position, (int) std::size (scratch));
-                engine.process (left + position, scratch, n);
-                for (int i = 0; i < n; ++i)
-                    left[position + i] = 0.5f * (left[position + i] + scratch[i]);
+                const int n = std::min (end - position, (int) std::size (scratchRight));
+                engine.process (left != nullptr ? left + position : scratchLeft, scratchRight, n);
+                if (left != nullptr)
+                    for (int i = 0; i < n; ++i)
+                        left[position + i] = 0.5f * (left[position + i] + scratchRight[i]);
                 position += n;
             }
         }
     };
 
+    // The on-screen keyboard's notes enter at sample 0, after the host's events at sample 0, as channel-1 notes
+    // through the same handler. They come from a lock-free queue: the host's MidiBuffer is never written.
+    bool uiNotesRead = false;
+    auto readUiNotes = [this, &uiNotesRead]
+    {
+        uiNotesRead = true;
+        uiNotes.read ([this] (int key, int velocity)
+        {
+            handleMidi (velocity > 0 ? juce::MidiMessage::noteOn (1, key, (juce::uint8) velocity)
+                                     : juce::MidiMessage::noteOff (1, key));
+        });
+    };
+
     // Split the block at each MIDI timestamp so events are sample accurate.
     for (const auto metadata : midi)
     {
-        renderUpTo (juce::jlimit (position, numSamples, metadata.samplePosition));
+        const int at = juce::jlimit (position, numSamples, metadata.samplePosition);
+        if (! uiNotesRead && at > 0)
+            readUiNotes();
+        renderUpTo (at);
         handleMidi (metadata.getMessage());
     }
+    if (! uiNotesRead)
+        readUiNotes();
     renderUpTo (numSamples);
 
     for (int ch = 2; ch < numChannels; ++ch)

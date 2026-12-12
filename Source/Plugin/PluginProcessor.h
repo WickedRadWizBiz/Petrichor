@@ -1,7 +1,76 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <array>
+#include <bitset>
 #include "PetrichorEngine.h"
+
+/** Notes of the editor's on-screen keyboard on their way to the audio thread. The audio thread is the only reader: it
+    takes them from a juce::AbstractFifo over a fixed array, with no lock and no allocation. Writers (the editor's
+    native functions, on the message thread) are serialised by a lock the audio thread never takes.
+
+    A note-off is never refused: a note-on is accepted only while more than kNoteOffReserve slots are free, and a
+    note-off is queued only for a key the queue holds (held when its note-on was accepted, released by its note-off).
+    At most 128 note-offs are ever owed, so the reserve always has room for them. */
+class UiNoteQueue
+{
+public:
+    static constexpr int kCapacity = 1024;      // AbstractFifo holds kCapacity - 1
+    static constexpr int kNoteOffReserve = 128; // slots only a note-off may use
+    /** A note-on that waited longer than this (the host was not calling processBlock) is dropped when it is read, as
+        MidiKeyboardState dropped events older than 500 ms. Note-offs are always delivered. */
+    static constexpr juce::uint32 kStaleMilliseconds = 500;
+
+    /** Writer side (any thread but the audio thread). Keys are clamped to 0-127, velocities to 1-127. Returns false if
+        the note-on found the queue full up to the reserve (the key is then not held). */
+    bool noteOn (int key, int velocity);
+    /** Writer side. Returns false if the key is not held (there is nothing of this keyboard's to release). */
+    bool noteOff (int key);
+    /** Writer side: the key is held (its note-on was queued, its note-off not yet). */
+    bool isKeyDown (int key) const;
+
+    /** Reader side (the audio thread, or prepareToPlay while no block runs): calls fn (key, velocity) for each queued
+        note in order (velocity 0: note-off), skipping stale note-ons. No lock, no allocation. */
+    template <typename Function>
+    void read (Function&& fn) noexcept
+    {
+        const int ready = fifo.getNumReady();
+        if (ready <= 0)
+            return;
+        const auto now = juce::Time::getMillisecondCounter();
+        int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+        fifo.prepareToRead (ready, start1, size1, start2, size2);
+        auto deliver = [&] (int start, int size)
+        {
+            for (int i = start; i < start + size; ++i)
+            {
+                const auto& n = notes[(size_t) i];
+                if (n.velocity == 0 || now - n.timeMs <= kStaleMilliseconds)
+                    fn (n.key, n.velocity);
+            }
+        };
+        deliver (start1, size1);
+        deliver (start2, size2);
+        fifo.finishedRead (size1 + size2);
+    }
+
+    /** Reader side: drops everything queued (prepareToPlay; the engine is cleared there anyway). */
+    void discardPending() noexcept { fifo.finishedRead (fifo.getNumReady()); }
+
+private:
+    struct Note
+    {
+        int key = 0, velocity = 0;  // velocity 0: note-off
+        juce::uint32 timeMs = 0;    // juce::Time::getMillisecondCounter() when queued
+    };
+
+    void write (const Note& note) noexcept;
+
+    juce::AbstractFifo fifo { kCapacity };
+    std::array<Note, (size_t) kCapacity> notes {};
+    std::bitset<128> held;             // writer side, under writerLock
+    juce::CriticalSection writerLock;  // never taken by the audio thread
+};
 
 /** Lock-free snapshot of the engine's telemetry for the editor (written on the audio thread). */
 struct TelemetrySnapshot
@@ -57,8 +126,13 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
 
-    /** Notes played on the editor's on-screen keyboard are merged into the MIDI stream here. */
-    juce::MidiKeyboardState keyboardState;
+    /** The editor's on-screen keyboard (the UI's noteOn / noteOff native functions): channel-1 notes for the next
+        processBlock, at its sample 0 after the host's events there. Message thread (never the audio thread); see
+        UiNoteQueue. queueUiNoteOn returns false if the queue was full; queueUiNoteOff returns false for a key the
+        keyboard does not hold. */
+    bool queueUiNoteOn (int key, int velocity)  { return uiNotes.noteOn (key, velocity); }
+    bool queueUiNoteOff (int key)               { return uiNotes.noteOff (key); }
+    bool isUiKeyDown (int key) const            { return uiNotes.isKeyDown (key); }
 
     const TelemetrySnapshot& getTelemetry() const noexcept { return telemetry; }
 
@@ -69,6 +143,7 @@ private:
     petrichor::PetrichorEngine engine;
     std::vector<std::atomic<float>*> rawParams;
     std::atomic<bool> resetPending { false };
+    UiNoteQueue uiNotes;
     TelemetrySnapshot telemetry;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PetrichorAudioProcessor)

@@ -101,7 +101,7 @@ The editor is defined in `Source/Plugin/PluginEditor.h/.cpp`; the JS bridge live
   - Never add a parameter path that bypasses the relays.
 - **Native functions:**
   - `noteOn(key 0–127, velocity 1–127)` and `noteOff(key)`, called via `__juce__invoke` / `__juce__complete`.
-  - Both feed `MidiKeyboardState` on channel 1, which is merged into the next block.
+  - Both write to the processor's lock-free `UiNoteQueue` (an SPSC `juce::AbstractFifo`; the last 128 slots are kept for note-offs). `processBlock` reads it at sample 0, after the host's sample-0 events, as channel-1 notes; it never writes the host's `MidiBuffer`, never waits on a lock and never allocates. `noteOff` releases only keys the keyboard pressed, and the editor releases its held keys when it closes.
 - **Event `"telemetry"`:**
   - Sent at about 30 Hz via `emitEventIfBrowserIsVisible`.
   - Fields: `windSpeed`, `windGust`, `gustFactor`, `rainRate`, `lambda`, `grainRate`, `meanDropMM`, `impactSpeed`, `activeVoices`, `strikeCount` (increments on every note-on), `lastStrikeDistance`, `lastStrikeKey`, `lastStrikeVelocity`, and `keyLevels` (88 floats, where index 0 is A0).
