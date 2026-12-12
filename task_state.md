@@ -563,10 +563,23 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - B14 started (Sonnet 5.5 medium; class code, normal, script: tooling first, engine speed only if a gate fails;
   routing: the last code-normal-script items finished at Sonnet in <= 2 rounds): --wasm-out, bench.mjs (16 voices
   >= 2x real time in node), render_note.mjs (B15's stimuli), Wasm vs native null <= -60 dB, the 7.5 s gate in `cpu`.
+- B14 round 1 (54a4412): the Wasm engine ran at 1.65x real time: no flush-to-zero in Wasm, decayed modes crawled
+  through subnormals (cost per second 0.2 -> 1.4 s). Wasm-only flush (|re|+|im| <= 1e-20) per render chunk; bench
+  16 voices 8.15x; nulls -110 to -125 dB; native cpu best of 5 6.02 s; singles + demos identical. Director review:
+  the flush ran once per chunk (AGENTS section 2: per tick, never per chunk; block-size invariance) -> round 2.
+- B14 round 2 (b340acb): the flush at the top of PianoVoice::controlTick; check_wasm.py adds Wasm blocks 37 and 1
+  vs 128 (limit -90 dB): -330.7 dB before and after (a flushed mode is under -400 dB; the move satisfies the rule).
+- B14: pass; merged (c610763). Director, merge onto c35ebb1 from clean builds: engine 0 warnings, 3045 / 0; `cpu`
+  on core 3 20 / 0, testPerformance best of 5 6.33 s (1.58x); 120 singles and 7 demos identical to main;
+  check_wasm 0 failures (nulls -109.6 to -129.6 dB, blocks 37 / 1 -330.7 dB); bench 16 voices 8.02x (gate 2x),
+  64 voices 1.97x; page 5.0 MB loads (errors none); render_note Piano II OK. Round 2 had committed 69 MB of demo
+  and note renders under renders/new/: the director squashed B14 onto main without them (tree = the verified merge
+  minus renders/) and git-ignored renders/. Web test build 13 (B14) published to the same link. Open: only node's
+  V8 measured (not Chrome / Firefox / Safari): to the manual checklist.
 
 ## Next action
-- B14 (Sonnet 5.5 medium, running): web tooling, Wasm speed, the native 7.5 s gate. Then B15 (A/B page), B16
+- B15 next: final stimuli with today's engine, check_abtest, the page to the user. Then B16
   (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
   soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); H1's click negative control away
   from 1.0 s (H2b); a manual checklist of what the container
-  cannot verify). Web test build republished after each verified merge (12: H1c; https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
+  cannot verify). Web test build republished after each verified merge (13: B14; https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
