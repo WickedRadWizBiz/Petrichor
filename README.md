@@ -1,6 +1,6 @@
 # Petrichor Piano
 
-Petrichor Piano is a modal piano played inside a storm. Each key is a string built from a bank of modal resonators: for Piano I, a real grand (the Salamander Grand Piano, a Yamaha C5) analysed partial by partial and resynthesised; for Piano II, a Rhodes-style tine. The storm is made of the same physics:
+Petrichor Piano is a modal piano played inside a storm. Each key is a string built from a bank of modal resonators: for Piano I, a real grand (the Salamander Grand Piano, a Yamaha C5) whose recordings are fitted with damped sinusoids (strings, soundboard body, hammer transients, release and pedal sounds) and resynthesised from those fits, with no recorded audio in the instrument; for Piano II, a Rhodes-style tine. The storm is made of the same physics:
 
 - **Thunder is the hammer strike, with a rumble that bends the low strings.** How hard you play sets how far away the lightning is. A fortissimo is one bright contact overhead; a pianissimo reaches the string muffled by the air, with the hammer's soft re-contacts. Below middle C the thunder's rumble then rolls through the note for a few seconds without adding any sound: during each swell the string's pitch sags a few cents and its tone darkens toward the rumble's spectrum, while its level stays put (within about 1 dB), fading out toward middle C with thunder's register (Rumble, Rumble Decay). There is no separate thunder sound: you hear it all through the string.
 - **Wind** either blows beside the piano (*overlay*: roar and whistling wires) or *fuses* into the notes, bending each note's pitch and timbre the way gusts bend a whistle's pitch, with each key moving at its own Strouhal tempo. The fused timbre moves the spectrum, not the level.
@@ -8,7 +8,7 @@ Petrichor Piano is a modal piano played inside a storm. Each key is a string bui
 
 It builds as a VST3, AU and Standalone instrument (JUCE 8) with an offline React UI. The sound comes from a JUCE-free C++17 engine, so you can test it and render audio from the command line without a host.
 
-- 64 voices, each with up to 96 partials and 2 modes per partial. Voices are stolen by kinetic energy.
+- 64 voices. A Piano II voice has up to 96 partials of two modes each (prompt and aftersound); a Piano I voice plays up to 320 fitted string modes, beside a shared body bank of 1024 poles and a pool of 1024 strike and release modes. Voices are stolen by kinetic energy.
 - Events are sample accurate, because the plug-in splits every block at MIDI timestamps. Modulation runs at a 32-sample control rate, counted from `prepare()`, so the output does not depend on the host's block sizes (see [Control rate and host blocks](#control-rate-and-host-blocks)).
 - After `prepare()`, the engine is real-time safe and deterministic: it allocates nothing, takes no locks, and uses fixed seeds.
 
@@ -20,7 +20,7 @@ Wind and Rain each have an **Overlay ↔ Fuse** slider. The blend is equal-power
 |---|---|---|
 | **Wind** | The wind is its own sound beside the piano: a roar that follows dynamic pressure ($\propto U^2$) and three wires whistling at $f = St\,U/D$ (`wind_air`). The notes are untouched. | The wind lives inside the notes: each note's pitch follows the local wind like an Aeolian tone ($f \propto U$), gusts tilt its brightness and sweep a resonance through its partials (`wind_pitch`, `wind_timbre`), at the note's own level. |
 | **Rain** | A texturiser-style layer beside the piano: Marshall-Palmer grains driven by the wind's gusts *and* by the piano: louder playing brings denser, louder drops whose tone leans toward the piano's (`rain_follow`). | A shimmer inside the piano sound: every drop kicks the pitch of the ringing partials in its impact band by a fraction of a cent to a few cents, relaxing in 40 ms; on puddles the kicks go sharp, like a bubble's rising chirp. Nothing is added: no hiss, no level. Silent when nothing is sounding. |
-| **Piano I ↔ II** | I: a real grand, resynthesised: the Salamander Yamaha C5's measured partials, decays, beats and hammer noise, with sympathetic string resonance | II: a Rhodes-style tine piano: harmonic partials with a round fundamental, a bell ping at the attack, pickup "bark" when struck hard, a soft tip and no crack |
+| **Piano I ↔ II** | I: a real grand, resynthesised: the Salamander Yamaha C5's strings, soundboard body and hammer transients as fitted modes, with its release, pedal and string-resonance sounds | II: a Rhodes-style tine piano: harmonic partials with a round fundamental, a bell ping at the attack, pickup "bark" when struck hard, a soft tip and no crack |
 | **Thunder** | (no slider: always fused) | The strike is the lightning: velocity is distance, and the crack and the air absorption happen in the hammer-string contact. Below middle C the rumble then modulates the string (Rumble, Rumble Decay): a pitch sag and a darkening during each swell, no sound of its own. |
 
 ---
@@ -40,9 +40,9 @@ Wind and Rain each have an **Overlay ↔ Fuse** slider. The blend is equal-power
  |   |  WindState { meanSpeed, speed, gust, gustFactor, intensity }                          |
  |   +--> RainTexture.beginBlock   R(t) -> Lambda -> flux -> Poisson drop events             |
  |   |        fused drops ------------------------> detune kicks on every ringing string     |
- |   +--> PianoVoice x 64      modal string: I = measured partials (PianoHybrid), II = tine  |
+ |   +--> PianoVoice x 64      modal string: I = fitted string modes (PianoModel), II = tine |
  |   |      force = (gamma felt pulse + crack) * re-contacts h(t), exp(-alpha f^2 x) per mode |
- |   |      I: + measured attack residual (hammer, action, soundboard noise)                 |
+ |   |      I: + PianoBody (shared): body bank G, strike modes K, release / pedal modes R    |
  |   |      fused wind: pitch (U_key/U)^depth, brightness tilt, band-pass weights (level-held)|
  |   |      fused rain: per-drop detune kicks on the partials in the drop's band              |
  |   |      rumble (< C4): pitch sag + darkening during the swells (level-held)              |
@@ -307,7 +307,7 @@ Thunder is not a separate sound. The lightning impulse is the hammer, and everyt
 - **Crack:** $n(t)$ is unit-variance white noise and $\tau$ runs from 10 ms at A0 to 4 ms at C8. $A = 0.2\,(1 - 0.9c) \cdot$ `crack_level` $\cdot\, v^{2.5} / \sqrt{\tau f_s/2}$, so harder strikes crack disproportionately more and the crack stays well under the felt pulse's low-frequency content. It is heard only through the string: in the tests all of a fortissimo A4 strike's energy with the crack at full lies within 0.5 % of the voice's own mode frequencies (≥ 95 % required; the windows cover under 10 % of the spectrum). The modes, not a harmonic grid, are the reference: real stiff-string partials leave the grid (A4's 13th sits at 13.66 $f_1$).
 - **Re-contacts (multipath):** the felt pulse returns from the near termination after one round trip, $t_\mathrm{rt} = \beta / f_1$, and re-contacts the hammer. They belong to the strike, so they follow `crack_level`: with depth $\mu = d \cdot 0.67 \cdot$ `crack_level`, $K = 1 + \mathrm{round}(4\mu)$ contacts are spaced by $(t_\mathrm{rt} + 2\ \mathrm{ms}\cdot\mu)\times U(0.6, 1.4)$ (the time-varying delay distribution, re-drawn every strike, capped at 20 ms), with gains falling by $0.4 + 0.25\mu$ per contact, normalised to unit sum, and each later contact darker (one-pole at $6 f_h/(1 + 0.9k)$). Later contacts fade fast, so a distant strike is a soft roll rather than a flam: the tests measure a 1.5 ms contact at $V$ = 127 and a 15.6 ms rolling contact at $V$ = 25 (6.4 ms without multipath).
 - **Crack drive:** the crack is kept in a force signal of its own, which drives each mode by its shape on the string (the strike-position comb and radiation of the synthetic spectrum), normalised against the mezzo-forte felt pulse as before. The felt pulse itself drives the modes to their measured levels (see Piano I below).
-- **Heard directly:** for I, the strike's measured attack residual (hammer, action and soundboard); for II, a synthetic soundboard knock, a decaying sinusoid at 70 to 160 Hz with τ from 35 to 17.5 ms and amplitude $0.3\,(1 - 0.6c)\,c \cdot$ `crack_level` $\cdot\, v$. Both start with the hammer's 0 to 1 ms jitter.
+- **Heard directly:** for I nothing extra: its hammer, action and soundboard transients are strike modes (class K) and body poles (class G) that this same force drives; for II, a synthetic soundboard knock, a decaying sinusoid at 70 to 160 Hz with τ from 35 to 17.5 ms and amplitude $0.3\,(1 - 0.6c)\,c \cdot$ `crack_level` $\cdot\, v$. It starts with the hammer's 0 to 1 ms jitter, like the strike itself.
 
 #### Atmospheric absorption
 
@@ -319,7 +319,7 @@ Absorption is applied **exactly, partial by partial**: every mode's drive is wei
 
 - **Code:** `atmos::absorptionGain()` in `PianoVoice::strike()`.
 - **Sound:** in the tests ($x_\mathrm{max}$ = 1500 m, `air_absorption` 0.4, `crack_level` 1), the spectral centroid of the first 43 ms of C4 falls from about 2.8 kHz at $V$ = 127 to 0.47 kHz at $V$ = 80 and 0.44 kHz at $V$ = 30.
-- **The residual:** Piano I's measured attack noise is darkened the same way in the time domain, by two one-poles at `atmos::absorptionCascadeCutoff()`, the cutoff of an $N$-pole cascade matched to the Gaussian, $f_c = 1\ \mathrm{kHz}\sqrt{N/(2\alpha_{1k}x)}$ with $N$ = 2.
+- **The body and the strike modes:** Piano I's class G and K modes (the body's poles, the hammer, action and key-bottom transients) and the release tables are weighted the same way, each by $e^{-\alpha(f)\,x\,a}$ at its own frequency (`PianoBody`: `absorbingDistance`), so a distant strike is as dark in the body as in the strings. `atmos::absorptionCascadeCutoff()`, the time-domain equivalent (the cutoff of an $N$-pole cascade matched to the Gaussian, $f_c = 1\ \mathrm{kHz}\sqrt{N/(2\alpha_{1k}x)}$), is kept and tested but no longer used by Piano I.
 
 #### Rumble: a modulation of the low strings
 
@@ -349,20 +349,66 @@ The fused storm is meant to be felt as character, never as level, so its depths 
 
 #### Piano I: a real grand, resynthesised
 
-Piano I is the Salamander Grand Piano V3 (a Yamaha C5 recorded by Alexander Holm, CC-BY 3.0): every third key (A0, C1, D♯1 … C8) at 16 velocity layers, 480 recordings. They are not played back. `Tools/hybrid/analyse_salamander.py` analyses each one into this engine's own modal model, and `PianoHybrid` rebuilds any key and velocity from the result. This is analysis and resynthesis (Serra and Smith's spectral modelling: deterministic partials plus a stochastic residual), with the soundboard folded into both, as in commuted synthesis:
+Piano I is the Salamander Grand Piano V3 (a Yamaha C5 recorded by Alexander Holm, CC-BY 3.0): every third key (A0, C1, D♯1 … C8; 30 anchors) at 16 velocity layers, 480 recordings, plus the SFZ's release, pedal and string-resonance recordings. **No recorded audio reaches the instrument.** The pipeline in `Tools/hybrid/resynth/` fits each recording with damped sinusoids, and the engine plays only those fitted poles and complex amplitudes. This is analysis and resynthesis in the sense of Serra and Smith's spectral modelling, with the soundboard and the room folded in, as in commuted synthesis:
 
 $$
-\lvert X_n(t)\rvert = \bigl\lvert\, a_1 e^{-s_1 t} + a_2 e^{-s_2 t} e^{\,i(2\pi \beta t + \phi)} \bigr\rvert
+x_{c}(t) = \mathrm{Re} \sum_i A_{c,i}\, e^{(-s_i + j\omega_i)(t - t_i)}, \qquad c \in \{L, R\}, \quad t \ge t_i
 $$
 
-- **Partials:** each partial $n$ is tracked (left and right analysed separately and their powers averaged, so the spaced microphones never comb-filter each other) and fitted, in the log domain over the frames well above the floor between partials, with the exact pair of complex resonators each partial has in `PianoVoice`: a prompt mode ($a_1$, $s_1$) and an aftersound mode ($a_2$, $s_2$) offset by the beat $\beta$ at phase $\phi$. 18,304 fits; median error 1.4 dB, 90th percentile 2.9 dB.
-- **What is stored:** per sampled key and partial (up to 96), the measured frequency ratio $f_n/f_1$, the decay rates, the aftersound level, beat and phase (string properties, pooled over the louder layers), and the prompt amplitude per velocity layer (smoothed across layers). Partials lost in the floor continue the spectrum's slope; extrapolation back to the strike is capped at +12 dB; the loader clamps everything to physical ranges.
-- **The residual:** each partial is heterodyned to DC, low-passed (4-pole Butterworth, bandwidth $\mathrm{clamp}(0.35 f_1, 6, 80)$ Hz), re-modulated and subtracted. What is left of the first 250 ms (hammer, action and soundboard noise: about −24 dB under C4's partials, and most of the sound at C8) is stored at 4 velocity layers, μ-law coded.
-- **In the voice:** `PianoHybrid::partials()` interpolates the sampled keys (amplitudes in dB, decays in log, ratios linearly) and the velocity layers. The fitted model (`PianoModel`) plays a layer exactly at its own velocity (the SFZ's layer velocities); between two it crossfades the two layers' whole models (strings, body and strike modes) with a weight per third-octave band. The weight comes from the band's coherent energies over the first 0.5 s, measured as the sound is heard: a Hann window on both channels, every mode in the band by its frequency, the cross terms between the two layers' modes included. That gives the band's Gram $G_{aa}, G_{bb}, G_{ab}$, and the crossfaded band's power $P(w) = (1-w)^2G_{aa} + w^2G_{bb} + 2w(1-w)G_{ab}$. For the position $a$ between the layers, the Grams of the windows from the two layers' onsets are interpolated at $t = a^2/((1-a)^2+a^2)$, and $w_b$ is the point at fraction $a$ of the length of the path $(10\log_{10}P(w),\ \kappa w)$, $\kappa$ = 0.5 dB × the layers' velocity distance. So each band's level moves in about equal steps with velocity, and where it barely changes, or dips through a cancellation between the layers, the weight still moves at least evenly. The sound starts at the pivot $(1-t)\,o_a + t\,o_b$ between the layers' onsets, and the later layer is held until its own onset. The Grams (30 keys × 15 layer pairs × 2 windows × 27 bands) are computed offline by `Tools/hybrid/resynth/xfade.py` and stored in the model blob's XFAD section (146 kB). Below the softest layer it follows the SFZ's velocity gain ($1 + 0.73((v/127)^2-1)$). A key between the sampled ones is the nearest one resampled by $r = 2^{d/12}$ about the sound's onset, its strike modes with it (but those on a body pole's frequency), its body not. Last, `Tools/hybrid/resynth/level_cal.py` calibrates every layer centre to its recording's level: per anchor and layer it measures the model as the velocity check does (first 0.5 s, mid, two 100 Hz high-passes, recording units) and scales that layer's amplitudes in the strings, the strike modes and the body's stored layers by recorded/measured, until each layer is within 0.05 dB, for the anchors whose worst layer is off by more than 0.4 dB (A3, C5, F♯6, F♯7, C8; up to 3 dB at layer 1 of F♯7 and C8; the others' 0.05–0.4 dB residuals are left, because the gate measures a note's level over its whole length and calibrating them to the first 0.5 s would spread its per-layer offsets) and not past the velocity check's peak rule (F♯7's top layers stay 0.4 dB under their recorded level), then `xfade.py` and `blob.py write` follow. The data is normalised to unit energy at $V$ = 80 per key and set level with the synthetic spectra by the mezzo-forte impulse 0.63. Each mode's drive is its measured amplitude divided by the spectrum the felt pulse delivers there, $\mathrm{drive} = a\, e^{-\alpha x}/(v\,\lvert F(f)\rvert)$, so the modes ring at the recorded levels while the storm still acts on them; the aftersound's measured phase is an imaginary drive. `hammer_hardness` and the una corda re-voice the recording by the ratio of the felt spectra at the actual and the default hardness. `unison` scales the measured beats (1.2 ct = as recorded); `sustain` divides the measured decay rates.
-- **The attack:** the residual of the nearest sampled key is re-pitched to the key played ($f_1/f_{1,\mathrm{sample}}$, also converting the sample rate), crossfaded at equal power between the two nearest velocity layers, darkened by distance, and added to the voice.
-- **Regenerating:** `python3 Tools/hybrid/analyse_salamander.py <Salamander>/Samples Source/DSP/Data/piano_hybrid.bin` (numpy, scipy and ffmpeg; a few minutes on 4 cores). The 1.5 MB blob is embedded at build time by `Tools/BinToCpp.cpp`, so the engine stays plain C++.
+Every term is a mode of the engine's modal bank, so the hammer's force (hardness, re-contacts, distance) and the storm act on all of it. The model has four classes, read from the blob by `PianoModel` (`Source/DSP/PianoModel.*`) and played by `PianoVoice` and `PianoBody`:
 
-Against the recordings (C2, C4, A4, weather off), the resynthesised Piano I matches the attack's ⅓-octave spectrum to 2.8–4.8 dB (the old analytic piano: 7–16 dB) and the first 12 partials' envelopes to 3.6–8 dB (7–10 dB). The tests check C4's partials 2 and 3 against the recording to 2.5 dB (measured: 0.2 and 0.6 dB off) and its double decay: 20 dB/s, then 1.8 dB/s.
+| Class | What it is | In the blob | Where it plays |
+|-------|------------|-------------|----------------|
+| **S** strings | the partials of the struck strings: frequency, decay and a complex amplitude per layer and channel; each partial has 1 to 6 components, which are its unison beats and double decay | STRG: 6,456 modes over 30 anchors (65 to 320 per key) | the voice's own modes (`PianoVoice`, up to `kMaxModes` = 320) |
+| **G** body | soundboard, case and room poles, plus the undamped treble strings: one set of 1024 poles shared by every key (27 third-octave bands), with amplitudes per key, layer (stored at layers 4, 8, 12, 16) and channel | GLOB | one engine-level bank (`PianoBody`): a strike adds its amplitudes to the poles' states, so the cost is paid once, not per voice |
+| **K** strike | what S and G cannot explain in the first 300 ms: hammer, felt, action and key-bottom transients, each mode with its own start delay (0.25 ms steps) and amplitudes at all 16 layers | STRK: 2,624 modes | the transient pool (`PianoBody::kPoolSlots` = 1024) |
+| **R** release | a key's release noise, the release string resonance, the pedal's sound and the damper rates (see below) | RELS, HARM, PEDL | the pool and the bank |
+
+- **Analysis** (`Tools/hybrid/build_model.py`, stages in order; the full run is hours on 4 cores):
+  - *strings* (`resynth/strings.py`): partial frequencies from long-window spectra (guided by the inharmonicity law below A4, peak-picked above), each partial extracted by band selection, ESPRIT poles on the stacked tracks of the layers and channels in an early and a late segment, variable-projection refinement with relative-error weights, bounds measured on the recording itself (a T60 cap, an amplitude bound, the room's hum lines), pruning to at most 320 modes per key.
+  - *body* (`resynth/body.py`): the residual (recording minus strings) is pooled over all 30 anchors in sub-bands and fitted with ESPRIT, at most 1024 poles; the treble keys' undamped strings are seeded in; per-key amplitudes follow by weighted least squares per layer, channel and band, and a real gain per layer and band is fitted on the gate's own third-octave errors.
+  - *strike* (`resynth/strike.py`): ESPRIT modes of what is left (recording minus S and G) in sub-bands from 30 Hz to 16 kHz, with their delays, weighted in the gate's third-octave bands.
+  - *release* (`release.py`, `harm.py`, `pedal.py`): see the next two sections.
+  - *level* (`level_cal.py`): below.
+  - *crossfade and blob* (`xfade.py`, `blob.py write`): below.
+- **The blob:** `Source/DSP/Data/piano_model.bin`, 3,173,565 bytes (3.03 MiB, under the 4 MB budget), embedded at build time by `Tools/BinToCpp.cpp` so the engine stays plain C++. Its sections (the format is documented in `Tools/hybrid/resynth/blob.py`): HEAD, KEYS, STRG 891 kB, GLOB 993 kB, STRK 362 kB, RELS 153 kB, PEDL 14 kB, HARM 611 kB, XFAD 146 kB, META (the credit). It holds parameters only, never a time series: `Tools/hybrid/audit_blob.py` fails on one, and on any release table above 2 % of its recording's size as 16-bit stereo.
+- **In the voice:** at the default settings a voice reproduces the fitted model exactly: at the strike each mode's state is set to its fitted amplitude. What this strike does differently from the recorded one (hammer hardness, the re-contacts, the una corda pedal) arrives as the difference force through the mode's complex drive, so the free response is $A\,F_\mathrm{cur}(z)/F_\mathrm{meas}(z)$ and every mode's drive is weighted by $e^{-\alpha(f_n)x}$ for the strike's distance. The recording's own tuning (× `tuning`/440 Hz) and key balance are kept, with one global output gain.
+- **Velocity:** the model plays a layer exactly at its own velocity (the SFZ's layer velocities: 14, 30, 36, 40, 45, 48, 54, 60, 68, 76, 84, 92, 100, 108, 116, 124); between two it crossfades the two layers' whole models (strings, body and strike modes) with a weight per third-octave band. The weight comes from the band's coherent energies over the first 0.5 s, measured as the sound is heard: a Hann window on both channels, every mode in the band by its frequency, the cross terms between the two layers' modes included. That gives the band's Gram $G_{aa}, G_{bb}, G_{ab}$, and the crossfaded band's power $P(w) = (1-w)^2G_{aa} + w^2G_{bb} + 2w(1-w)G_{ab}$. For the position $a$ between the layers, the Grams of the windows from the two layers' onsets are interpolated at $t = a^2/((1-a)^2+a^2)$, and $w_b$ is the point at fraction $a$ of the length of the path $(10\log_{10}P(w),\ \kappa w)$, $\kappa$ = 0.5 dB × the layers' velocity distance. So each band's level moves in about equal steps with velocity, and where it barely changes, or dips through a cancellation between the layers, the weight still moves at least evenly. The sound starts at the pivot $(1-t)\,o_a + t\,o_b$ between the layers' onsets, and the later layer is held until its own onset. The Grams (30 keys × 15 layer pairs × 2 windows × 27 bands) are computed offline by `Tools/hybrid/resynth/xfade.py` and stored in the XFAD section. Below the softest layer it follows the SFZ's velocity gain ($1 + 0.73((v/127)^2-1)$).
+- **Unsampled keys:** a key between the sampled ones is the nearest one resampled by $r = 2^{d/12}$ about the sound's onset (frequency and decay × $r$), its strike modes with it (but those on a body pole's frequency), its body not (the soundboard does not change pitch with the key).
+- **Level:** `Tools/hybrid/resynth/level_cal.py` calibrates every layer centre to its recording's level: per anchor and layer it measures the model as the velocity check does (first 0.5 s, mid, two 100 Hz high-passes, recording units) and scales that layer's amplitudes in the strings, the strike modes and the body's stored layers by recorded/measured, until each layer is within 0.05 dB. It does this for the anchors whose worst layer is off by more than 0.4 dB (A3, C5, F♯6, F♯7, C8; up to 3 dB at layer 1 of F♯7 and C8; the others' 0.05–0.4 dB residuals are left, because the gate measures a note's level over its whole length and calibrating them to the first 0.5 s would spread its per-layer offsets), and not past the velocity check's peak rule (F♯7's top layers stay 0.4 dB under their recorded level).
+- **Controls:** `hammer_hardness` and the una corda re-voice the recording by the ratio of the felt spectra at the actual and the default hardness. `unison` scales the fitted beats (1.2 ct = as recorded: the components within 3 % of a partial's strongest move about its centre); `sustain` divides the fitted decay rates.
+- **Regenerating:** the blob is built from a model directory, and the repository's copy needs none of this. With the Salamander V3 samples, numpy, scipy and ffmpeg:
+
+  ```sh
+  M=build-analysis/model                      # build_model.py --out build-analysis writes $M
+  for s in strings body strike joint; do python3 Tools/hybrid/build_model.py --stage $s --samples <Salamander>/Samples; done
+  python3 Tools/hybrid/resynth/release.py --model-dir $M --samples <Salamander>/Samples
+  python3 Tools/hybrid/resynth/pedal.py   --model-dir $M --samples <Salamander>/Samples
+  python3 Tools/hybrid/resynth/harm.py    --model-dir $M --samples <Salamander>/Samples
+  python3 Tools/hybrid/resynth/level_cal.py --model-dir $M --out build-analysis/model_lc --samples <Salamander>/Samples
+  python3 Tools/hybrid/resynth/xfade.py   --model-dir build-analysis/model_lc
+  python3 Tools/hybrid/resynth/blob.py write  --model-dir build-analysis/model_lc --out Source/DSP/Data/piano_model.bin
+  python3 Tools/hybrid/resynth/blob.py verify --model-dir build-analysis/model_lc --blob Source/DSP/Data/piano_model.bin
+  python3 Tools/hybrid/audit_blob.py
+  ```
+
+  (`Tools/hybrid/analyse_salamander.py` is no longer an analysis: it holds the helpers the others share, such as the layer ranges and the note names.) Fix the analysis and regenerate rather than editing values in the engine.
+
+**The checks that guard it** (each needs the Salamander samples, numpy, scipy and soundfile, and a built `PetrichorRender`; the numbers are the current ones):
+
+| Check | Script | What it requires | Now |
+|-------|--------|------------------|-----|
+| The gate | `compare_to_recordings.py <Samples> build-engine/PetrichorRender` | 8 keys × layers 4, 8, 12, 16: third-octave distance to the recording (attack, early, late) ≤ 2 dB, the first 12 partials' envelopes ≤ 1.5 dB, the velocity curve's spread | attack 1.71 dB, early 1.90 dB, partials 0.57 dB, spread 0.2 dB (the late window, 5.89 dB, is dominated by the recordings' room noise, which D1 scores against) |
+| D1 decay | `check_decay.py --engine` | held notes at 0.5, 1, 2 and 3 s against the recordings, scored against each take's room floor | 1845 of 1895 cells pass (see Known limits) |
+| V1 velocity | `check_velocity.py --model-dir DIR` | every layer's level at its recording's, no drop between layers beyond the recordings' own, the peak rule | passes at every anchor |
+| Band scan | `scan_band_regression.py <Samples> --baseline OLD/PetrichorRender` | no third-octave band worse than the baseline's | 0 of 16,386 bands worse |
+| Release R1–R3 | `compare_release.py` | release noise, pedal and the whole release against the recordings, with the gate's metric | R1 2.75 dB, R2 2.93 dB, R3 2.87 dB (worst 4.36 dB); limits 3.0 and 4.5 |
+| Off-anchor keys, late crossfade | `compare_offkeys.py`, `check_crossfade_late.py` | transposed keys and the crossfade against the recordings | pass |
+| Model and engine agree | `null_test.py` | the engine renders what the Python model renders | pass |
+| Loudness | `PetrichorRender --calibrate 0 1`, `check_calibration.py` | mean −32 ± 0.5 dB; each of the 30 anchors at V = 80 within 0.5 dB of the recordings | mean −31.9 dB, worst anchor 0.14 dB |
+| The blob | `blob.py verify`, `audit_blob.py` | every section equals the model directory it was built from; no time series; tables ≤ 2 % of their recordings | exact (0.005 dB, 0.003°); audit passes |
+
+The instrument never plays a recording, and whether a listener can still tell it from the recordings is a listening question: `Tools/abtest/build_abtest.py` builds a blind A/B page (a recording against a render, two-alternative forced choice, with control trials), and its verdict belongs to a person (see [docs/manual-checklist.md](docs/manual-checklist.md)).
 
 #### I ↔ II: grand to tine
 
@@ -378,10 +424,10 @@ Against the recordings (C2, C4, A4, weather off), the resynthesised Piano I matc
 
 #### Sympathetic resonance (I)
 
-After the "virtual resonance modelling" of digital pianos: undamped strings ring along with whatever is played. `SympatheticResonance` is a bank of 24 tuned feedback combs (A1 to G♯3, whose harmonics cover everything above), each with a one-pole loss filter at 2.6 kHz, fed by the dry piano bus. With the pedal down the strings ring for about 3.5 s. With it up only the undamped strings are free, and Piano I's measured body bank already holds them, so the combs are silent for I (the morph brings back a faint 0.5 s bloom, $0.25c$ of the pedal-down level). Level `resonance` × $(1-c)$: a tine piano has no free strings. When `tuning` moves, each comb's delay glides per sample to its new length (the tuning itself glides, see below), so a retune bends the free strings instead of clicking.
+After the "virtual resonance modelling" of digital pianos: undamped strings ring along with whatever is played. `SympatheticResonance` is a bank of 24 tuned feedback combs (A1 to G♯3, whose harmonics cover everything above), each with a one-pole loss filter at 2.6 kHz, fed by the dry piano bus. With the pedal down the strings ring for about 3.5 s. With it up only the undamped strings are free, and Piano I's fitted body bank already holds them, so the combs are silent for I (the morph brings back a faint 0.5 s bloom, $0.25c$ of the pedal-down level). Level `resonance` × $(1-c)$: a tine piano has no free strings. When `tuning` moves, each comb's delay glides per sample to its new length (the tuning itself glides, see below), so a retune bends the free strings instead of clicking.
 
 
-The spec treats the hammer strike as an ideal impulse $\delta(t)$ that triggers the weather. Petrichor renders an actual piano for that impulse to strike. The analytic string below is the fallback for Piano I (used only if the measured data cannot be loaded) and the base the tine morphs from.
+The spec treats the hammer strike as an ideal impulse $\delta(t)$ that triggers the weather. Petrichor renders an actual piano for that impulse to strike. The analytic string below is the fallback for Piano I (used only if the model cannot be loaded) and the base the tine morphs from.
 
 #### Stiff string
 
@@ -431,8 +477,8 @@ $$
 The felt hammer is modelled as a smooth, causal force pulse whose spectrum has no nulls. With $v = V/127$, `PianoVoice::strike()` computes:
 
 - **Hammer speed:** $u_h = 0.35 \cdot 17^{v}$, from 0.35 to 6 m/s.
-- **Spectral corner:** $f_h = 650\ \mathrm{Hz} \cdot 2^{0.6(k-60)/12} \cdot 2^{1.6(h - 0.5)} \cdot (u_h / 2.08)^{0.6}$, where $h$ is `hammer_hardness`, reduced by 0.25 under the soft pedal.
-- **Order:** $\kappa = 2.6 - v$.
+- **Spectral corner:** $f_h = 580\ \mathrm{Hz} \cdot 2^{0.6(k-60)/12} \cdot 2^{1.6(h - 0.5)} \cdot (u_h / 2.08)^{0.6}$, where $h$ is `hammer_hardness`, reduced by 0.25 under the soft pedal.
+- **Order:** $\kappa = 2.6 - 0.9v$ (2.4 at II).
 - **Pulse area:** $v$, scaled by 0.75 under the soft pedal.
 
 A harder strike compresses the felt for less time, so it sounds brighter. The pulse feeds every mode directly (`tickModesDriven()`).
@@ -493,7 +539,7 @@ When a key's damper lands, the Salamander's sampler plays a second set of record
 
 | Spec | Implementation |
 |------|----------------|
-| Hammer = lightning impulse $\delta(t)$ | The hammer *is* the lightning: a gamma felt pulse plus the crack $A e^{-t/\tau} n(t)$, convolved with soft re-contacts, drives the string; only the strike's own noise (measured for I) is heard directly |
+| Hammer = lightning impulse $\delta(t)$ | The hammer *is* the lightning: a gamma felt pulse plus the crack $A e^{-t/\tau} n(t)$, convolved with soft re-contacts, drives the string; only II's soundboard knock is heard directly (I's hammer and action transients are modes the same force drives) |
 | Transient through a distance-dependent low-pass | Exact $e^{-\alpha(f_n) x}$ weighting of every partial's excitation |
 | Multi-tap delay or convolution $h(t)$; decay and wet mix vs. velocity | In the contact: up to 5 soft re-contacts for distant strikes; then, below middle C, the rumble's modulation of the string (pitch sag and darkening during its swells, level held) for `rumble_decay` × (0.5 + 0.5d) s |
 | fBm spatial gust field | Temporal −5/3 noise (fBm with H = 1/3), with independent realisations per voice and per tap instead of a spatial field |
@@ -520,7 +566,7 @@ All MIDI channels are treated alike. MIDI is handled in `PluginProcessor::handle
 | Note-off, or note-on with velocity 0 | `noteOff()` | Lowers the damper (Piano I: the sampler's release fade) and plays Piano I's release noise and release string resonance for the key. With the sustain pedal down all of them wait for the pedal's release. Keys from F♯6 (MIDI 90) up have no damper, but their release noise plays. |
 | Repeated note-on of a sounding key | `noteOn()` | Re-strikes the same voice, adding to its motion. |
 | **CC64** sustain (≥ 64 = down) | `setSustainPedal()` | Dampers stay up; on release, every voice whose key is no longer held is damped, and every such key struck since its last release plays its release noise (also when its voice has gone). Piano I plays the pedal's own sound on each edge (pedalD / pedalU). |
-| **CC67** soft pedal (≥ 64 = down) | `setSoftPedal()` | Una corda, for notes struck while it is down: hardness −0.25, impulse ×0.75, and (I) 1.5 × the measured aftersound and 0.8 × the attack noise. |
+| **CC67** soft pedal (≥ 64 = down) | `setSoftPedal()` | Una corda, for notes struck while it is down: hardness −0.25, impulse ×0.75, and (I) 1.5 × the fitted string components that are not a partial's strongest (the aftersound). |
 | **CC120** All Sound Off | `fadeSoundOff()` | The piano (voices, Piano I's body, the sympathetic strings) fades out over 3 ms (a raised cosine, per sample), then every voice, the body and the combs are cleared and both pedals released: silent within 5 ms, no click. The weather (wind and rain) is not a note and keeps sounding. A note-on during the fade ends it at once. `allSoundOff()` is the same without the fade (used by `reset()`). |
 | **CC123** All Notes Off | `allNotesOff()` | Releases both pedals, drops queued notes and damps every voice. Undamped treble strings still ring out. |
 | **CC121** Reset All Controllers | `setSustainPedal(false)`, `setSoftPedal(false)` | Releases the pedals. Keys still held keep sounding. |
@@ -575,7 +621,7 @@ All 27 parameters are defined in `Source/Plugin/Parameters.h`, which is the sing
 | Linux (Debian/Ubuntu) | `pkg-config` and the JUCE development packages listed below |
 | Windows | Visual Studio 2022 (MSVC) and the **WebView2 SDK**, i.e. the NuGet package `Microsoft.Web.WebView2` (see below) |
 | macOS | Xcode or the Xcode Command Line Tools. AU is built only on macOS. |
-| Regenerating Piano I's data (optional) | Python 3 with numpy and scipy, ffmpeg, and the Salamander Grand Piano V3 samples. The generated blob is in the repository, so a normal build does not need any of this. |
+| Regenerating Piano I's data (optional) | Python 3 with numpy, scipy and soundfile, ffmpeg, and the Salamander Grand Piano V3 samples (see "Piano I" above). The generated blob is in the repository, so a normal build does not need any of this. |
 
 To install the Linux packages:
 
@@ -612,6 +658,7 @@ mkdir -p renders
 ./build-engine/PetrichorRender renders               # writes 7 demo WAVs (24-bit, 48 kHz, stereo)
 ./build-engine/PetrichorRender --calibrate           # per-key loudness table
 python3 Tools/hybrid/compare_release.py              # Piano I's release noise, pedal and whole release (R1-R3) vs the recordings
+python3 Tools/check_docs.py                          # the docs: no stale terms, params.js = Parameters.h, the credit, the parameter table
 python3 Tools/hybrid/check_decay.py --engine         # Piano I's held notes vs the recordings at 0.5 / 1 / 2 / 3 s, scored against each take's room floor (D1)
 python3 Tools/hybrid/check_crossfade_late.py --renderer build-engine/PetrichorRender   # the velocity crossfade does not swell later (0.5-3 s)
 python3 Tools/hybrid/scan_band_regression.py <Samples> --baseline OLD/PetrichorRender --renderer build-engine/PetrichorRender   # no band worse vs the recordings
@@ -631,7 +678,7 @@ python3 Tools/hybrid/scan_band_regression.py <Samples> --baseline OLD/PetrichorR
 
 `--calibrate [c] [step]` strikes every `step`-th key (default 3, the sampled keys; 1 for all) at piano character c (default 0) from A0 to C8 at V = 80, with all weather off. It prints the RMS level of the first 0.5 s, after a 100 Hz high-pass, and the mean over the keys it struck. Use it after any change that affects level: keep Piano I's mean over all 88 keys (`--calibrate 0 1`) at −32 ± 0.5 dB and run `Tools/hybrid/check_calibration.py` (Piano I's key balance is the recordings', not flat); Piano II's curve is trimmed by ear.
 
-The test suite (`Tests/EngineTests.cpp`, with the host tests in `Tests/HostTests.cpp`) has no framework dependency. `PetrichorTests <name>` runs only the tests whose name contains `<name>` (case-insensitive; `host` runs the host tests). It runs 66 checks in 17 tests:
+The test suite (`Tests/EngineTests.cpp`, with the host tests in `Tests/HostTests.cpp`) has no framework dependency. `PetrichorTests <name>` runs only the tests whose name contains `<name>` (case-insensitive; `host` runs the host tests). It prints its own totals and must end with `0 failures` (3045 checks when this was written):
 
 - the Marshall-Palmer $\Lambda$ and the flux-weighted sampling,
 - $v_T$ and the vector sum,
@@ -641,7 +688,7 @@ The test suite (`Tests/EngineTests.cpp`, with the host tests in `Tests/HostTests
 - A4 pitch and C2's measured, stretched partials,
 - the velocity → distance → brightness chain,
 - thunder's strike never sags the pitch by itself; below middle C its rumble sags it (at most 20 D × 1.2 cents, back to the plain note after the swells), darkens the upper partials against the lower, adds nothing under the note's first partial, holds the level (1 dB at mix 0.5, 2 dB at mix 1), stays finite at the extremes and changes nothing from middle C up (bit-identical renders),
-- Piano I against the recording: partial levels, the double decay, the strike's noise between the partials,
+- Piano I against the recording: partial levels, the double decay, the strike modes' noise between the partials, the model blob (every section present and in budget),
 - Piano I's velocity continuity at the default unison and stereo width (keys 21, 33, 60, 96, 104 and 105, every velocity, 0.5 s): each velocity step's level within max(1 dB, the step the two layer centres force + 0.5 dB) and each third-octave band's within max(1.5 dB, its forced step + 0.5 dB); a step down only where the layer centres themselves fall, and by no more than that fall + 0.1 dB; the SFZ's velocity gain below the softest layer (1 dB); at each layer's own velocity the layer's model, to 0.1 dB and a null,
 - a treble LFO faster than the bass,
 - gust-coupled rain density and brightness,
@@ -760,9 +807,9 @@ Petrichor/
 │   │   ├── StormWind.h         storm-wide gusts U(t) = U (1 + I G)
 │   │   ├── WindAir.h           audible wind: roar and Aeolian wire whistles
 │   │   ├── PianoVoice.*        modal voice: hammer, lightning crack, wind and rain coupling
-│   │   ├── PianoBody.*         Piano I's body: the shared global bank (G) and the strike-mode pool (K)
-│   │   ├── PianoHybrid.*       Piano I's measured partials and attack residuals (parsed from the blob)
-│   │   ├── Data/piano_hybrid.bin  the Salamander Grand analysed (embedded at build time)
+│   │   ├── PianoBody.*         Piano I's shared modes: the body bank (G), the strike and release pool (K, R), the damper's share
+│   │   ├── PianoModel.*        Piano I's fitted model (strings, body, strike, release, pedal, crossfade), parsed from the blob
+│   │   ├── Data/piano_model.bin  the model's parameters, no audio (embedded at build time)
 │   │   ├── SympatheticResonance.h  free strings ringing along (I)
 │   │   ├── RainTexture.*       wind-coupled Marshall-Palmer granular rain
 │   │   └── PetrichorEngine.*   voices and stealing, control rate, mixing, telemetry
@@ -775,18 +822,35 @@ Petrichor/
 ├── Tests/EngineTests.cpp     physics and behaviour tests
 ├── Tests/HostTests.cpp       host tests: block sizes, parameter jumps
 ├── Tests/PluginTests.cpp     plug-in tests (processor and editor; PETRICHOR_PLUGIN_TESTS); fixtures in Tests/fixtures/
-└── Tools/
-    ├── RenderDemo.cpp        PetrichorRender: demo renders and loudness calibration
-    ├── WavWriter.h           24-bit stereo WAV writer
-    ├── host/                 check_h2.sh (plug-in host checks, PASS / FAIL per item), run_pluginval.sh
-    ├── BinToCpp.cpp          build-time helper: embeds the data blob as C++
-    └── hybrid/analyse_salamander.py  the analysis that turns the recordings into Piano I
-```
-
+├── Tools/
+│   ├── RenderDemo.cpp        PetrichorRender: demo renders, notes and events, loudness calibration
+│   ├── WavWriter.h           24-bit stereo WAV writer
+│   ├── BinToCpp.cpp          build-time helper: embeds the data blob as C++
+│   ├── check_docs.py         the documentation checks (stale terms, params.js = Parameters.h, credit)
+│   ├── host/                 check_h2.sh (plug-in host checks, PASS / FAIL per item), run_pluginval.sh
+│   ├── web/                  the Wasm build, its AudioWorklet shell and its node checks
+│   ├── abtest/               the blind A/B page (recordings against renders)
+│   └── hybrid/               Piano I's checks against the recordings (gate, D1, V1, R1–R3, calibration, audit)
+│       └── resynth/          the analysis that fits the recordings into the model blob (blob.py is the format)
+├── docs/manual-checklist.md  what a person checks before a release
+├── plans/, research/, task_state.md   design plans, research notes and the build log (history, not reference)
 Build directories (`build/`, `build-*/`) and `node_modules/` are git-ignored.
+
+---
+
+## Known limits
+
+Measured, not guessed (the sources are the checks in "Piano I" above):
+
+- **D1 decay:** 1845 of 1895 cells pass. The largest known miss is F♯7's soft layers, which decay about 4 dB too slowly early on: layer 2 at 0.5 s reads +1.96 dB. Before the per-layer level calibration that layer started about 2.5 dB too quiet and read +1.30 dB at 0.5 s, so the level was hiding a decay-shape error.
+- **Mono width:** the velocity-continuity test runs at the default stereo width (0.7, the recorded width, which is the sound a player hears). At width 0 (mono) four band steps miss by 0.03 to 0.23 dB: C4 at 397 Hz, C7 at 50 Hz and G♯7 at 31 and 39 Hz.
+- **Late window:** the gate's late-decay distance (5.89 dB) is dominated by the recordings' own room noise; the decay is judged by D1 against each take's room floor instead.
+- **Same strike, same sound:** like the sampler it is fitted to, a given key and velocity sounds the same on every strike (the hammer's 0 to 1 ms jitter aside). Keys between the 30 sampled ones are the nearest sampled key transposed by up to a semitone, as the sampler's zones are.
+- **Web build:** the WebAssembly engine's speed and nulls are measured in node's V8 only (16 voices about 8× real time, 64 voices about 2×), not in Chrome, Firefox or Safari.
+- **Not run here:** the build container is Linux x86-64. AU and `auval`, the Windows build, arm64, real DAWs, HiDPI, real-time scheduling under load and the blind listening test are not verified; [docs/manual-checklist.md](docs/manual-checklist.md) lists what to check and how.
 
 ---
 
 ## Credits
 
-Piano I is derived from the **Salamander Grand Piano V3** by **Alexander Holm** (Yamaha C5; retuned SFZ by Markus Fiedler, reconstructed by kinwie), licensed under the [Creative Commons Attribution 3.0 Unported licence](https://creativecommons.org/licenses/by/3.0/). `Source/DSP/Data/piano_hybrid.bin` is an adaptation of it: the recordings are not included, only the parameters of a modal model fitted to them and short attack residuals derived from them (see `Tools/hybrid/analyse_salamander.py`).
+Piano I is derived from the **Salamander Grand Piano V3** by **Alexander Holm** (Yamaha C5; retuned SFZ by Markus Fiedler, reconstructed by kinwie), licensed under the [Creative Commons Attribution 3.0 Unported licence](https://creativecommons.org/licenses/by/3.0/). `Source/DSP/Data/piano_model.bin` is an adaptation of it: the recordings are not included, and neither is any audio derived from them, only the parameters (poles and complex amplitudes) of a modal model fitted to them (see `Tools/hybrid/resynth/`). The blob's META section carries the credit.
