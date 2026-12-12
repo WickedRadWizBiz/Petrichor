@@ -478,7 +478,33 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   48e83d9: 0 warnings; 3015 checks, 0 failures; 146 renders and the 7 demos bit-identical; calibrate identical; K1
   0.67 / 0.93; CPU within noise; weather off: 0 subnormals, idle and exact zeros at 14.8 s; CC120 last sample 3.00 ms.
 
+- B13 round 2 (Sonnet 5.5 medium, baa13f3): pass; merged (03fb462, trial merge onto H1a + H1b). level_cal.py scales
+  S, K and G per (anchor, layer) to the recorded level, only at anchors whose worst layer is > 0.4 dB (A3, C5, F#6,
+  F#7, C8; all 30 raised the spread to 0.253 and broke the strict test at key 33); F#7's top layers stay ~0.44 dB under
+  (peak cap); gains in plans/b13_level_cal_gains.json. Director, clean build of the merge: 0 warnings; blob verify
+  exact; 3033 checks, 0 failures; scan PASS (0 of 16,386 bands worse); gate as base (1.71 / 1.90 / 5.89 / 0.57 /
+  0.2); V1 PASS at every anchor (the carried F#7 / C8 layer-1 item is closed); check_calibration PASS (max 0.14 dB,
+  mean -0.009 dB); null, late check, offkeys PASS; R1 / R2 / R3 2.75 / 2.93 / 2.87 (as base); Piano II identical;
+  demos deterministic; K1 0.68 / 0.94; audit PASS; calibrate 0 moves keys 57 / 72 / 90 / 102 / 108 by -0.6 / +0.6 /
+  -0.4 / +0.4 / +0.2 dB; CPU within noise. D1 1839 -> 1845 (+7, -1): the one loss is F#7 layer 2 at 0.5 s, +1.30 ->
+  +1.96 dB. Director accepts it: before the calibration that layer started ~2.5 dB too quiet and was still +1.3 dB at
+  0.5 s, so its early decay is ~4 dB too slow; the level was masking a decay-shape error. Carried to B16 (F#7 soft
+  layers' early decay).
+
+- H2a round 1 (Sonnet 5.5 medium, 57d7844): PETRICHOR_PLUGIN_TESTS + Tests/PluginTests.cpp (state / hygiene / midi),
+  Tools/host/check_h2.sh and run_pluginval.sh; state v1 (stateVersion, pluginVersion; v0 fixture saved from the old
+  code; header length checked first; each id set explicitly: missing / NaN / text -> default, out of range ->
+  clamped); reset() -> engine.reset(); latency 0; tail max(66, 58 x Sustain) + Rumble Decay (measured 59.5 / 64 / 115
+  / 170 s at Sustain <=0.5 / 1 / 2 / 3; the old 30 s was too short); editor uiNoteOn / uiNoteOff. Builder: 166
+  plug-in checks, 0 failures; pluginval strictness 10 SUCCESS. Director review: reset() can be called off the audio
+  thread (the AU wrapper's Reset takes no lock), so round 2 defers it to the next processBlock through an atomic flag.
+- H2a round 2 (20cea32): reset() only raises the flag; processBlock clears before MIDI; prepareToPlay clears the flag;
+  a thread test (1000 resets against 1000 blocks: finite, 0 allocations). Builder: 168 checks, 0 failures; pluginval
+  10 SUCCESS. Director verification running (merge onto main, clean plug-in build).
+
 ## Next action
-- B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
-  (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
-  carried: V1 at F#7 / C8 layer 1, -2.55 / -3.08 dB). Web test build republished after each verified merge (10: H1a, https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
+- H2a: director verification, then merge. H1c (CPU spikes, Opus 5.5 high). H2b (automation through the relays,
+  editor lifecycle under Xvfb, pluginval 10 kept green). B14 (CPU, Wasm, release-block spikes), B15 (A/B page), B16
+  (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
+  soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); a manual checklist of what the container
+  cannot verify). Web test build republished after each verified merge (11: B13; https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
