@@ -123,6 +123,8 @@ public:
         double position = 0.0;             // t: the sound starts at (1 - t) onset (part 0) + t onset (part 1)
     };
     Crossfade crossfade (int a, float velocity) const noexcept;
+    /** H1e: crossfade (a, velocity).count, without its weights (the set-up schedule's estimate). */
+    int crossfadeCount (int a, float velocity) const noexcept { return layerBlend (velocity).count == 1 || ! inRange (a) ? 1 : 2; }
     /** t = a^2 / ((1 - a)^2 + a^2): where the sound starts between the two parts' onsets at the position a between
         their centres, the dominant part's onset (model.py xf_pivot_t). */
     static double crossfadePosition (double a) noexcept

@@ -120,8 +120,10 @@ BlockPattern randomPattern (uint32_t seed, int count = 64)
     parameter event at or before it, each block split at its MIDI events (in their order). `events` sorted by sample.
     Returns the first sample of the block where each Params event took effect (in event order). */
 std::vector<int64_t> renderHost (PetrichorEngine& e, const BlockPattern& pattern, const std::vector<HostEvent>& events,
-                                 const EngineParams& initial, size_t total, std::vector<float>& left, std::vector<float>& right)
+                                 const EngineParams& initial, size_t total, std::vector<float>& left, std::vector<float>& right,
+                                 int64_t patternFrom = 0)
 {
+    // (Before patternFrom, blocks of 512 that do not cross it: a long lead-in shared by every pattern.)
     left.assign (total, 0.0f);
     right.assign (total, 0.0f);
     std::vector<int64_t> applied;
@@ -130,7 +132,8 @@ std::vector<int64_t> renderHost (PetrichorEngine& e, const BlockPattern& pattern
     int64_t pos = 0;
     while (pos < (int64_t) total)
     {
-        const int64_t blockEnd = std::min<int64_t> ((int64_t) total, pos + pattern[blockIndex++ % pattern.size()]);
+        const int64_t blockEnd = pos < patternFrom ? std::min<int64_t> (patternFrom, pos + 512)
+                                                   : std::min<int64_t> ((int64_t) total, pos + pattern[blockIndex++ % pattern.size()]);
 
         // The host reads its parameters once per block.
         for (; nextParams < events.size(); ++nextParams)
@@ -265,6 +268,196 @@ void runBlockSizes()
             std::printf ("  %6.0f Hz, %s: worst %.1f dB |%s\n", fs, character > 0.0f ? "II" : "I ", worst, line.c_str());
         }
     }
+}
+
+//==============================================================================
+// H1e: the scenes where Piano I's pool of strike, release and damper modes is full and something acts on it between
+// two control ticks (the second opinion's two blockers): (a) two notes released before their hammer contacts land
+// (each contact then moves its share of the bank into the pool at once, on its sample); (b) every voice busy, then 3
+// or 8 notes stealing voices and released at once (each released as its voice's fade ends, inside the engine's tick,
+// the third release on streamed); (c) a release table's exact end. Blocks 1, 7, 31, 33, 512, 513, 4096 and a random
+// pattern against 32 (after a lead-in of 512-sample blocks), -90 dB.
+struct PoolScene
+{
+    std::string name;
+    std::vector<HostEvent> events;
+    int64_t patternFrom = 0;   // the lead-in (blocks of 512) ends here
+    size_t total = 0;
+};
+
+std::vector<PoolScene> poolScenes (double fs)
+{
+    std::vector<PoolScene> scenes;
+    auto on  = [] (std::vector<HostEvent>& ev, int64_t at, int key, int vel) { HostEvent e; e.sample = at; e.kind = HostEvent::NoteOn; e.key = key; e.velocity = vel; ev.push_back (e); };
+    auto off = [] (std::vector<HostEvent>& ev, int64_t at, int key)          { HostEvent e; e.sample = at; e.kind = HostEvent::NoteOff; e.key = key; ev.push_back (e); };
+    const int64_t after = (int64_t) std::llround (0.6 * fs);   // past the contacts, the fades and the release tables' ends
+    for (int gap : { 0, 13 })
+    {
+        PoolScene s;
+        s.name = "(a) keys 21+22 V90, off after " + std::to_string (gap);
+        const int64_t t0 = 4801;
+        on (s.events, t0, 21, 90);
+        on (s.events, t0, 22, 90);
+        off (s.events, t0 + gap, 21);
+        off (s.events, t0 + gap, 22);
+        s.total = (size_t) (t0 + gap + after);
+        scenes.push_back (s);
+    }
+    // 64 held voices (keys 45-108, one per 1024 samples), then the event at an odd sample inside a tick.
+    std::vector<HostEvent> held;
+    for (int i = 0; i < 64; ++i)
+        on (held, 1024 * i, 45 + i, 70 + (i * 37) % 50);
+    const int64_t t1 = 64 * 1024 + 4096 + 5;
+    for (int n : { 3, 8 })
+    {
+        PoolScene s;
+        s.name = "(b) 64 held, " + std::to_string (n) + " steals released at once";
+        s.events = held;
+        for (int k = 0; k < n; ++k)
+        {
+            on (s.events, t1, 21 + k, 90);
+            off (s.events, t1, 21 + k);
+        }
+        s.patternFrom = (t1 - 2048) / 512 * 512;
+        s.total = (size_t) (t1 + after);
+        scenes.push_back (s);
+    }
+    {
+        PoolScene s;
+        s.name = "(c) 64 held, key 21's tables end";
+        s.events = held;
+        on (s.events, t1, 21, 90);
+        off (s.events, t1 + 300, 21);   // after its contacts: an exact release, its tables end on their samples
+        s.patternFrom = (t1 - 2048) / 512 * 512;
+        s.total = (size_t) (t1 + 300 + after);
+        scenes.push_back (s);
+    }
+    return scenes;
+}
+
+void runPoolScenes()
+{
+    std::printf ("Host block sizes, Piano I's pool full (null against the 32-sample render, both channels)\n");
+    std::vector<BlockPattern> patterns { { 1 }, { 7 }, { 31 }, { 33 }, { 512 }, { 513 }, { 4096 }, randomPattern (0x9001u) };
+    const char* names[] = { "1", "7", "31", "33", "512", "513", "4096", "random" };
+    for (double fs : { 44100.0, 192000.0 })
+        for (const auto& scene : poolScenes (fs))
+        {
+            EngineParams p;   // defaults: weather on
+            std::vector<float> refL, refR;
+            int poolAtEnd = 0;
+            {
+                PetrichorEngine e;
+                e.setParams (p);
+                e.prepare (fs, 32);
+                renderHost (e, { 32 }, scene.events, p, scene.total, refL, refR, scene.patternFrom);
+                poolAtEnd = e.getBody().getActiveStrikeModes();
+            }
+            (void) poolAtEnd;
+            double worst = -400.0;
+            std::string line;
+            for (size_t k = 0; k < patterns.size(); ++k)
+            {
+                PetrichorEngine e;
+                e.setParams (p);
+                e.prepare (fs, *std::max_element (patterns[k].begin(), patterns[k].end()));
+                std::vector<float> l, r;
+                renderHost (e, patterns[k], scene.events, p, scene.total, l, r, scene.patternFrom);
+                const double nl = nullDb (l, refL), nr = nullDb (r, refR);
+                worst = std::max ({ worst, nl, nr });
+                char buf[64];
+                std::snprintf (buf, sizeof buf, " %s:%.0f", names[k], std::max (nl, nr));
+                line += buf;
+                HCHECK (nl <= -90.0 && nr <= -90.0, "fs %.0f, %s, blocks %s: null L %.1f dB, R %.1f dB (<= -90)", fs,
+                        scene.name.c_str(), names[k], nl, nr);
+            }
+            std::printf ("  %6.0f Hz, %-42s worst %.1f dB |%s\n", fs, scene.name.c_str(), worst, line.c_str());
+        }
+}
+
+//==============================================================================
+// H1e: a stolen voice's next note, struck ahead on a stand-in (PetrichorEngine::strikeEarly), is committed while the
+// stereo width glides (the stand-in is retuned to the live width on its start tick), bit for bit the note a strike on
+// its start tick plays. The direct strike is forced by a hammer-hardness change that is undone before the start tick
+// (the stand-in, struck with it, is then thrown away and the note struck at its start, as usual).
+void runStandIns()
+{
+    std::printf ("Stand-ins for stolen voices (a width glide during the fade)\n");
+    constexpr double fs = 44100.0;
+    const int64_t t = 64 * 1024 + 4096;             // a block start: the parameters change with the stealing note
+    auto render = [&] (bool forceDirect, std::vector<int>& work)
+    {
+        PetrichorEngine e;
+        EngineParams p;
+        e.setParams (p);
+        e.prepare (fs, 32);
+        std::vector<float> l (32), r (32), out;
+        int64_t pos = 0;
+        for (int i = 0; i < 64; ++i)
+        {
+            e.noteOn (45 + i, 70 + (i * 37) % 50);
+            for (int k = 0; k < 32; ++k, pos += 32)
+                e.process (l.data(), r.data(), 32);
+        }
+        while (pos < t)
+        {
+            e.process (l.data(), r.data(), 32);
+            pos += 32;
+        }
+        EngineParams q = p;
+        q.stereoWidth = 0.2f;
+        if (forceDirect)
+            q.hammerHardness = 0.9f;
+        e.setParams (q);
+        e.noteOn (30, 90);                           // steals a voice: its note waits for the 4 ms fade
+        for (int k = 0; k < 64; ++k, pos += 32)
+        {
+            if (k == 2)
+            {
+                q.hammerHardness = p.hammerHardness;  // (undone long before the fade ends)
+                e.setParams (q);
+            }
+            e.resetSetupPeak();
+            e.process (l.data(), r.data(), 32);
+            work.push_back (e.getSetupPeak());
+            out.insert (out.end(), l.begin(), l.end());
+            out.insert (out.end(), r.begin(), r.end());
+        }
+        return out;
+    };
+    std::vector<int> wa, wb;
+    const auto a = render (false, wa), b = render (true, wb);
+    double diff = 0.0;
+    for (size_t i = 0; i < a.size(); ++i)
+        diff = std::max (diff, (double) std::abs (a[i] - b[i]));
+    const int lateA = *std::max_element (wa.begin() + 2, wa.end()), lateB = *std::max_element (wb.begin() + 2, wb.end());
+    std::printf ("  committed stand-in vs struck at its start: max diff %.3g; set-up after the event's ticks: %d vs %d units\n",
+                 diff, lateA, lateB);
+    HCHECK (diff == 0.0, "the committed stand-in plays the note bit for bit (max diff %.3g)", diff);
+    HCHECK (lateA < PetrichorEngine::kWorkVoiceStrike && lateB >= PetrichorEngine::kWorkVoiceStrike,
+            "the stand-in is committed while the width glides (%d units on its start tick; %d when struck there)", lateA, lateB);
+
+    // The schedule's estimate of a strike's body contacts (PianoVoice::bodyStrikeShape(), without striking): the same
+    // anchor and parts as the strike, and at least its taps (its 20 ms span can only drop some).
+    PianoVoice v;
+    v.prepare (fs, 7u);
+    int checked = 0, wrong = 0;
+    for (float crack : { 0.0f, 0.3f, 1.0f })
+        for (int key = 21; key <= 108; key += 2)
+            for (int vel = 1; vel <= 127; vel += 3)
+            {
+                StrikeSettings s;
+                s.crackLevel = crack;
+                s.multipath = 0.67f * crack;
+                const auto shape = PianoVoice::bodyStrikeShape (key, (float) vel / 127.0f, s);
+                v.strike (key, (float) vel / 127.0f, s);
+                const auto& b = v.getBodyStrike();
+                ++checked;
+                if (! b.valid || shape.anchor != b.anchor || shape.parts != b.parts || b.taps > shape.taps)
+                    ++wrong;
+            }
+    std::printf ("  body-strike shape estimate: %d strikes, %d differ from the strike's\n", checked, wrong);
+    HCHECK (wrong == 0, "bodyStrikeShape() gives each strike's anchor and parts and at least its taps (%d of %d differ)", wrong, checked);
 }
 
 //==============================================================================
@@ -1279,7 +1472,10 @@ void runPrepareReset()
 //==============================================================================
 // Item 5: CPU spikes. 64 sustained voices (struck one per 1024 samples, the pedal down), then one event inside one
 // host block: (a) the pedal up, releasing all 64 (64 x the release noise and two resonance tables, 64 dampers on the
-// body bank); (b) 16 notes, each stealing a voice; (c) CC123. Each host block is timed with the event call inside it.
+// body bank); (b) 16 notes, each stealing a voice, at V100, V80 and V40 (H1e: a crossfade's two parts and the
+// hammer's re-contacts give a strike up to 2 x 8 contacts); (c) CC123. `PetrichorTests cpu` also prints, for
+// information only, the steals past the budget's design: 16 and 32 at V20 with crack 1 (2 parts x 3 taps each), 32 at
+// V100 (more than the 24 stand-ins). Each host block is timed with the event call inside it.
 // Each scene runs 5 times and keeps, per block, the least of the 5 identical runs (best of 5). Wall-clock time on a
 // shared machine is noisy, so the default run gates on the engine's own deterministic count of set-up work (the
 // busiest control tick's, PetrichorEngine::getSetupPeak(), the same in every run) and prints the timing (median,
@@ -1295,8 +1491,16 @@ struct SpikeScene
     bool deterministic = true;  // the same set-up peak in every run
 };
 
-SpikeScene runSpikeScene (char scene, int block, int runs)
+struct SpikeEvent
 {
+    char scene = 'a';
+    int steals = 16, velocity = 100;
+    float crack = EngineParams{}.crackLevel;
+};
+
+SpikeScene runSpikeScene (const SpikeEvent& ev, int block, int runs)
+{
+    const char scene = ev.scene;
     constexpr double fs = 44100.0;
     const int64_t eventAt = (int64_t) (2.0 * fs) / block * block;
     const int64_t from = eventAt - (int64_t) (0.5 * fs) / block * block;
@@ -1306,7 +1510,9 @@ SpikeScene runSpikeScene (char scene, int block, int runs)
     for (int run = 0; run < runs; ++run)
     {
         auto e = std::make_unique<PetrichorEngine>();
-        e->setParams (EngineParams{});
+        EngineParams params;
+        params.crackLevel = ev.crack;
+        e->setParams (params);
         e->prepare (fs, block);
         e->setSustainPedal (true);
         std::vector<float> l ((size_t) block), rr ((size_t) block);
@@ -1336,8 +1542,8 @@ SpikeScene runSpikeScene (char scene, int block, int runs)
                 if (scene == 'a')
                     e->setSustainPedal (false);
                 else if (scene == 'b')
-                    for (int k = 0; k < 16; ++k)
-                        e->noteOn (90 + k, 100);
+                    for (int k = 0; k < ev.steals; ++k)
+                        e->noteOn (90 + k, ev.velocity);   // (keys 90-121: none of them sounding)
                 else
                     e->allNotesOff();
             }
@@ -1369,28 +1575,45 @@ void runCpuSpikes()
     const int runs = 5;
     std::printf ("Host CPU spikes (44.1 kHz, 64 sustained voices, then one event; best of 5; %s)\n",
                  gStrictTiming ? "strict: max <= 3 x median" : "set-up work gated, timing for information");
-    const char* names[] = { "(a) pedal up, 64 releases", "(b) 16 notes stealing 16 voices", "(c) CC123, all notes off" };
-    for (int s = 0; s < 3; ++s)
+    struct Named { const char* name; SpikeEvent ev; bool gated; };
+    const Named scenes[] = {
+        { "(a) pedal up, 64 releases",          { 'a' },                true },
+        { "(b) 16 notes V100 stealing",          { 'b', 16, 100 },      true },
+        { "(b) 16 notes V80 stealing",           { 'b', 16, 80 },       true },
+        { "(b) 16 notes V40 stealing",           { 'b', 16, 40 },       true },
+        { "(c) CC123, all notes off",            { 'c' },               true },
+        { "(info) 16 notes V20 crack 1",         { 'b', 16, 20, 1.0f }, false },
+        { "(info) 32 notes V20 crack 1",         { 'b', 32, 20, 1.0f }, false },
+        { "(info) 32 notes V100",                { 'b', 32, 100 },      false },
+    };
+    for (const auto& s : scenes)
+    {
+        if (! s.gated && ! gStrictTiming)
+            continue;                        // (information: `PetrichorTests cpu` only)
         for (const int block : { 256, 32 })
         {
-            const SpikeScene r = runSpikeScene ((char) ('a' + s), block, runs);
+            const SpikeScene r = runSpikeScene (s.ev, block, runs);
             std::printf ("  %-32s block %3d: median %7.1f us, p99 %7.1f us, max %7.1f us at block %+d (x%.2f); set-up peak %d units\n",
-                         names[s], block, r.medianUs, r.p99Us, r.maxUs, r.maxBlock, r.maxUs / r.medianUs, r.setupPeak);
+                         s.name, block, r.medianUs, r.p99Us, r.maxUs, r.maxBlock, r.maxUs / r.medianUs, r.setupPeak);
             HCHECK (r.deterministic, "the set-up work is the same in every run");
+            if (! s.gated)
+                continue;
             HCHECK (r.setupPeak <= PetrichorEngine::kSetupBudget,
-                    "%s, block %d: the busiest tick's set-up work %d <= %d units", names[s], block, r.setupPeak,
+                    "%s, block %d: the busiest tick's set-up work %d <= %d units", s.name, block, r.setupPeak,
                     PetrichorEngine::kSetupBudget);
             if (gStrictTiming)
-                HCHECK (r.maxUs <= 3.0 * r.medianUs, "%s, block %d: max %.1f us <= 3 x median %.1f us", names[s], block,
+                HCHECK (r.maxUs <= 3.0 * r.medianUs, "%s, block %d: max %.1f us <= 3 x median %.1f us", s.name, block,
                         r.maxUs, r.medianUs);
         }
+    }
 }
 
 } // namespace
 
 void setStrictTiming (bool strict) { gStrictTiming = strict; }
 void testHostCpuSpikes() { runCpuSpikes(); }
-void testHostBlockSizes() { runBlockSizes(); }
+void testHostStandIns() { runStandIns(); }
+void testHostBlockSizes() { runBlockSizes(); runPoolScenes(); }
 void testHostParamJumps() { runParamJumps(); }
 void testHostDenormals() { runDenormals(); }
 void testHostMidi() { runMidi(); }

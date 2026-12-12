@@ -599,6 +599,24 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
     poleCorrection = false;
 }
 
+PianoVoice::BodyStrikeShape PianoVoice::bodyStrikeShape (int midiKey, float velocity01, const StrikeSettings& s) noexcept
+{
+    // strike()'s own steps: the velocity (strike()), the multipath taps (buildForce()), the crossfade (strikeModel()).
+    BodyStrikeShape shape;
+    const auto& pm = PianoModel::instance();
+    const float c = clampf (s.character, 0.0f, 1.0f);
+    if (! (pm.isValid() && c < 1.0f))
+        return shape;
+    const float v = std::max (clampf (velocity01, 0.0f, 1.0f), 1.0f / 127.0f);
+    const float d = clampf ((127.0f - v * 127.0f) / 126.0f, 0.0f, 1.0f);
+    const float depth = clampf (s.multipath, 0.0f, 1.0f) * d;
+    int semitones = 0;
+    shape.anchor = pm.nearestAnchor (midiKey, semitones);
+    shape.parts = std::clamp (pm.crossfadeCount (shape.anchor, std::round (v * 127.0f * 1000.0f) / 1000.0f), 1, 2);
+    shape.taps = std::clamp (1 + (int) std::lround (4.0f * depth), 1, BodyStrike::kMaxTaps);
+    return shape;
+}
+
 //==============================================================================
 // Piano I from PianoModel (and the I <-> II morph below c = 1).
 void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const HammerSetup& h, const StrikeSettings& s,

@@ -175,6 +175,17 @@ public:
         Its sample 0 is the voice's next rendered sample. */
     const BodyStrike& getBodyStrike() const noexcept { return bodyStrike; }
 
+    /** H1e: what a strike of `midiKey` at `velocity01` with `s` will hand the body, known before striking: its anchor,
+        the crossfade's parts and the most re-contact taps it can have (1 + round (4 multipath d), at most
+        BodyStrike::kMaxTaps; the 20 ms span can only drop some). parts 0: it hands the body nothing (Piano II, or no
+        model). */
+    struct BodyStrikeShape
+    {
+        int anchor = -1, parts = 0, taps = 0;
+        int contacts() const noexcept { return parts * taps; }
+    };
+    static BodyStrikeShape bodyStrikeShape (int midiKey, float velocity01, const StrikeSettings& s) noexcept;
+
     // Exposed for tests / visualisation.
     static float inharmonicity (int midiKey) noexcept;
     static float stretchCents (int midiKey) noexcept;

@@ -158,6 +158,12 @@ private:
         int earlyKey = -1;
         float earlyVelocity = 0.0f;
         StrikeSettings earlySettings;
+        bool earlyFailed = false;      // H1e: the body had no room after all: struck when it starts, never again ahead
+        // H1e: the pending note's body-strike shape (PianoVoice::bodyStrikeShape(): its crossfade costs as much as a
+        // contact), worked out once per pending note and again only when the crack or the character moves.
+        PianoVoice::BodyStrikeShape shape;
+        float shapeMultipath = 0.0f, shapeCharacter = 0.0f;
+        bool shapeKnown = false;
     };
 
     /** Piano I's release noise per key, armed at each strike with its level at the strike (the SFZ plays a key's
@@ -208,6 +214,7 @@ private:
     std::array<PianoVoice*, kSpareVoices> spares {};
     int spareCount = 0;
     void strikeEarly (const StrikeSettings& s) noexcept;
+    static const PianoVoice::BodyStrikeShape& pendingShape (VoiceSlot& slot, const StrikeSettings& s) noexcept;
     void commitEarly (VoiceSlot& slot) noexcept;
     void dropEarly (VoiceSlot& slot) noexcept;
     static bool sameSettings (const StrikeSettings& a, const StrikeSettings& b) noexcept;

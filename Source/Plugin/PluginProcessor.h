@@ -30,7 +30,9 @@ public:
     bool isKeyDown (int key) const;
 
     /** Reader side (the audio thread, or prepareToPlay while no block runs): calls fn (key, velocity) for each queued
-        note in order (velocity 0: note-off), skipping stale note-ons. No lock, no allocation. */
+        note in order (velocity 0: note-off), skipping stale note-ons. A key whose note-on was skipped (or discarded)
+        has its next note-off skipped too: the keyboard's note never reached the engine, so its note-off must not
+        release a host note on the same key. No lock, no allocation. */
     template <typename Function>
     void read (Function&& fn) noexcept
     {
@@ -45,8 +47,22 @@ public:
             for (int i = start; i < start + size; ++i)
             {
                 const auto& n = notes[(size_t) i];
-                if (n.velocity == 0 || now - n.timeMs <= kStaleMilliseconds)
+                const auto k = (size_t) n.key;
+                if (n.velocity == 0)
+                {
+                    if (! dropped.test (k))
+                        fn (n.key, 0);
+                    dropped.reset (k);
+                }
+                else if (now - n.timeMs <= kStaleMilliseconds)
+                {
+                    dropped.reset (k);
                     fn (n.key, n.velocity);
+                }
+                else
+                {
+                    dropped.set (k);
+                }
             }
         };
         deliver (start1, size1);
@@ -54,8 +70,30 @@ public:
         fifo.finishedRead (size1 + size2);
     }
 
-    /** Reader side: drops everything queued (prepareToPlay; the engine is cleared there anyway). */
-    void discardPending() noexcept { fifo.finishedRead (fifo.getNumReady()); }
+    /** Reader side: drops everything queued (prepareToPlay; the engine is cleared there anyway). A note-on dropped here
+        has its later note-off skipped, as a stale one's. */
+    void discardPending() noexcept
+    {
+        const int ready = fifo.getNumReady();
+        if (ready <= 0)
+            return;
+        int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+        fifo.prepareToRead (ready, start1, size1, start2, size2);
+        auto drop = [this] (int start, int size)
+        {
+            for (int i = start; i < start + size; ++i)
+            {
+                const auto& n = notes[(size_t) i];
+                if (n.velocity == 0)
+                    dropped.reset ((size_t) n.key);
+                else
+                    dropped.set ((size_t) n.key);
+            }
+        };
+        drop (start1, size1);
+        drop (start2, size2);
+        fifo.finishedRead (size1 + size2);
+    }
 
 private:
     struct Note
@@ -69,6 +107,7 @@ private:
     juce::AbstractFifo fifo { kCapacity };
     std::array<Note, (size_t) kCapacity> notes {};
     std::bitset<128> held;             // writer side, under writerLock
+    std::bitset<128> dropped;          // reader side only: the key's last note-on was dropped (its note-off is skipped)
     juce::CriticalSection writerLock;  // never taken by the audio thread
 };
 

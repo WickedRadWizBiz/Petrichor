@@ -156,6 +156,10 @@ public:
     }
     void commitStrike (int handle) noexcept;
     void cancelStrike (int handle) noexcept;
+    /** H1e: whether prepareStrike() has room now for a strike of anchor `anchor` with `parts` x `taps` contacts (a
+        free handle, the contacts' slots, the arena's room for its strike modes at most): the engine asks before it
+        strikes a stand-in, so that no strike is computed for nothing. */
+    bool canPrepare (int anchor, int parts, int taps) const noexcept;
     static constexpr int kNothingPrepared = -2;
     static constexpr int kMaxPrepared = 24, kMaxPreparedContacts = 48, kPreparedStaging = 8192;
 
@@ -305,7 +309,13 @@ private:
         others are left as they are). */
     void advanceShareFast (int o, int64_t at, int count) noexcept;
     void renderGlobal (int from, int to) noexcept;
-    void renderPool (int n) noexcept;
+    /** Samples [from, to) of the pool in a chunk of n (kStart counts from the chunk's start; at to == n the starts move
+        on to the next chunk). */
+    void renderPool (int from, int to, int n) noexcept;
+    /** H1e: whether the class G events due by absolute sample `at` (inside a chunk) act on the pool: a contact that
+        lands after its key's damper (dampAt()) or an exact table's end (endTable()). The pool is then rendered up to
+        `at` first, so that they act on its state there, wherever the host's blocks split the tick. */
+    bool eventsTouchPool (int64_t at) const noexcept;
     /** Adds contact e to the bank's states (and to its owner's share), which are those of absolute sample `at`. */
     void inject (const Pending& e, int64_t at) noexcept;
     /** strike()'s steps: the strike as played (false: nothing to play), the owner's share, a contact's offset from
@@ -346,13 +356,22 @@ private:
     std::vector<float> bandGains;              // rank1 scratch
     std::vector<float> logScratch, phaseScratch;   // contactValues(): each pole's log amplitude and phase, L and R
     std::vector<std::uint8_t> okScratch;
+    // H1e: contactValues()'s bodyLogAmplitudes() for the last kAmpCache (anchor, part velocity) pairs (the values
+    // are a function of the pair alone: the taps of a part, and the keys of an anchor at one velocity, share them).
+    // Entry e holds its poles' values at e x 2 x numPoles (log, phase) and e x numPoles (ok); round-robin, from
+    // prepare() on.
+    static constexpr int kAmpCache = 4;
+    int ampAnchor[kAmpCache] { -1, -1, -1, -1 };
+    float ampVelocity[kAmpCache] {};
+    int ampNext = 0;
     std::vector<Pending> pending;
     int pendingCount = 0;
 
     // Class K pool (structure of arrays; slots [0, poolCount) are in use).
     int poolCount = 0;
     std::vector<float> kZr, kZi, kCr, kCi, kLr, kLi, kRr, kRi, kInjLr, kInjLi, kInjRr, kInjRi;
-    std::vector<int> kStart;                   // samples from the next chunk to the first sample; -1 once started
+    std::vector<int> kStart;                   // samples from the chunk's start to the first sample; -1 once started
+    int poolAt = 0;                            // H1e: inside a chunk, the samples of it the pool has rendered (0 between chunks)
     std::vector<unsigned char> kTag;           // kTagPedalDown: the pedal-down sound's mode (damped by liftPedal());
                                                // kTagRelease + s: a mode of release slot s (faded by endTable())
     static constexpr unsigned char kTagPedalDown = 1, kTagRelease = 2;
