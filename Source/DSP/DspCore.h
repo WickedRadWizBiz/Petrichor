@@ -11,6 +11,8 @@
 #if defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
  #include <xmmintrin.h>
  #define PETRICHOR_HAS_SSE 1
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+ #define PETRICHOR_HAS_FPCR 1
 #endif
 
 namespace petrichor
@@ -28,7 +30,8 @@ inline float midiToHz (float note, float a4 = 440.0f) noexcept
     return a4 * std::exp2 ((note - 69.0f) / 12.0f);
 }
 
-/** Flushes denormals to zero for the lifetime of the object (x86 only; a no-op elsewhere). */
+/** Flushes denormals to zero for the lifetime of the object: FTZ | DAZ on SSE, FPCR.FZ (bit 24) on arm64 with GCC or
+    Clang (compile-checked only: nothing in the build container runs arm64); a no-op elsewhere. */
 class DenormalGuard
 {
 public:
@@ -37,17 +40,26 @@ public:
        #if PETRICHOR_HAS_SSE
         saved = _mm_getcsr();
         _mm_setcsr (saved | 0x8040); // FTZ | DAZ
+       #elif PETRICHOR_HAS_FPCR
+        unsigned long long fpcr = 0;
+        __asm__ __volatile__ ("mrs %0, fpcr" : "=r" (fpcr));
+        saved = fpcr;
+        __asm__ __volatile__ ("msr fpcr, %0" : : "r" (fpcr | (1ull << 24))); // FZ: flush subnormal results to zero
        #endif
     }
     ~DenormalGuard() noexcept
     {
        #if PETRICHOR_HAS_SSE
         _mm_setcsr (saved);
+       #elif PETRICHOR_HAS_FPCR
+        __asm__ __volatile__ ("msr fpcr, %0" : : "r" (saved));
        #endif
     }
 private:
    #if PETRICHOR_HAS_SSE
     unsigned int saved = 0;
+   #elif PETRICHOR_HAS_FPCR
+    unsigned long long saved = 0;
    #endif
 };
 

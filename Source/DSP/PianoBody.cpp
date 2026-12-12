@@ -243,7 +243,7 @@ void PianoBody::strike (const BodyStrike& in) noexcept
             // strike's pivot (the sound's first instant, onsetSeconds).
             const double r = tr != 1.0 && ! pm.strikeFollowsBody (a, i) ? tr : 1.0;
             const double f = (double) pm.strikeFreq (a, i) * r;
-            if (! (f < 0.49 * fs))
+            if (! (f < 0.45 * fs))
                 continue;
             const std::complex<float> ampL = pm.strikeAmplitudeAt (a, i, blend, 0);
             const std::complex<float> ampR = pm.strikeAmplitudeAt (a, i, blend, 1);

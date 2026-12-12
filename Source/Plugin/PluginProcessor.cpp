@@ -43,7 +43,7 @@ void PetrichorAudioProcessor::handleMidi (const juce::MidiMessage& m) noexcept
     else if (m.isSoftPedalOff())
         engine.setSoftPedal (false);
     else if (m.isAllSoundOff())
-        engine.allSoundOff();
+        engine.fadeSoundOff(); // CC120: a 3 ms fade of the piano, then silence (the weather is not a note)
     else if (m.isAllNotesOff())
         engine.allNotesOff();
     else if (m.isResetAllControllers())

@@ -117,6 +117,9 @@ void PianoVoice::prepare (double sampleRate, uint32_t seed)
     forceLength = forcePos = 0;
     stepAt = -1;
     active = damping = stealing = modelStrike = false;
+    released = false;
+    uncorrected = 0;
+    thunder.on = false;
     thump = Thump{};
     currentRatio = currentBend = currentGlide = 1.0f;
     std::fill (std::begin (detune), std::end (detune), 0.0f);
@@ -519,7 +522,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     const double tune = (double) s.a4Hz / 440.0;                   // the recorded tuning, re-referenced to a4
     const double f1 = (double) pm.f1 (a);
     const float decayScale = std::max (s.decayScale, 0.05f);
-    const float fLimit = 0.49f * fs;
+    const float fLimit = 0.45f * fs;   // no mode above 0.45 fs (Nyquist guard: keys 0-20 and 109-127 transpose upward)
 
     // Velocity (B20): the model's crossfade at the MIDI velocity - one part (a layer centre, below layer 1 or
     // above layer 16), or the two neighbouring layers, each whole at its centre's velocity and its own onset,

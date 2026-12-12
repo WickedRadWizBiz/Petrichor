@@ -37,6 +37,7 @@ public:
         pedalAmount = 0.0f;
         setTuning (440.0f, 0);
         inputHp.setCutoff (60.0f, fs);
+        inputHp.reset();
     }
 
     /** Retunes the strings to A4 = a4Hz. Each delay glides there linearly over rampSamples (the engine passes its
@@ -131,6 +132,7 @@ public:
             std::fill (s.line.begin(), s.line.end(), 0.0f);
             s.loss.reset();
         }
+        inputHp.reset();   // its state would otherwise feed the cleared lines for a while
     }
 
 private:

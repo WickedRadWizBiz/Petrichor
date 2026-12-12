@@ -7,6 +7,9 @@ namespace hosttests
 {
 void testHostBlockSizes();
 void testHostParamJumps();
+void testHostDenormals();
+void testHostMidi();
+void testHostPrepareReset();
 
 int checks();
 int failures();

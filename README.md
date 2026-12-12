@@ -514,9 +514,10 @@ All MIDI channels are treated alike. MIDI is handled in `PluginProcessor::handle
 | Repeated note-on of a sounding key | `noteOn()` | Re-strikes the same voice, adding to its motion. |
 | **CC64** sustain (≥ 64 = down) | `setSustainPedal()` | Dampers stay up; on release, every voice whose key is no longer held is damped, and every such key struck since its last release plays its release noise (also when its voice has gone). Piano I plays the pedal's own sound on each edge (pedalD / pedalU). |
 | **CC67** soft pedal (≥ 64 = down) | `setSoftPedal()` | Una corda, for notes struck while it is down: hardness −0.25, impulse ×0.75, and (I) 1.5 × the measured aftersound and 0.8 × the attack noise. |
-| **CC120** All Sound Off | `allSoundOff()` | Instant silence: silences every voice, clears the sympathetic strings and releases both pedals. |
+| **CC120** All Sound Off | `fadeSoundOff()` | The piano (voices, Piano I's body, the sympathetic strings) fades out over 3 ms (a raised cosine, per sample), then every voice, the body and the combs are cleared and both pedals released: silent within 5 ms, no click. The weather (wind and rain) is not a note and keeps sounding. A note-on during the fade ends it at once. `allSoundOff()` is the same without the fade (used by `reset()`). |
 | **CC123** All Notes Off | `allNotesOff()` | Releases both pedals, drops queued notes and damps every voice. Undamped treble strings still ring out. |
 | **CC121** Reset All Controllers | `setSustainPedal(false)`, `setSoftPedal(false)` | Releases the pedals. Keys still held keep sounding. |
+| Keys 0–20 and 109–127 | `noteOn()` | Played at their true pitch: the models of keys 21–108 are transposed, and any mode that would land above 0.45 $f_s$ is left out (at 44.1 kHz and 192 kHz alike). |
 | Pitch bend, mod wheel, aftertouch, other CCs | none | Ignored. |
 
 ---

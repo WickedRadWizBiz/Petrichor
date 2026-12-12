@@ -83,6 +83,8 @@ public:
     static constexpr int kControlBlock = 32;
     /** Time constant (s) of the per-tick glide of the continuous parameters (SmoothedParams). */
     static constexpr float kSmoothSeconds = 0.02f;
+    /** Length (s) of the output fade of fadeSoundOff() (CC120). */
+    static constexpr float kSoundOffFadeSeconds = 0.003f;
 
     void prepare (double sampleRate, int maxBlockSize);
     void reset();
@@ -102,7 +104,13 @@ public:
     void setSustainPedal (bool down) noexcept;
     void setSoftPedal (bool down) noexcept { softPedal = down; }
     void allNotesOff() noexcept;
+    /** Silences every voice, the body and the combs at once and releases both pedals (reset(); tests). */
     void allSoundOff() noexcept;
+    /** MIDI CC120: the piano's output fades to zero over kSoundOffFadeSeconds (a raised cosine, per sample), then
+        allSoundOff(). The weather is not a note and keeps sounding. A note-on during the fade ends it at once. */
+    void fadeSoundOff() noexcept;
+    /** Notes waiting for a stolen voice's 4 ms fade (they start on the first control tick after it). */
+    int getPendingNotes() const noexcept;
 
     /** Renders numSamples into left/right (overwrites). */
     void process (float* left, float* right, int numSamples) noexcept;
@@ -195,6 +203,7 @@ private:
     int numDropEvents = 0;
 
     int samplesUntilControl = 0;
+    int fadeLength = 0, fadeLeft = 0;   // fadeSoundOff(): samples in the fade and still to render (0 = none)
     bool sustainPedal = false, softPedal = false;
     uint64_t noteCounter = 0;
     // Piano and master gains: a one-pole advanced once per control tick (gainCoeff, the same time constant at every
