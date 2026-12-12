@@ -359,7 +359,7 @@ Every term is a mode of the engine's modal bank, so the hammer's force (hardness
 
 | Class | What it is | In the blob | Where it plays |
 |-------|------------|-------------|----------------|
-| **S** strings | the partials of the struck strings: frequency, decay and a complex amplitude per layer and channel; each partial has 1 to 6 components, which are its unison beats and double decay | STRG: 6,456 modes over 30 anchors (65 to 320 per key) | the voice's own modes (`PianoVoice`, up to `kMaxModes` = 320) |
+| **S** strings | the partials of the struck strings: frequency, decay and a complex amplitude per layer and channel; each partial has 1 to 6 components below A4 (its unison beats and double decay); from A4 (key 69, `treble_key`) the strings are peak-picked and every line found near a partial joins it, so a partial has 7 to 75 components there (decoded from the committed blob with `blob.py decode`) | STRG: 6,456 modes over 30 anchors (65 to 320 per key) | the voice's own modes (`PianoVoice`, up to `kMaxModes` = 320) |
 | **G** body | soundboard, case and room poles, plus the undamped treble strings: one set of 1024 poles shared by every key (27 third-octave bands), with amplitudes per key, layer (stored at layers 4, 8, 12, 16) and channel | GLOB | one engine-level bank (`PianoBody`): a strike adds its amplitudes to the poles' states, so the cost is paid once, not per voice |
 | **K** strike | what S and G cannot explain in the first 300 ms: hammer, felt, action and key-bottom transients, each mode with its own start delay (0.25 ms steps) and amplitudes at all 16 layers | STRK: 2,624 modes | the transient pool (`PianoBody::kPoolSlots` = 1024) |
 | **R** release | a key's release noise, the release string resonance, the pedal's sound and the damper rates (see below) | RELS, HARM, PEDL | the pool and the bank |
@@ -377,7 +377,7 @@ Every term is a mode of the engine's modal bank, so the hammer's force (hardness
 - **Unsampled keys:** a key between the sampled ones is the nearest one resampled by $r = 2^{d/12}$ about the sound's onset (frequency and decay × $r$), its strike modes with it (but those on a body pole's frequency), its body not (the soundboard does not change pitch with the key).
 - **Level:** `Tools/hybrid/resynth/level_cal.py` calibrates every layer centre to its recording's level: per anchor and layer it measures the model as the velocity check does (first 0.5 s, mid, two 100 Hz high-passes, recording units) and scales that layer's amplitudes in the strings, the strike modes and the body's stored layers by recorded/measured, until each layer is within 0.05 dB. It does this for the anchors whose worst layer is off by more than 0.4 dB (A3, C5, F♯6, F♯7, C8; up to 3 dB at layer 1 of F♯7 and C8; the others' 0.05–0.4 dB residuals are left, because the gate measures a note's level over its whole length and calibrating them to the first 0.5 s would spread its per-layer offsets), and not past the velocity check's peak rule (F♯7's top layers stay 0.4 dB under their recorded level).
 - **Controls:** `hammer_hardness` and the una corda re-voice the recording by the ratio of the felt spectra at the actual and the default hardness. `unison` scales the fitted beats (1.2 ct = as recorded: the components within 3 % of a partial's strongest move about its centre); `sustain` divides the fitted decay rates.
-- **Regenerating:** the blob is built from a model directory, and the repository's copy needs none of this. With the Salamander V3 samples, numpy, scipy and ffmpeg:
+- **Regenerating:** the blob is built from a model directory, and the repository's copy needs none of this. With the Salamander Grand Piano V3 SFZ edition (the one with the rel, harm and pedal samples and `Data/str_res.txt`; the scripts look in `/home/user/sfzinstruments/salamandergrandpiano/Samples` unless `--samples` says otherwise; `<Salamander>/Samples` below), and Python 3 with numpy, scipy, soundfile and ffmpeg:
 
   ```sh
   M=build-analysis/model                      # build_model.py --out build-analysis writes $M
@@ -398,12 +398,12 @@ Every term is a mode of the engine's modal bank, so the hammer's force (hardness
 
 | Check | Script | What it requires | Now |
 |-------|--------|------------------|-----|
-| The gate | `compare_to_recordings.py <Samples> build-engine/PetrichorRender` | 8 keys × layers 4, 8, 12, 16: third-octave distance to the recording (attack, early, late) ≤ 2 dB, the first 12 partials' envelopes ≤ 1.5 dB, the velocity curve's spread | attack 1.71 dB, early 1.90 dB, partials 0.57 dB, spread 0.2 dB (the late window, 5.89 dB, is dominated by the recordings' room noise, which D1 scores against) |
+| The gate | `compare_to_recordings.py <Samples> build-engine/PetrichorRender` | 8 keys × layers 4, 8, 12, 16: third-octave distance to the recording (targets: ≤ 2 dB for attack and early; the late window is judged by D1), the first 12 partials' envelopes ≤ 1.5 dB, the velocity curve's spread | attack 1.71 dB, early 1.90 dB, partials 0.57 dB, spread 0.2 dB (the late window, 5.89 dB, is dominated by the recordings' room noise, which D1 scores against) |
 | D1 decay | `check_decay.py --engine` | held notes at 0.5, 1, 2 and 3 s against the recordings, scored against each take's room floor | 1845 of 1895 cells pass (see Known limits) |
 | V1 velocity | `check_velocity.py --model-dir DIR` | every layer's level at its recording's, no drop between layers beyond the recordings' own, the peak rule | passes at every anchor |
-| Band scan | `scan_band_regression.py <Samples> --baseline OLD/PetrichorRender` | no third-octave band worse than the baseline's | 0 of 16,386 bands worse |
+| Band scan | `scan_band_regression.py <Samples> --baseline OLD/PetrichorRender --renderer build-engine/PetrichorRender` | no third-octave band worse than the baseline's | 0 of 16,386 bands worse |
 | Release R1–R3 | `compare_release.py` | release noise, pedal and the whole release against the recordings, with the gate's metric | R1 2.75 dB, R2 2.93 dB, R3 2.87 dB (worst 4.36 dB); limits 3.0 and 4.5 |
-| Off-anchor keys, late crossfade | `compare_offkeys.py`, `check_crossfade_late.py` | transposed keys and the crossfade against the recordings | pass |
+| Off-anchor keys, late crossfade | `compare_offkeys.py <Samples> build-engine/PetrichorRender`, `check_crossfade_late.py --renderer build-engine/PetrichorRender` | transposed keys and the crossfade against the recordings | pass |
 | Model and engine agree | `null_test.py` | the engine renders what the Python model renders | pass |
 | Loudness | `PetrichorRender --calibrate 0 1`, `check_calibration.py` | mean −32 ± 0.5 dB; each of the 30 anchors at V = 80 within 0.5 dB of the recordings | mean −31.9 dB, worst anchor 0.14 dB |
 | The blob | `blob.py verify`, `audit_blob.py` | every section equals the model directory it was built from; no time series; tables ≤ 2 % of their recordings | exact (0.005 dB, 0.003°); audit passes |
@@ -412,14 +412,14 @@ The instrument never plays a recording, and whether a listener can still tell it
 
 #### I ↔ II: grand to tine
 
-`piano_character` $c$ morphs every partial of the voice (`PianoVoice::strike()`), captured when the key is struck:
+`piano_character` $c$ morphs the voice (`PianoVoice::strike()`), captured when the key is struck. Piano I's modes are the fitted string modes; the morph pairs each partial's first component with II's prompt mode and its second with II's aftersound mode (frequencies and decays geometric, amplitudes linear), and the other components fade out as $c$ rises:
 
-- **Frequency:** $f_n = f_n^{\mathrm{I}}\,(f_n^{\mathrm{II}}/f_n^{\mathrm{I}})^{c}$, from the measured, stretched partials of the grand (I) to exact harmonics $n f_1$ of a tine heard through its pickup (II). Stretch tuning fades out with $c$.
-- **Spectrum:** amplitudes blend linearly, $a_n = (1-c)\,a^{\mathrm{I}}_n + c\,a^{\mathrm{II}}_n$ (the aftersound as a complex amplitude), both at the same mezzo-forte reference so loudness holds through the morph. II's pickup spectrum is $\hat g^{\mathrm{II}}_n \propto b^{\,n-1}/\sqrt n \,\cdot\, (1 + (n f_1/2\,\mathrm{kHz})^2)^{-1/2}$ with bark $b = (0.16 + 0.5\,v^{1.5} + 0.12\,(1 - k_n))(1 - 0.45 k_n)$ (up to 0.8): near-sine when played softly, a growl of 2nd and 3rd harmonics when struck hard, thinning toward the treble so high notes stay round. Partial 7's prompt mode becomes the tine's own overtone, a short bell at $6.9 f_1$ ($T_{60}$ 0.35 s) at level $(0.10 + 0.22v)(1 - 0.75k_n)/\sqrt{1 + (6.9 f_1/3.5\,\mathrm{kHz})^2}$, so it fades out in the treble.
-- **Decay:** $\sigma_n$ moves geometrically from the measured rates to the tine's $\sigma_1^{\mathrm{II}}(1 + 0.9(n-1))$, $T_{60}^{\mathrm{II}} = 10\,\mathrm{s}\cdot 0.25^{k_n}$: the bark fades into a long, smooth near-sine. The aftersound mode becomes a whisper of chorus (0.35 cents, level 0.18).
+- **Frequency:** $f_n = f_n^{\mathrm{I}}\,(f_n^{\mathrm{II}}/f_n^{\mathrm{I}})^{c}$, from the fitted, stretched partials of the grand (I) to exact harmonics $n f_1$ of a tine heard through its pickup (II). Stretch tuning fades out with $c$.
+- **Spectrum:** amplitudes blend linearly, $a_n = (1-c)\,a^{\mathrm{I}}_n + c\,a^{\mathrm{II}}_n$ (the paired second component as a complex amplitude), both at the same mezzo-forte reference so loudness holds through the morph. II's pickup spectrum is $\hat g^{\mathrm{II}}_n \propto b^{\,n-1}/\sqrt n \,\cdot\, (1 + (n f_1/2\,\mathrm{kHz})^2)^{-1/2}$ with bark $b = (0.16 + 0.5\,v^{1.5} + 0.12\,(1 - k_n))(1 - 0.45 k_n)$ (up to 0.8): near-sine when played softly, a growl of 2nd and 3rd harmonics when struck hard, thinning toward the treble so high notes stay round. Partial 7's prompt mode (II's) becomes the tine's own overtone, a short bell at $6.9 f_1$ ($T_{60}$ 0.35 s) at level $(0.10 + 0.22v)(1 - 0.75k_n)/\sqrt{1 + (6.9 f_1/3.5\,\mathrm{kHz})^2}$, so it fades out in the treble.
+- **Decay:** $\sigma_n$ moves geometrically from the fitted rates to the tine's $\sigma_1^{\mathrm{II}}(1 + 0.9(n-1))$, $T_{60}^{\mathrm{II}} = 10\,\mathrm{s}\cdot 0.25^{k_n}$: the bark fades into a long, smooth near-sine. II's aftersound mode becomes a whisper of chorus (0.35 cents, level 0.18).
 - **Hammer:** the felt corner (580 Hz at C4) moves to a soft neoprene tip (1.8 kHz at C4, rising only 0.15 octave per octave, order 2.4, weaker velocity dependence); the crack falls to 10 % and the soundboard knock to 40 % at II.
 - **Onset:** II's output swells in through a one-pole gain with time constant $c\,(0.8 + 3.5 k_n)$ ms, so a tine never clicks on; re-striking a sounding key keeps the gain where it is. Measured at $V$ = 100: a 10 to 13 ms 10–90 % rise from C5 to G♯7.
-- **Stereo:** prompt and aftersound modes are summed into separate lanes; their difference is a "side" signal (width 0.22 at I, 0.55 at II, times `stereo_width`) that wanders as the two beat, like a spaced microphone pair.
+- **Stereo:** Piano I's stereo is its fitted per-channel (L, R) amplitudes. Only II's share of the pair has a synthetic side signal, ±(0.22 + 0.33 $c$) between its prompt and aftersound modes (0.55 at II), which wanders as the two beat, like a spaced microphone pair.
 - **Level:** a II-specific trim (+9 dB tapering to 0 at mid-keyboard, falling to −10 dB at C8) keeps the tine even *to the ear*: II's treble is a near-sine at 2 to 4 kHz, where the ear is most sensitive, so it is trimmed by roughly the ISO 226 equal-loudness difference rather than by RMS (`--calibrate 1` reads about −32 dB at C4 and −38 dB at C8).
 
 #### Sympathetic resonance (I)
@@ -621,7 +621,7 @@ All 27 parameters are defined in `Source/Plugin/Parameters.h`, which is the sing
 | Linux (Debian/Ubuntu) | `pkg-config` and the JUCE development packages listed below |
 | Windows | Visual Studio 2022 (MSVC) and the **WebView2 SDK**, i.e. the NuGet package `Microsoft.Web.WebView2` (see below) |
 | macOS | Xcode or the Xcode Command Line Tools. AU is built only on macOS. |
-| Regenerating Piano I's data (optional) | Python 3 with numpy, scipy and soundfile, ffmpeg, and the Salamander Grand Piano V3 samples (see "Piano I" above). The generated blob is in the repository, so a normal build does not need any of this. |
+| Regenerating Piano I's data (optional) | Python 3 with numpy, scipy and soundfile, ffmpeg, and the Salamander Grand Piano V3 SFZ edition (see "Piano I" above). The generated blob is in the repository, so a normal build does not need any of this. |
 
 To install the Linux packages:
 
@@ -688,7 +688,7 @@ The test suite (`Tests/EngineTests.cpp`, with the host tests in `Tests/HostTests
 - A4 pitch and C2's measured, stretched partials,
 - the velocity → distance → brightness chain,
 - thunder's strike never sags the pitch by itself; below middle C its rumble sags it (at most 20 D × 1.2 cents, back to the plain note after the swells), darkens the upper partials against the lower, adds nothing under the note's first partial, holds the level (1 dB at mix 0.5, 2 dB at mix 1), stays finite at the extremes and changes nothing from middle C up (bit-identical renders),
-- Piano I against the recording: partial levels, the double decay, the strike modes' noise between the partials, the model blob (every section present and in budget),
+- Piano I against the model: partial levels, the double decay, the strike modes' noise between the partials, the model's body, strike modes, release, harm and crossfade sections being present and within their atom budgets (the blob's size budget is `audit_blob.py`'s),
 - Piano I's velocity continuity at the default unison and stereo width (keys 21, 33, 60, 96, 104 and 105, every velocity, 0.5 s): each velocity step's level within max(1 dB, the step the two layer centres force + 0.5 dB) and each third-octave band's within max(1.5 dB, its forced step + 0.5 dB); a step down only where the layer centres themselves fall, and by no more than that fall + 0.1 dB; the SFZ's velocity gain below the softest layer (1 dB); at each layer's own velocity the layer's model, to 0.1 dB and a null,
 - a treble LFO faster than the bass,
 - gust-coupled rain density and brightness,
@@ -834,6 +834,8 @@ Petrichor/
 │       └── resynth/          the analysis that fits the recordings into the model blob (blob.py is the format)
 ├── docs/manual-checklist.md  what a person checks before a release
 ├── plans/, research/, task_state.md   design plans, research notes and the build log (history, not reference)
+```
+
 Build directories (`build/`, `build-*/`) and `node_modules/` are git-ignored.
 
 ---

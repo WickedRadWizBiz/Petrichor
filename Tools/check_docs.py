@@ -15,6 +15,7 @@ Keeps the documentation honest (B16). Stdlib only; one PASS / FAIL line per chec
      (read with Tools/hybrid/resynth/blob.py's reader).
   d. README.md's parameter table has every parameter id, once, and the same count as Parameters.h.
   e. every Source/, Tools/, Tests/, docs/ and frontend/ path the README and AGENTS.md name in backticks exists.
+  f. every scanned .md has an even number of ``` fence lines (an unclosed code block swallows what follows).
 """
 
 import os
@@ -191,12 +192,23 @@ def check_paths():
            f"{seen} paths" if not missing else "; ".join(sorted(set(missing))[:12]))
 
 
+def check_fences():
+    odd = []
+    for rel in files():
+        if rel.endswith(".md"):
+            n = len(re.findall(r"^\s*```", read(rel), re.MULTILINE))
+            if n % 2:
+                odd.append(f"{rel} ({n})")
+    report(not odd, "f. every .md has an even number of ``` fence lines", "; ".join(odd))
+
+
 def main():
     check_stale()
     cpp = check_params()
     check_credit()
     check_readme_table(cpp)
     check_paths()
+    check_fences()
     print(f"{'ALL PASS' if not fails else str(fails) + ' FAILED'}")
     return 1 if fails else 0
 

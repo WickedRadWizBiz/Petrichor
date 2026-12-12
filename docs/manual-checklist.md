@@ -138,7 +138,7 @@ Only a person can judge it: whether a listener can tell the instrument from the 
    quiet room, and do at least 40 scored trials.
 2. The page runs two-alternative forced choice ("which is the recording?") with hidden controls: the recording against
    the previous engine (which should be detected) and the recording against the recording (chance). The pass rule
-   (`plans/piano-i-resynthesis.md`, B15): the controls are detected at 80 % or better, and the real pairs are not
+   (`plans/piano-i-resynthesis.md`, B15): the recording against the previous engine is detected at 80 % or better (the recording against itself is chance by construction), and the real pairs are not
    distinguished (binomial p above 0.05).
 3. Export the JSON the page offers and keep it with the release notes: it names every trial, so a failure can be traced to
    a key, a layer or a passage.
