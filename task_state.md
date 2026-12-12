@@ -512,11 +512,37 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - Web test build 11 (B13) published to the same link. H1c class: code, large, script (start Opus 5.5 high as
   planned; H1a finished there in 2 rounds); builder started with a deterministic work gate in the default suite and
   the wall-clock pass behind `PetrichorTests cpu` (the machine is a shared VM).
+- H2b round 1 (Opus 5.5 high, b42f707): UiNoteQueue (SPSC AbstractFifo, 128 slots reserved for note-offs, stale
+  note-ons > 500 ms dropped) replaces MidiKeyboardState; the counter on malloc / calloc / realloc / aligned (glibc) +
+  new, with a self-check per section; automation (27 parameters min <-> max, blocks 32 / 4096, at 1.0 s and racing
+  processBlock: 0 clicks, bit-identical to the offline jump, 0 allocations; 27 relays with gestures); lifecycle in
+  Debug (20 cycles, leak detector + its positive control). Before the fix: 180 audio-thread allocations in 40 blocks
+  (MidiKeyboardState grew the host's MidiBuffer via realloc). Open: JUCE 8.0.9 BadAtom on Xvfb without a window
+  manager (test avoids it; upstream report suggested); H1's negative control misses a real wind_speed splice at
+  1.024 s (block 4096): a metric limit away from 1.0 s, carried to B16; malloc counted on glibc only.
+- H2b: pass; merged (ba98d4d, fast-forward of the director's merge onto f55746d). Director, from a clean build:
+  engine 0 warnings, 3033 checks, 0 failures; `PetrichorTests host` identical to main's but for 2 timing lines;
+  check_h2 PASS items 0-6 (0 warnings in Source/ and Tests/; state 41, hygiene 45, midi 119, automation 524,
+  lifecycle Debug 8 checks, 0 leak lines with the control reporting 19, 0 assertions, 0 WebKitWebProcess left, RSS
+  growth 0.0 MB; pluginval strictness 10 SUCCESS, 25 test groups); all sections 737 checks, 0 failures; Standalone
+  runs; dist one index.html. Own mutation: a malloc + free planted in processBlock fails hygiene (5 failures, 0 -> 1
+  allocation per block), so the counter sees the audio path's malloc.
+- H1c round 1 (Opus 5.5 high, a340fca): max / median at blocks 256 / 32: (a) pedal up 8.4-10.2 / 63-67 -> 1.29 /
+  1.89; (b) 16 steals 2.3 / 11.5-15 -> 2.18 / 2.73; (c) CC123 8.4-9.0 / 63-68 -> 1.31 / 1.89. A tick's first 2
+  releases exact, the rest streamed (dampers' body share up to 2 ms late); steals struck early on stand-ins during
+  the fade; bit-identical speed-ups (decoded tables, precomputed poles, vectorised crack deposit, SSE / AVX).
+  Builder: 3045 checks, 0 failures; cpu 18 / 0; 528 single notes and calibrate identical to main; the 7 demos
+  differ from their first pedal change with 3+ releases in a tick (-62 to -75 dB re peak; demo 04 -21 dB after
+  39 s: its rain overlay follows the piano and takes other drops). needs_user (builder): accept the demo
+  differences. Director: H1c's brief allowed deterministic delays <= 2 ms, and the difference is a later
+  realisation of the same rain, so the director accepts it and tells the user (who may overrule). Critic (Sonnet
+  5.5 high: steals bit-identical to main, allocation counter, edge cases, stand-in copy) and director verification
+  (merge onto ba98d4d) running.
 
 ## Next action
-- H1c (CPU spikes, Opus 5.5 high, running). H2b (Opus 5.5 high, running beside H1c, builds pinned to cores 0-1:
-  automation through the relays, editor lifecycle under Xvfb, pluginval 10, the allocation counter on malloc + a
-  self-check, UI notes through a lock-free FIFO). B14 (CPU, Wasm, release-block spikes), B15 (A/B page), B16
+- H1c: critic and director verification on main ba98d4d (H2b merged), then merge and republish the web build
+  (H1c changes the demos slightly and the browser's release spikes). B14 (CPU, Wasm, release-block spikes), B15 (A/B page), B16
   (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
-  soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); a manual checklist of what the container
+  soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); H1's click negative control away
+  from 1.0 s (H2b); a manual checklist of what the container
   cannot verify). Web test build republished after each verified merge (11: B13; https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
