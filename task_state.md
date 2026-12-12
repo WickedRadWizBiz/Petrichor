@@ -587,7 +587,7 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   the viewer's downloads capability when it is there (a plain link elsewhere). Published as a fragment (document
   wrapper stripped) with capabilities {downloads}: https://claude.ai/artifact/583cmCi8UqrwtW89qwsEV7. Waiting on the
   user's listening (acceptance b): the exported JSON names the trials.
-- B16 next
+- B16 running (2026-12-12): two builders in parallel worktrees. B16 docs (Sonnet 5.5 medium; class docs, normal, checklist + judgment: script check_docs.py first, then an Opus 5.5 medium judge; final second opinion Opus 5.5 high, Codex absent): README/AGENTS.md to the current model, Tools/check_docs.py, blob.py verify's RELS source, the B18 research scripts, docs/manual-checklist.md, a Known limits section. H1d (Sonnet 5.5 medium; code, normal, script): the click negative control at several jump times, a local step line if needed, no limit loosened. Final run script: scratchpad/b16/final.sh (every gate, clean builds, check_h2 0-6). Carried into B16:
   (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
   soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); H1's click negative control away
   from 1.0 s (H2b); a manual checklist of what the container
