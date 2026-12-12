@@ -78,7 +78,7 @@ def main():
     shell = open(os.path.join(ROOT, "Tools", "web", "shell.js"), encoding="utf-8").read()
     no_close = lambda s: s.replace("</", "<\\/")  # keep inline strings from closing their <script>
 
-    page = ["<title>Petrichor Piano</title>"]
+    page = ['<meta charset="utf-8">', "<title>Petrichor Piano</title>"]   # charset: a local file:// open decodes UTF-8 too
     page += styles
     page.append("<script>window.__PETRICHOR_WASM__=\"" + base64.b64encode(wasm).decode("ascii") + "\";"
                 "window.__PETRICHOR_WORKLET__=" + no_close(json.dumps(worklet)) + ";</script>")
