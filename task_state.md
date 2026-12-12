@@ -429,6 +429,15 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   tier unchanged). Builder Sonnet 5.5 medium in its own worktree; no model judge; director re-runs. Planner P3 (Opus
   5.5 high, multi-stage) writes plans/host-robustness.md for the host-robustness and plug-in stages beside it.
 
+- Host robustness plan (P3 Opus 5.5 high): plans/host-robustness.md (H1 engine items 1-7, H2 plug-in items 0-6).
+  Director: accepted. Grouping: H1a = items 1-3 (harness, block-size and rate null, parameter smoothing; Opus 5.5
+  high, cross-module control-rate design: the plan's Sonnet for item 1 folded into it, logged), then H1b = items 4,
+  6, 7 (Sonnet 5.5 medium) and H1c = item 5 (Opus 5.5 high), then H2. Planner's user items kept at today's behaviour
+  by the director (no-change defaults; told to the user): keys 0-20 / 109-127 keep playing at true pitch (with a
+  Nyquist guard), CC64 binary, CC123 also lifts the pedals (a panic), the weather keeps sounding after CC120 or a
+  transport stop. Half-pedalling, sample-accurate automation and a channel filter: new features, not done (user).
+  H1a runs beside B13 in its own worktree (tests in a new file to limit merge conflicts).
+
 ## Next action
 - B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
   (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
