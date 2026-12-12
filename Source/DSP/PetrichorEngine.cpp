@@ -47,6 +47,12 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     followPrevious = 0.0f;
 
     samplesUntilControl = 0;
+    // The power-on state: no pedal, no fade, no queued drops, the strike and drop counters at their seeds.
+    sustainPedal = softPedal = false;
+    fadeLength = fadeLeft = 0;
+    noteCounter = 0;
+    dropRng.setSeed (0xD20Bu);
+    numDropEvents = 0;
     // 0.05 per tick at 48 kHz (tau ~13 ms), the same time at every rate.
     gainCoeff = 0.05f * (float) (48000.0 / sampleRate);
     voiceGainSmoothed = voiceGainRun = dbToGain (params.pianoLevelDb);
@@ -209,6 +215,8 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
         return;
     }
 
+    if (fadeLeft > 0)
+        allSoundOff();   // a new note ends a fade-out at once
     const float velocity01 = clampf ((float) midiVelocity / 127.0f, 0.0f, 1.0f);
     if (midiKey >= 0 && midiKey < (int) keyRelease.size())
     {
@@ -358,8 +366,30 @@ void PetrichorEngine::allNotesOff() noexcept
     }
 }
 
+void PetrichorEngine::fadeSoundOff() noexcept
+{
+    if (fadeLeft > 0)
+        return;
+    // The state a note-off would leave is set now (nothing is held, nothing queued, no pedal); the sound goes
+    // with the fade, then allSoundOff() clears the voices, the body and the combs.
+    for (auto& slot : voices)
+        slot.keyHeld = slot.hasPending = false;
+    keyRelease.fill (KeyRelease{});
+    sustainPedal = softPedal = false;
+    fadeLength = fadeLeft = std::max (1, (int) std::lround ((double) kSoundOffFadeSeconds * sampleRate));
+}
+
+int PetrichorEngine::getPendingNotes() const noexcept
+{
+    int n = 0;
+    for (const auto& slot : voices)
+        n += slot.hasPending ? 1 : 0;
+    return n;
+}
+
 void PetrichorEngine::allSoundOff() noexcept
 {
+    fadeLeft = 0;
     for (auto& slot : voices)
     {
         slot.voice.kill();
@@ -524,6 +554,18 @@ void PetrichorEngine::renderBlock (float* left, float* right, int n) noexcept
         pianoMono[(size_t) i] = 0.5f * (pianoLeft[(size_t) i] + pianoRight[(size_t) i]);
     sympathetic.process (pianoMono.data(), pianoLeft.data(), pianoRight.data(), n);
 
+    // CC120: the whole piano bus (voices, body, combs) fades out, a raised cosine from the first sample after the
+    // event; the weather (rain, wind) is added after it and goes on.
+    if (fadeLeft > 0)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const float g = 0.5f + 0.5f * std::cos (kPi * (float) (fadeLength - fadeLeft + i) / (float) fadeLength);
+            pianoLeft[(size_t) i]  *= g;
+            pianoRight[(size_t) i] *= g;
+        }
+    }
+
     // Rain overlay goes straight to the mix (fused rain lives inside the voices, as detune kicks).
     rain.render (left, right, n);
 
@@ -579,7 +621,9 @@ void PetrichorEngine::process (float* left, float* right, int numSamples) noexce
             samplesUntilControl = kControlBlock;
         }
 
-        const int chunk = std::min (numSamples - done, samplesUntilControl);
+        int chunk = std::min (numSamples - done, samplesUntilControl);
+        if (fadeLeft > 0)
+            chunk = std::min (chunk, fadeLeft);   // the fade ends on its own sample, whatever the host's blocks
         renderBlock (left + done, right + done, chunk);
         done += chunk;
         clock += (uint64_t) chunk;
@@ -593,6 +637,9 @@ void PetrichorEngine::process (float* left, float* right, int numSamples) noexce
                 slot.voice.correctPoles();
             body.correctPoles();
         }
+
+        if (fadeLeft > 0 && (fadeLeft -= chunk) == 0)
+            allSoundOff();
     }
 
     // Telemetry for the visualiser.

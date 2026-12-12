@@ -3,9 +3,15 @@
 // (parameters read once per host block, at its start; process() up to each MIDI event, the event, the rest).
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -14,6 +20,51 @@
 #include "HostTests.h"
 
 using namespace petrichor;
+
+//==============================================================================
+// An allocation counter for testHostPrepareReset: every operator new in this binary counts while the flag is set
+// (the test sets it only around process()). The replacements forward to malloc / free.
+namespace
+{
+std::atomic<bool> gCountAllocations { false };
+std::atomic<long> gAllocations { 0 };
+
+[[maybe_unused]] void* countedAlloc (std::size_t n)
+{
+    if (gCountAllocations.load (std::memory_order_relaxed))
+        gAllocations.fetch_add (1, std::memory_order_relaxed);
+    if (void* p = std::malloc (n > 0 ? n : 1))
+        return p;
+    throw std::bad_alloc();
+}
+
+[[maybe_unused]] void* countedAlignedAlloc (std::size_t n, std::size_t alignment)
+{
+    if (gCountAllocations.load (std::memory_order_relaxed))
+        gAllocations.fetch_add (1, std::memory_order_relaxed);
+    void* p = nullptr;
+    if (posix_memalign (&p, std::max (alignment, sizeof (void*)), n > 0 ? n : 1) != 0)
+        throw std::bad_alloc();
+    return p;
+}
+} // namespace
+
+#if defined(__SANITIZE_ADDRESS__)
+ #define PETRICHOR_NO_ALLOC_HOOK 1   // the sanitizer owns operator new: its own runs check memory, not the allocation count
+#else
+void* operator new (std::size_t n)                                { return countedAlloc (n); }
+void* operator new[] (std::size_t n)                              { return countedAlloc (n); }
+void* operator new (std::size_t n, std::align_val_t a)            { return countedAlignedAlloc (n, (std::size_t) a); }
+void* operator new[] (std::size_t n, std::align_val_t a)          { return countedAlignedAlloc (n, (std::size_t) a); }
+void operator delete (void* p) noexcept                           { std::free (p); }
+void operator delete[] (void* p) noexcept                         { std::free (p); }
+void operator delete (void* p, std::size_t) noexcept              { std::free (p); }
+void operator delete[] (void* p, std::size_t) noexcept            { std::free (p); }
+void operator delete (void* p, std::align_val_t) noexcept         { std::free (p); }
+void operator delete[] (void* p, std::align_val_t) noexcept       { std::free (p); }
+void operator delete (void* p, std::size_t, std::align_val_t) noexcept   { std::free (p); }
+void operator delete[] (void* p, std::size_t, std::align_val_t) noexcept { std::free (p); }
+#endif
 
 namespace hosttests
 {
@@ -480,10 +531,761 @@ void runParamJumps()
     HCHECK (splicesReal > 0 && splicesCaught == splicesReal, "every real splice must be flagged (%d of %d)", splicesCaught, splicesReal);
 }
 
+
+//==============================================================================
+// H1b: denormals, MIDI, prepare() and reset()
+
+/** The weather switched off: no wind, no rain (nothing but the piano sounds). */
+EngineParams weatherOff()
+{
+    EngineParams p;
+    p.windSpeedMs = 0.0f;
+    p.windAir = 0.0f;
+    p.turbulence = 0.0f;
+    p.rainRateMMh = 0.0f;
+    p.rainLevel = 0.0f;
+    return p;
+}
+
+/** An engine and the stereo output it has rendered so far; events are plain engine calls between render() calls,
+    which is what processBlock makes of MIDI events (it splits the block at their timestamps). */
+struct Rig
+{
+    std::unique_ptr<PetrichorEngine> e { new PetrichorEngine };
+    double fs;
+    std::vector<float> L, R;
+
+    Rig (double sampleRate, const EngineParams& p, int maxBlock = 512) : fs (sampleRate)
+    {
+        e->setParams (p);
+        e->prepare (fs, maxBlock);
+    }
+    size_t pos() const { return L.size(); }
+    size_t ms (double t) const { return (size_t) std::llround (t * 0.001 * fs); }
+    void render (size_t n, int block = 512)
+    {
+        for (size_t done = 0; done < n;)
+        {
+            const int b = (int) std::min<size_t> ((size_t) block, n - done);
+            const size_t at = L.size();
+            L.resize (at + (size_t) b);
+            R.resize (at + (size_t) b);
+            e->process (L.data() + at, R.data() + at, b);
+            done += (size_t) b;
+        }
+    }
+    void seconds (double s, int block = 512) { render ((size_t) std::llround (s * fs) - 0, block); }
+    void advanceTo (double s, int block = 512) { const size_t t = (size_t) std::llround (s * fs); if (t > pos()) render (t - pos(), block); }
+    double peak (size_t from = 0) const
+    {
+        double m = 0.0;
+        for (size_t i = from; i < L.size(); ++i)
+            m = std::max ({ m, (double) std::abs (L[i]), (double) std::abs (R[i]) });
+        return m;
+    }
+    bool finite() const
+    {
+        for (size_t i = 0; i < L.size(); ++i)
+            if (! std::isfinite (L[i]) || ! std::isfinite (R[i]))
+                return false;
+        return true;
+    }
+    /** RMS (dBFS) of the mono sum over [from, to) seconds. */
+    double levelDb (double from, double to) const
+    {
+        const size_t a = (size_t) std::llround (from * fs), b = std::min (L.size(), (size_t) std::llround (to * fs));
+        double sum = 0.0;
+        for (size_t i = a; i < b; ++i)
+        {
+            const double m = 0.5 * ((double) L[i] + (double) R[i]);
+            sum += m * m;
+        }
+        return 10.0 * std::log10 (std::max (sum / (double) std::max<size_t> (b - a, 1), 1.0e-30));
+    }
+    bool same (const Rig& o, size_t upTo = (size_t) -1) const
+    {
+        const size_t n = std::min ({ L.size(), o.L.size(), upTo });
+        return n > 0 && std::memcmp (L.data(), o.L.data(), n * sizeof (float)) == 0
+                     && std::memcmp (R.data(), o.R.data(), n * sizeof (float)) == 0;
+    }
+};
+
+/** The processor's handleMidi() for a controller (JUCE: isSustainPedalOn is CC64 >= 64, and so on). */
+void handleCC (PetrichorEngine& e, int cc, int value)
+{
+    if (cc == 64)        e.setSustainPedal (value >= 64);
+    else if (cc == 67)   e.setSoftPedal (value >= 64);
+    else if (cc == 120)  e.fadeSoundOff();
+    else if (cc == 123)  e.allNotesOff();
+    else if (cc == 121)  { e.setSustainPedal (false); e.setSoftPedal (false); }
+}
+
+//------------------------------------------------------------------------------
+void clearFlushToZero()
+{
+   #if PETRICHOR_HAS_SSE
+    _mm_setcsr (_mm_getcsr() & ~0x8040u);   // FTZ and DAZ off, as a host that does not set them leaves them
+   #endif
+}
+
+double medianOf (std::vector<double> v)
+{
+    if (v.empty())
+        return 0.0;
+    std::nth_element (v.begin(), v.begin() + (long) v.size() / 2, v.end());
+    return v[v.size() / 2];
+}
+
+/** Renders `seconds` of 512-sample blocks with FTZ / DAZ cleared outside process(), counting subnormal samples,
+    noting the last non-zero sample and the first time the engine is idle, and timing each block of the last 10 s. */
+struct TailResult
+{
+    long subnormals = 0;
+    double lastNonZero = 0.0, idleAt = -1.0, medianBlockUs = 0.0;
+    int voicesAtEnd = -1;
+    bool bodyIdleAtEnd = false;
+};
+
+TailResult renderTail (PetrichorEngine& e, double fs, double from, double to, double timeFrom)
+{
+    TailResult r;
+    std::vector<float> l (512), rr (512);
+    std::vector<double> times;
+    int64_t pos = (int64_t) std::llround (from * fs);
+    const int64_t end = (int64_t) std::llround (to * fs);
+    while (pos < end)
+    {
+        const int n = (int) std::min<int64_t> (512, end - pos);
+        clearFlushToZero();
+        const auto t0 = std::chrono::steady_clock::now();
+        e.process (l.data(), rr.data(), n);
+        const auto t1 = std::chrono::steady_clock::now();
+        if ((double) pos / fs >= timeFrom && n == 512)
+            times.push_back (std::chrono::duration<double, std::micro> (t1 - t0).count());
+        for (int i = 0; i < n; ++i)
+        {
+            if (std::fpclassify (l[(size_t) i]) == FP_SUBNORMAL || std::fpclassify (rr[(size_t) i]) == FP_SUBNORMAL)
+                ++r.subnormals;
+            if (l[(size_t) i] != 0.0f || rr[(size_t) i] != 0.0f)
+                r.lastNonZero = (double) (pos + i) / fs;
+        }
+        pos += n;
+        if (r.idleAt < 0.0 && e.getTelemetry().activeVoices == 0 && e.getBody().isIdle())
+            r.idleAt = (double) pos / fs;
+        else if (r.idleAt >= 0.0 && ! (e.getTelemetry().activeVoices == 0 && e.getBody().isIdle()))
+            r.idleAt = -1.0;
+    }
+    r.medianBlockUs = medianOf (times);
+    r.voicesAtEnd = e.getTelemetry().activeVoices;
+    r.bodyIdleAtEnd = e.getBody().isIdle();
+    return r;
+}
+
+void runDenormals()
+{
+    std::printf ("Host denormals (44.1 kHz, A0 V127 + C4 chord released with the pedal up, 120 s tail, FTZ / DAZ cleared outside process())\n");
+    constexpr double fs = 44100.0;
+    for (int weather = 0; weather < 2; ++weather)
+    {
+        const EngineParams params = weather ? EngineParams{} : weatherOff();
+        PetrichorEngine e;
+        e.setParams (params);
+        e.prepare (fs, 512);
+        e.noteOn (21, 127);
+        e.noteOn (60, 100);
+        e.noteOn (64, 100);
+        e.noteOn (67, 100);
+        std::vector<float> l (512), r (512);
+        for (int64_t pos = 0; pos < (int64_t) fs; pos += 512)
+        {
+            clearFlushToZero();
+            e.process (l.data(), r.data(), 512);
+        }
+        for (int key : { 21, 60, 64, 67 })
+            e.noteOff (key);
+        const TailResult tail = renderTail (e, fs, 1.0, 120.0, 110.0);
+
+        // An idle engine's block, with the same weather: the same render, no notes.
+        PetrichorEngine idle;
+        idle.setParams (params);
+        idle.prepare (fs, 512);
+        const TailResult reference = renderTail (idle, fs, 0.0, 21.0, 11.0);
+
+        const double ratio = tail.medianBlockUs / std::max (reference.medianBlockUs, 1.0e-9);
+        std::printf ("  weather %-3s: subnormal samples %ld, last non-zero sample at %.1f s, idle at %.1f s, "
+                     "late block %.1f us (idle engine %.1f us, x%.2f)\n", weather ? "on" : "off", tail.subnormals,
+                     tail.lastNonZero, tail.idleAt, tail.medianBlockUs, reference.medianBlockUs, ratio);
+        HCHECK (tail.subnormals == 0, "weather %d: %ld subnormal output samples", weather, tail.subnormals);
+        HCHECK (ratio <= 1.5, "weather %d: late blocks cost x%.2f an idle engine's block", weather, ratio);
+        if (weather == 0)
+        {
+            HCHECK (tail.idleAt >= 0.0 && tail.idleAt <= 60.0, "weather off: idle at %.1f s (must be within 60 s)", tail.idleAt);
+            HCHECK (tail.lastNonZero <= 60.0, "weather off: output exactly zero from 60 s (last non-zero sample at %.1f s)", tail.lastNonZero);
+            HCHECK (tail.voicesAtEnd == 0 && tail.bodyIdleAtEnd, "weather off: idle at 120 s (%d voices)", tail.voicesAtEnd);
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
+/** 1 ms click frames (both channels) of the largest first difference RMS over [from, to) seconds. */
+double clickLevel (const Rig& r, size_t from, size_t to)
+{
+    const size_t frame = (size_t) std::llround (r.fs / 1000.0);
+    double m = 0.0;
+    for (const auto* x : { &r.L, &r.R })
+    {
+        const auto f = clickFrames (*x, r.fs, from, (to - from) / frame);
+        for (double v : f)
+            m = std::max (m, v);
+    }
+    return m;
+}
+
+/** A Rig playing a Piano I chord from 0, the pedal down (C2 V127 so the bass is loud). */
+void chordOn (Rig& r, bool pedal)
+{
+    if (pedal)
+        r.e->setSustainPedal (true);
+    r.e->noteOn (36, 127);
+    r.e->noteOn (60, 100);
+    r.e->noteOn (64, 100);
+    r.e->noteOn (67, 100);
+}
+
+void runMidi()
+{
+    std::printf ("Host MIDI (the engine called as the processor calls it)\n");
+    const EngineParams quiet = weatherOff();
+
+    //--- CC64: binary at 64; repeats of a state change nothing; jitter toggles at each crossing --------------------
+    {
+        std::vector<std::unique_ptr<Rig>> runs;
+        const int values[] = { 0, 40, 63, 64, 90, 127 };
+        for (int v : values)
+        {
+            auto r = std::make_unique<Rig> (48000.0, quiet);
+            r->e->noteOn (60, 100);
+            r->advanceTo (0.3);
+            handleCC (*r->e, 64, v);
+            r->e->noteOff (60);
+            r->advanceTo (2.3);
+            runs.push_back (std::move (r));
+        }
+        const double down = runs[5]->levelDb (2.0, 2.3), up = runs[0]->levelDb (2.0, 2.3);
+        std::printf ("  CC64: tail at 2 s %.1f dB pedal down, %.1f dB up\n", down, up);
+        HCHECK (down > up + 20.0, "a pedal held down sustains the note (%.1f against %.1f dB)", down, up);
+        for (size_t i = 0; i < 6; ++i)
+            HCHECK (runs[i]->same (values[i] >= 64 ? *runs[5] : *runs[0]), "CC64 = %d must act as pedal %s", values[i], values[i] >= 64 ? "down" : "up");
+
+        auto scenario = [&] (const std::vector<std::pair<double, int>>& ccs, bool strike = true)
+        {
+            auto r = std::make_unique<Rig> (48000.0, quiet);
+            if (strike)
+                r->e->noteOn (60, 100);
+            size_t next = 0;
+            for (double t : { 0.1, 0.2, 0.3, 0.4, 0.5, 0.6 })
+            {
+                r->advanceTo (t);
+                while (next < ccs.size() && ccs[next].first <= t + 1.0e-9)
+                    handleCC (*r->e, 64, ccs[next++].second);
+                if (t == 0.2)
+                    r->e->noteOff (60);
+            }
+            r->advanceTo (1.5);
+            return r;
+        };
+        // The same state repeated: no second pedal sound, nothing changes.
+        const auto once = scenario ({ { 0.1, 127 } });
+        const auto repeated = scenario ({ { 0.1, 127 }, { 0.3, 100 }, { 0.5, 64 } });
+        HCHECK (once->same (*repeated), "a repeated pedal-down changes nothing");
+        const auto lifted = scenario ({ { 0.1, 127 }, { 0.4, 0 } });
+        const auto liftedTwice = scenario ({ { 0.1, 127 }, { 0.4, 0 }, { 0.5, 30 }, { 0.6, 0 } });
+        HCHECK (lifted->same (*liftedTwice), "a repeated pedal-up changes nothing");
+        const auto nothing = scenario ({});
+        const auto upFirst = scenario ({ { 0.1, 0 }, { 0.3, 63 } });
+        HCHECK (nothing->same (*upFirst), "a pedal-up with the pedal already up changes nothing");
+        // Jitter around 64: 60 / 65 / 62 / 66 crosses at each step, as 0 / 127 / 0 / 127.
+        const auto jitter = scenario ({ { 0.1, 60 }, { 0.2, 65 }, { 0.3, 62 }, { 0.4, 66 } });
+        const auto explicitToggles = scenario ({ { 0.1, 0 }, { 0.2, 127 }, { 0.3, 0 }, { 0.4, 127 } });
+        HCHECK (jitter->same (*explicitToggles), "60 / 65 / 62 / 66 toggles the pedal at each crossing");
+        HCHECK (! jitter->same (*once), "the jitter is not one pedal-down");
+    }
+
+    //--- CC67: down at >= 64, only notes struck while it is down change ---------------------------------------------
+    {
+        auto play = [&] (int softAt, int softValue, int softOffAt)
+        {
+            auto r = std::make_unique<Rig> (48000.0, quiet);
+            r->e->noteOn (60, 100);
+            r->advanceTo (0.5);
+            if (softAt >= 0)
+                handleCC (*r->e, 67, softValue);
+            if (softOffAt >= 0)
+            {
+                r->advanceTo (0.55);
+                handleCC (*r->e, 67, 0);
+            }
+            r->advanceTo (0.6);
+            r->e->noteOn (64, 100);
+            r->advanceTo (1.5);
+            return r;
+        };
+        const auto plain = play (-1, 0, -1);
+        const auto nearly = play (0, 63, -1);
+        const auto unused = play (0, 127, 1);
+        const auto soft = play (0, 127, -1);
+        HCHECK (plain->same (*nearly), "CC67 = 63 is not the soft pedal");
+        HCHECK (unused->same (*plain), "a soft pedal pressed and lifted with no note struck changes nothing");
+        const size_t at = (size_t) (0.6 * 48000.0);
+        HCHECK (soft->same (*plain, at - 1), "the held note is untouched by the soft pedal");
+        HCHECK (! soft->same (*plain), "a note struck while the soft pedal is down changes");
+    }
+
+    //--- CC120: a 3 ms fade, then silence in 5 ms; the weather goes on ---------------------------------------------
+    {
+        const double fs = 48000.0;
+        // Weather off: nothing sounds after 5 ms (voices, body, combs).
+        Rig r (fs, quiet);
+        chordOn (r, true);
+        r.e->noteOn (21, 127);
+        r.advanceTo (1.0);
+        const size_t t0 = r.pos();
+        handleCC (*r.e, 120, 0);
+        r.render (r.ms (5.0));
+        const int voices = r.e->getTelemetry().activeVoices;
+        const bool idle = r.e->getBody().isIdle();
+        r.advanceTo (4.0);
+        size_t lastNonZero = 0;
+        for (size_t i = t0; i < r.L.size(); ++i)
+            if (r.L[i] != 0.0f || r.R[i] != 0.0f)
+                lastNonZero = i;
+        const double silentAfterMs = (double) (lastNonZero + 1 - t0) / fs * 1000.0;
+        std::printf ("  CC120: last non-zero sample %.2f ms after the event (3 ms fade), %d voices, body %s\n", silentAfterMs, voices, idle ? "idle" : "ringing");
+        HCHECK (voices == 0 && idle, "voices and body are silent within 5 ms (%d voices)", voices);
+        HCHECK (silentAfterMs <= 5.0, "exactly zero after %.2f ms (voices, body, combs)", silentAfterMs);
+        HCHECK (r.levelDb (0.9, 1.0) > -60.0, "the chord sounded before the event (%.1f dB)", r.levelDb (0.9, 1.0));
+        // Pedals released, nothing left held: the next notes are fresh, and a released key damps.
+        r.e->noteOn (60, 100);
+        r.advanceTo (4.3);
+        r.e->noteOff (60);
+        r.advanceTo (6.5);
+        HCHECK (r.levelDb (4.1, 4.3) > -70.0, "a note after CC120 plays (%.1f dB)", r.levelDb (4.1, 4.3));
+        HCHECK (r.levelDb (6.2, 6.5) < r.levelDb (4.1, 4.3) - 30.0, "a note after CC120 is damped on its note-off: the pedal went up");
+
+        // Weather on: no click above the pre-event level + 6 dB, and the weather keeps sounding.
+        const EngineParams weather;
+        Rig w (fs, weather);
+        chordOn (w, true);
+        w.e->noteOn (21, 127);
+        w.advanceTo (1.003);
+        const size_t e0 = w.pos();
+        handleCC (*w.e, 120, 0);
+        w.advanceTo (1.5);
+        Rig only (fs, weather);
+        only.advanceTo (1.5);
+        const double before = clickLevel (w, e0 - w.ms (10.0), e0);
+        const double after = clickLevel (w, e0, e0 + w.ms (10.0));
+        const double sound = w.levelDb (1.1, 1.5), rain = only.levelDb (1.1, 1.5);
+        std::printf ("  CC120 with the weather: click level %.2e before, %.2e after (%+.1f dB); weather %.1f dB, weather alone %.1f dB\n",
+                     before, after, 20.0 * std::log10 (after / before), sound, rain);
+        HCHECK (after <= before * 2.0, "no click above the pre-event level + 6 dB (%.2e against %.2e)", after, before);
+        // The largest single step too (a cut is one step), against the 10 ms before. Negative control: the same
+        // event as a hard cut (allSoundOff) must be flagged by it.
+        auto stepOf = [&] (const Rig& x, size_t a, size_t b) { return std::max (maxStep (x.L, a, b), maxStep (x.R, a, b)); };
+        const double stepBefore = stepOf (w, e0 - w.ms (10.0), e0), stepAfter = stepOf (w, e0, e0 + w.ms (10.0));
+        Rig hard (fs, weather);
+        chordOn (hard, true);
+        hard.e->noteOn (21, 127);
+        hard.advanceTo (1.003);
+        hard.e->allSoundOff();
+        hard.advanceTo (1.1);
+        const double stepHard = stepOf (hard, e0, e0 + w.ms (10.0));
+        std::printf ("  largest step %.2e before, %.2e after the fade, %.2e after a hard cut\n", stepBefore, stepAfter, stepHard);
+        HCHECK (stepAfter <= stepBefore * 2.0, "no step above the pre-event step + 6 dB (%.2e against %.2e)", stepAfter, stepBefore);
+        HCHECK (stepHard > stepBefore * 2.0, "negative control: a hard cut must exceed the step line (%.2e against %.2e)", stepHard, stepBefore);
+        HCHECK (std::abs (sound - rain) < 6.0, "the weather keeps sounding (%.1f dB, alone %.1f dB)", sound, rain);
+
+        // A note-on inside the fade ends it at once and plays.
+        Rig q (fs, quiet);
+        q.e->noteOn (60, 100);
+        q.advanceTo (0.5);
+        handleCC (*q.e, 120, 0);
+        q.render (q.ms (1.0));
+        q.e->noteOn (64, 100);
+        q.advanceTo (1.0);
+        HCHECK (q.finite() && q.levelDb (0.8, 1.0) > -70.0, "a note-on during the fade plays (%.1f dB)", q.levelDb (0.8, 1.0));
+    }
+
+    //--- CC123: every key released, pedals lifted, the release noise plays, no voice held ---------------------------
+    {
+        const double fs = 48000.0;
+        auto run = [&] (bool cc, bool noises, bool softFirst)
+        {
+            auto r = std::make_unique<Rig> (fs, quiet);
+            r->e->setModelNoises (noises, true);
+            r->e->setReleaseResonance (noises, true);
+            if (softFirst)
+                r->e->setSoftPedal (true);
+            chordOn (*r, true);
+            r->advanceTo (1.0);
+            if (cc)
+                handleCC (*r->e, 123, 0);
+            r->advanceTo (4.0);
+            return r;
+        };
+        const auto held = run (false, true, false), freed = run (true, true, false), silent = run (true, false, false);
+        std::printf ("  CC123: chord at 3.5 s %.1f dB held, %.1f dB after all-notes-off\n", held->levelDb (3.5, 4.0), freed->levelDb (3.5, 4.0));
+        HCHECK (freed->levelDb (3.5, 4.0) < held->levelDb (3.5, 4.0) - 20.0, "all keys are released, the pedal lifted");
+        double diff = 0.0;
+        for (size_t i = freed->ms (1000.0); i < freed->ms (1500.0); ++i)
+            diff += std::abs ((double) freed->L[i] - (double) silent->L[i]);
+        HCHECK (diff > 0.0, "the release noise plays after CC123");
+        HCHECK (freed->same (*silent, freed->ms (1000.0)), "before CC123 the release switches change nothing");
+        // The pedal is up: a key struck and released afterwards is damped (a pedal still down would hold it).
+        Rig a (fs, quiet), b (fs, quiet);
+        a.e->setSustainPedal (true);
+        b.e->setSustainPedal (true);
+        for (auto* r : { &a, &b })
+        {
+            r->e->noteOn (72, 100);
+            r->advanceTo (0.2);
+        }
+        handleCC (*a.e, 123, 0);
+        for (auto* r : { &a, &b })
+        {
+            r->e->noteOn (48, 100);
+            r->advanceTo (0.4);
+            r->e->noteOff (48);
+            r->advanceTo (2.4);
+        }
+        HCHECK (a.levelDb (2.0, 2.4) < b.levelDb (2.0, 2.4) - 20.0, "CC123 lifted the pedal (%.1f against %.1f dB)", a.levelDb (2.0, 2.4), b.levelDb (2.0, 2.4));
+        // The soft pedal too.
+        Rig c (fs, quiet), d (fs, quiet);
+        c.e->setSoftPedal (true);
+        handleCC (*c.e, 123, 0);
+        handleCC (*d.e, 123, 0);
+        for (auto* r : { &c, &d })
+        {
+            r->advanceTo (0.2);
+            r->e->noteOn (64, 100);
+            r->advanceTo (1.0);
+        }
+        HCHECK (c.same (d), "CC123 lifted the soft pedal");
+        // No voice held after: idle within 30 s.
+        Rig z (fs, quiet);
+        chordOn (z, true);
+        z.advanceTo (0.5);
+        handleCC (*z.e, 123, 0);
+        double idleAt = -1.0;
+        for (int s = 1; s <= 30 && idleAt < 0.0; ++s)
+        {
+            z.advanceTo (0.5 + s);
+            if (z.e->getTelemetry().activeVoices == 0 && z.e->getBody().isIdle())
+                idleAt = (double) s;
+        }
+        HCHECK (idleAt > 0.0, "no voice is held after CC123 (idle within 30 s)");
+    }
+
+    //--- CC121: pedals up, held keys keep sounding ------------------------------------------------------------------
+    {
+        const double fs = 48000.0;
+        auto run = [&] (bool cc, bool pedal)
+        {
+            auto r = std::make_unique<Rig> (fs, quiet);
+            if (pedal)
+                r->e->setSustainPedal (true);
+            r->e->noteOn (60, 100);
+            r->e->noteOn (64, 100);
+            r->advanceTo (0.3);
+            r->e->noteOff (64);
+            r->advanceTo (1.0);
+            if (cc)
+                handleCC (*r->e, 121, 0);
+            r->advanceTo (3.0);
+            return r;
+        };
+        const auto reference = run (false, false), reset = run (true, true), pedalHeld = run (false, true);
+        std::printf ("  CC121: held C4 at 2.5 s %.1f dB (reference %.1f), pedal still down %.1f\n", reset->levelDb (2.5, 3.0),
+                     reference->levelDb (2.5, 3.0), pedalHeld->levelDb (2.5, 3.0));
+        HCHECK (std::abs (reset->levelDb (2.5, 3.0) - reference->levelDb (2.5, 3.0)) < 2.0, "the held key keeps sounding after CC121");
+        HCHECK (reset->levelDb (2.5, 3.0) < pedalHeld->levelDb (2.5, 3.0) - 1.0, "CC121 lifted the pedal: the released key is damped");
+        reset->e->noteOff (60);
+        reset->advanceTo (4.5);
+        HCHECK (reset->levelDb (4.2, 4.5) < reset->levelDb (2.5, 3.0) - 30.0, "the key is released normally afterwards");
+    }
+
+    //--- notes: V0, repeats, stuck notes ---------------------------------------------------------------------------
+    {
+        const double fs = 48000.0;
+        Rig a (fs, quiet), b (fs, quiet);
+        for (auto* r : { &a, &b })
+        {
+            r->e->noteOn (60, 100);
+            r->advanceTo (0.5);
+        }
+        a.e->noteOn (60, 0);
+        b.e->noteOff (60);
+        a.advanceTo (2.0);
+        b.advanceTo (2.0);
+        HCHECK (a.same (b), "note-on velocity 0 is a note-off");
+
+        Rig rep (fs, quiet);
+        for (int i = 0; i < 10; ++i)
+        {
+            rep.e->noteOn (60, 90);
+            rep.render (rep.ms (20.0));
+            HCHECK (rep.e->getTelemetry().activeVoices <= 1, "repeated note-on keeps one voice (%d)", rep.e->getTelemetry().activeVoices);
+        }
+        HCHECK (rep.e->getTelemetry().strikeCount == 10, "ten strikes counted");
+
+        Rig stuck (fs, quiet);
+        stuck.e->noteOn (60, 100);
+        stuck.render (stuck.ms (100.0));
+        stuck.e->noteOn (60, 100);
+        stuck.render (stuck.ms (100.0));
+        stuck.e->noteOff (60);
+        double idleAt = -1.0;
+        for (int s = 1; s <= 40 && idleAt < 0.0; ++s)
+        {
+            stuck.render ((size_t) fs);
+            if (stuck.e->getTelemetry().activeVoices == 0 && stuck.e->getBody().isIdle())
+                idleAt = (double) s;
+        }
+        HCHECK (idleAt > 0.0, "one note-off after two note-ons leaves no stuck voice (idle at %.0f s)", idleAt);
+
+        // 20 Hz repeats for 10 s on three keys (weather at defaults): finite, peak <= 1.
+        const EngineParams weather;
+        Rig fast (fs, weather);
+        fast.e->setSustainPedal (true);
+        int maxVoices = 0;
+        const int keys[] = { 28, 64, 100 };
+        for (int i = 0; i < 200; ++i)
+        {
+            fast.e->noteOn (keys[i % 3], 127);
+            fast.render (fast.ms (50.0));
+            maxVoices = std::max (maxVoices, fast.e->getTelemetry().activeVoices);
+        }
+        std::printf ("  20 Hz repeats for 10 s: peak %.3f, at most %d voices\n", fast.peak(), maxVoices);
+        HCHECK (fast.finite() && fast.peak() <= 1.0, "20 Hz repeats stay finite, peak %.3f <= 1", fast.peak());
+        HCHECK (maxVoices <= 3, "at most one voice per key (%d for three keys)", maxVoices);
+    }
+
+    //--- 64-voice stealing --------------------------------------------------------------------------------------------
+    {
+        const double fs = 48000.0;
+        Rig r (fs, quiet);
+        r.e->setSustainPedal (true);
+        int maxVoices = 0;
+        std::vector<int> keys;
+        for (int i = 0; i < 200; ++i)
+        {
+            const int key = 21 + (i * 37) % 88;
+            keys.push_back (key);
+            r.e->noteOn (key, 20 + (i * 53) % 108);
+            r.render (r.ms (5.0), 240);
+            maxVoices = std::max (maxVoices, r.e->getTelemetry().activeVoices);
+        }
+        r.advanceTo (3.0);
+        std::printf ("  200 notes in 1 s with the pedal: %d voices at most, %u strikes, %d queued after 2 s, peak %.3f\n", maxVoices,
+                     r.e->getTelemetry().strikeCount, r.e->getPendingNotes(), r.peak());
+        HCHECK (maxVoices <= PetrichorEngine::kMaxVoices, "at most 64 voices (%d)", maxVoices);
+        HCHECK (r.e->getTelemetry().strikeCount == 200, "200 strikes counted (%u)", r.e->getTelemetry().strikeCount);
+        HCHECK (r.e->getPendingNotes() == 0, "every queued note started (%d waiting)", r.e->getPendingNotes());
+        HCHECK (r.finite() && r.peak() <= 1.0, "finite, peak %.3f <= 1", r.peak());
+        for (int key : keys)
+            r.e->noteOff (key);
+        r.e->setSustainPedal (false);
+        double idleAt = -1.0;
+        for (int s = 1; s <= 60 && idleAt < 0.0; ++s)
+        {
+            r.render ((size_t) fs);
+            if (r.e->getTelemetry().activeVoices == 0 && r.e->getBody().isIdle())
+                idleAt = (double) s;
+        }
+        std::printf ("  idle %.0f s after the pedal up and the note-offs\n", idleAt);
+        HCHECK (idleAt > 0.0, "all idle within 60 s after pedal up and the note-offs");
+    }
+
+    //--- keys outside 21-108 --------------------------------------------------------------------------------------------
+    {
+        double worstHz = 0.0;
+        int maxModes = 0;
+        std::vector<int> outside;
+        for (int k = 0; k <= 20; ++k)   outside.push_back (k);
+        for (int k = 109; k <= 127; ++k) outside.push_back (k);
+        for (double fs : { 44100.0, 192000.0 })
+        {
+            double peak = 0.0;
+            bool finite = true;
+            for (int character = 0; character < 2; ++character)
+            {
+                EngineParams p;
+                p.character = (float) character;
+                for (int key : outside)
+                    for (int vel : { 1, 64, 127 })
+                    {
+                        PianoVoice v;
+                        v.prepare (fs, 0x5EEDu);
+                        StrikeSettings s;
+                        s.character = (float) character;
+                        v.strike (key, (float) vel / 127.0f, s);
+                        for (int m = 0; m < v.getNumActiveModes(); ++m)
+                            worstHz = std::max (worstHz, (double) v.getModeHz (m) / fs);
+                        maxModes = std::max (maxModes, v.getNumActiveModes());
+                        HCHECK (v.getNumActiveModes() > 0 || vel == 1, "key %d V%d has modes", key, vel);
+
+                        Rig r (fs, p);
+                        r.e->noteOn (key, vel);
+                        r.render (r.ms (120.0));
+                        r.e->noteOff (key);
+                        r.render (r.ms (120.0));
+                        peak = std::max (peak, r.peak());
+                        finite = finite && r.finite();
+                    }
+            }
+            std::printf ("  keys 0-20 and 109-127 at %.1f kHz: peak %.3f, highest mode %.3f fs\n", fs / 1000.0, peak, worstHz);
+            HCHECK (finite && peak <= 1.0, "%.0f Hz: finite, peak %.3f <= 1", fs, peak);
+        }
+        HCHECK (worstHz <= 0.45, "no mode above 0.45 fs (highest %.3f)", worstHz);
+        HCHECK (maxModes > 0, "modes exist");
+    }
+}
+
+//------------------------------------------------------------------------------
+/** Plays a chord, both pedals down, for `seconds`. */
+void dirty (Rig& r, double seconds)
+{
+    r.e->setSustainPedal (true);
+    r.e->setSoftPedal (true);
+    r.e->noteOn (48, 100);
+    r.e->noteOn (60, 110);
+    r.e->noteOn (72, 90);
+    r.advanceTo (seconds);
+}
+
+void runPrepareReset()
+{
+    std::printf ("Host prepare() and reset()\n");
+    for (int character = 0; character < 2; ++character)
+    {
+        EngineParams params;
+        params.character = (float) character;
+        const size_t total = 96000;
+        std::vector<float> l1, r1;
+        {
+            PetrichorEngine e;
+            e.setParams (params);
+            e.prepare (48000.0, 512);
+            renderHost (e, { 512 }, sceneS (48000.0), params, total, l1, r1);
+        }
+        int identical = 0;
+        struct Variant { double firstRate; int firstBlock, secondBlock; double secondRate; };
+        const Variant variants[] = { { 44100.0, 256, 512, 48000.0 }, { 192000.0, 1024, 64, 48000.0 }, { 48000.0, 512, 512, 48000.0 },
+                                     { 96000.0, 128, 4096, 48000.0 } };
+        for (const auto& v : variants)
+        {
+            Rig r (v.firstRate, params, v.firstBlock);
+            dirty (r, 0.3);
+            r.e->prepare (v.secondRate, v.secondBlock);
+            std::vector<float> l2, r2;
+            renderHost (*r.e, { 512 }, sceneS (48000.0), params, total, l2, r2);
+            const bool same = l1 == l2 && r1 == r2;
+            HCHECK (same, "character %d: prepare(%.0f, %d) mid-note then prepare(%.0f, %d) and the scene is not a fresh prepare (null %.1f dB)",
+                    character, v.firstRate, v.firstBlock, v.secondRate, v.secondBlock, nullDb (l2, l1));
+            identical += same ? 1 : 0;
+        }
+        std::printf ("  character %d: 4 mid-note prepare() chains (rates, block sizes, both pedals down) vs a fresh prepare: %s\n", character,
+                     identical == 4 ? "bit-identical" : "DIFFER");
+    }
+
+    // The chain 192 k -> 44.1 k -> 96 k: finite, no allocation inside process().
+    {
+        std::unique_ptr<PetrichorEngine> e (new PetrichorEngine);
+        EngineParams params;
+        e->setParams (params);
+        std::vector<float> l (4096), r (4096);
+        long allocations = 0;
+        bool finite = true;
+        double peak = 0.0;
+        // The counter itself must work: a new[] while counting is seen.
+        gAllocations = 0;
+        gCountAllocations = true;
+        { std::unique_ptr<int[]> probe (new int[16]); probe[0] = 1; }
+        gCountAllocations = false;
+       #ifndef PETRICHOR_NO_ALLOC_HOOK
+        HCHECK (gAllocations.load() >= 1, "the allocation counter sees an operator new");
+       #endif
+        for (double fs : { 192000.0, 44100.0, 96000.0 })
+        {
+            e->prepare (fs, 4096);
+            for (int block : { 1, 7, 32, 512, 4096 })
+            {
+                e->setSustainPedal (true);
+                e->noteOn (36, 100);
+                e->noteOn (60, 127);
+                e->noteOn (84, 80);
+                gAllocations = 0;
+                gCountAllocations = true;
+                for (int i = 0; i < 4000 / block + 1; ++i)
+                    e->process (l.data(), r.data(), block);
+                gCountAllocations = false;
+                allocations += gAllocations.load();
+                for (int i = 0; i < block; ++i)
+                {
+                    finite = finite && std::isfinite (l[(size_t) i]) && std::isfinite (r[(size_t) i]);
+                    peak = std::max ({ peak, (double) std::abs (l[(size_t) i]), (double) std::abs (r[(size_t) i]) });
+                }
+                e->noteOff (60);
+                e->setSustainPedal (false);
+                e->allNotesOff();
+            }
+        }
+        std::printf ("  chain 192k -> 44.1k -> 96k, blocks 1..4096: %ld allocations inside process(), peak %.3f\n", allocations, peak);
+       #ifndef PETRICHOR_NO_ALLOC_HOOK
+        HCHECK (allocations == 0, "%ld allocations inside process()", allocations);
+       #endif
+        HCHECK (finite && peak <= 1.0, "finite, peak %.3f <= 1", peak);
+    }
+
+    // reset() mid-chord: the voices are silent within 5 ms, the next note plays, the weather continues.
+    {
+        const double fs = 48000.0;
+        Rig q (fs, weatherOff());
+        dirty (q, 0.6);
+        const size_t t0 = q.pos();
+        q.e->reset();
+        q.render (q.ms (5.0));
+        size_t lastNonZero = t0;
+        for (size_t i = t0; i < q.L.size(); ++i)
+            if (q.L[i] != 0.0f || q.R[i] != 0.0f)
+                lastNonZero = i + 1;
+        HCHECK (q.e->getTelemetry().activeVoices == 0 && q.e->getBody().isIdle(), "reset(): no voice, the body idle");
+        HCHECK (lastNonZero == t0, "reset(): exactly silent from the call (%.2f ms of sound)", (double) (lastNonZero - t0) / fs * 1000.0);
+        q.advanceTo (1.5);
+        HCHECK (q.levelDb (0.7, 1.5) < -200.0, "reset(): silent afterwards, combs included");
+        q.e->noteOn (60, 100);
+        q.advanceTo (2.0);
+        HCHECK (q.levelDb (1.6, 2.0) > -70.0, "reset(): the next note plays (%.1f dB)", q.levelDb (1.6, 2.0));
+        q.e->noteOff (60);
+        q.advanceTo (3.5);
+        HCHECK (q.levelDb (3.2, 3.5) < q.levelDb (1.6, 2.0) - 30.0, "reset(): the pedal is up, the note damps");
+
+        Rig w (fs, EngineParams{});
+        dirty (w, 0.6);
+        w.e->reset();
+        w.advanceTo (1.6);
+        HCHECK (w.e->getTelemetry().activeVoices == 0, "reset() with the weather: no voice");
+        HCHECK (w.levelDb (1.0, 1.6) > -60.0, "reset(): the weather continues (%.1f dB)", w.levelDb (1.0, 1.6));
+    }
+}
+
 } // namespace
 
 void testHostBlockSizes() { runBlockSizes(); }
 void testHostParamJumps() { runParamJumps(); }
+void testHostDenormals() { runDenormals(); }
+void testHostMidi() { runMidi(); }
+void testHostPrepareReset() { runPrepareReset(); }
 int checks()   { return nChecks; }
 int failures() { return nFailures; }
 

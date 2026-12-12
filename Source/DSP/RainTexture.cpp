@@ -31,9 +31,18 @@ void RainTexture::prepare (double sampleRate, uint32_t seed)
     hissR.reset();
     hissHpL.setCutoff (120.0f, fs);
     hissHpR.setCutoff (120.0f, fs);
+    hissHpL.reset();
+    hissHpR.reset();
     pinkL = pinkR = Pinker{};
     hissGain.reset (0.0f);
     smoothedRate = rainRate = grainRate = 0.0f;
+    // Everything else back to its power-on value (controlTick would overwrite most of it, but the first tick
+    // after a prepare must not see the last scene's).
+    lambda = 4.0f;
+    meanDiameter = meanImpactSpeed = windSpeed = 0.0f;
+    level = surface = 0.0f;
+    overlay = followFactor = 1.0f;
+    spectralLean = pianoCentroid = fusedKickCents = 0.0f;
 }
 
 void RainTexture::controlTick (const WindState& wind, const RainSettings& s, const PianoFollow& piano, float dt) noexcept

@@ -28,7 +28,11 @@ public:
     void reset (uint32_t seed) noexcept
     {
         noise.reset (seed);
-        smoothedMean = targetMean;
+        // The power-on state, whatever the wind was doing: calm, with the default turbulence and eddy size.
+        state = WindState{};
+        targetMean = smoothedMean = 0.0f;
+        intensity = 0.2f;
+        integralScale = 12.0f;
     }
 
     void setParameters (float meanSpeedMs, float turbulence01, float gustLengthM) noexcept
