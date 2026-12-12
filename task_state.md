@@ -501,13 +501,21 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - H2a round 2 (20cea32): reset() only raises the flag; processBlock clears before MIDI; prepareToPlay clears the flag;
   a thread test (1000 resets against 1000 blocks: finite, 0 allocations). Builder: 168 checks, 0 failures; pluginval
   10 SUCCESS. Director verification running (merge onto main, clean plug-in build).
+- H2a: pass; merged (2030365). Director, merge onto main (9341c4f) from a clean build: engine 0 warnings, 3033
+  checks, 0 failures; check_h2 PASS items 0-3 (0 warnings in Source/ and Tests/; state 41, hygiene 40, midi 87 checks,
+  0 failures); pluginval strictness 10 SUCCESS (25 test groups); Standalone runs under Xvfb; dist is one index.html.
+  Own check: the allocation counter counts operator new only (JUCE's HeapBlock uses malloc / realloc) and has no
+  self-check; gdb on processBlock (all threads) saw 7 allocations in 6247 blocks, every sample on JUCE's timer
+  thread, none on the audio thread, but the run timed out in the tail render. To H2b: intercept malloc / calloc /
+  realloc too, add a self-check, and look at keyboardState.processNextMidiBuffer growing the host's MidiBuffer (and
+  taking MidiKeyboardState's lock) on the audio thread.
 - Web test build 11 (B13) published to the same link. H1c class: code, large, script (start Opus 5.5 high as
   planned; H1a finished there in 2 rounds); builder started with a deterministic work gate in the default suite and
   the wall-clock pass behind `PetrichorTests cpu` (the machine is a shared VM).
 
 ## Next action
-- H2a: director verification, then merge. H1c (CPU spikes, Opus 5.5 high). H2b (automation through the relays,
-  editor lifecycle under Xvfb, pluginval 10 kept green). B14 (CPU, Wasm, release-block spikes), B15 (A/B page), B16
+- H1c (CPU spikes, Opus 5.5 high, running). H2b (automation through the relays, editor lifecycle under Xvfb,
+  pluginval 10 kept green, the allocation counter on malloc + a self-check, the UI keyboard's MIDI merge). B14 (CPU, Wasm, release-block spikes), B15 (A/B page), B16
   (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source; carried: F#7
   soft layers' early decay ~4 dB too slow (D1 F#7 layer 2 at 0.5 s +1.96 dB); a manual checklist of what the container
   cannot verify). Web test build republished after each verified merge (11: B13; https://claude.ai/artifact/SPXgyHpQhAN8x4WK51iJFp; 8 stays at its old link).
