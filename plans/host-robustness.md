@@ -48,6 +48,12 @@ Every item ends with 0 test failures, demos bit-identical (unless the item says 
    fields read the target. Sympathetic `setTuning` glides its delays (tau 20 ms) instead of jumping. `prepare()`
    snaps smoothed = target. Files: PetrichorEngine.h/.cpp, SympatheticResonance.h, PianoVoice.cpp (width ramp),
    PianoBody.cpp (width). Blocks 1 and 512 must still null (item 2 re-run).
+   H1d (plans/h1d.md): the control and the criterion are judged away from 1.0 s too. The negative control runs at 12
+   jump times from 1.0 s to 1.9 s (13 with 1.504 s) (on and off block boundaries), the smoothed jumps at 1.0, 1.024, 1.2105, 1.504 and 1.7 s,
+   and the step line is local (A's and B's largest step within +-8 ms of each frame, not over the whole 102 ms
+   window), which a far gust could use to hide a splice. Splices no larger than the weather's own largest step
+   (rare rain drops, gusts) cannot be told from it and are counted as hidden, not required. Not run at other times: the
+   rain's chance drops fail the frame line there; wind_timbre had a real step at 1.504 s: fixed in round 2 (SmoothedParams), see h1d.md.
    H1a (as built): frame line = 2 x max(A/B frames within +-8 ms, the weather-alone level: 0.66 s beside the chord, 7.5 s alone),
    step line = 2 x max(A/B in window, weather); frame by frame only printed (8/216 over: rain/wind draws, string phase). Negative
    control every run: hard splices A|B at the jump, real = step > 4 x A's and B's largest within +-8 ms: 18 real, 18 flagged.

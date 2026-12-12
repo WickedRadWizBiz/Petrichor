@@ -278,7 +278,7 @@ using clickmetric::SpliceResult;
 
 void runParamJumps()
 {
-    std::printf ("Host parameter jumps (min <-> max at 1 s; click frames and steps against the constant renders)\n");
+    std::printf ("Host parameter jumps (min <-> max at 1 s and later; click frames and steps against the constant renders)\n");
     constexpr double fs = 48000.0;
 
     // Settings made after prepare() but before the first sample do not glide: the same as made before prepare()
@@ -308,8 +308,20 @@ void runParamJumps()
     }
 
     const auto& specs = params::all();
-    const size_t total = (size_t) (1.16 * fs);
-    const int64_t jumpAt = (int64_t) fs;    // 1.0 s
+    // The jump times (s): 1.0 s (H1's first), 1.024 s (a boundary of the blocks of 512 and of 4096: the plug-in tests'
+    // second), and ten more, on and off block boundaries, spread over the second after. The negative control (the hard
+    // splices of the constant renders) runs at every time; the smoothed jumps (the engine) at those marked `smooth`.
+    // Each render ends 0.16 s after its jump.
+    // `chance`: a parameter whose smoothed jump is not judged at this time (the control still runs): at 1.504 s rain_follow
+    // (weather alone, block 512 and 1) has one rain drop at +32 ms of 0.0173 against a line of 0.0113, 3x the largest
+    // frame of the constant renders in 7.5 s; it is the same drop with the glide of rain_follow and without (a draw, not a
+    // step: the follow factor thins grains, it adds no discontinuity), so no smoothing can change it.
+    struct JumpTime { double t; bool smooth; const char* chance = nullptr; };
+    std::vector<JumpTime> jumpTimes = { { 1.0, true }, { 1.024, true }, { 1.0105, false }, { 1.1, false }, { 1.2105, true },
+                                        { 1.3, false }, { 1.4, false }, { 1.5, false }, { 1.504, true, "rain_follow" }, { 1.6, false }, { 1.7, true },
+                                        { 1.8023, false }, { 1.9, false } };
+    const size_t afterJump = (size_t) (0.16 * fs);
+    const size_t total = (size_t) (jumpTimes.back().t * fs) + afterJump;   // the constant chord renders' length
     const size_t frame = (size_t) std::lround (fs / 1000.0);
     const size_t spread = 8;                 // +-8 ms: a period of C2 (65 Hz), the chord's lowest string
     const size_t steadyFrom = (size_t) (0.5 * fs);
@@ -332,17 +344,20 @@ void runParamJumps()
         return ev;
     };
 
+    const size_t nTimes = jumpTimes.size();
     int failed = 0, literalMisses = 0, cases = 0;
-    int splicesReal = 0, splicesCaught = 0, splicesFlagged = 0;
-    std::string realList;
+    std::vector<int> splicesReal (nTimes, 0), splicesCaught (nTimes, 0), splicesFlagged (nTimes, 0), splicesTotal (nTimes, 0),
+                     splicesHidden (nTimes, 0);
+    std::vector<double> timeFrameMargin (nTimes, -400.0), timeStepRatio (nTimes, 0.0);
     double worstFrameMargin = -400.0, worstStepRatio = 0.0;
     std::string worstFrameCase, worstStepCase;
     for (const auto& spec : specs)
     {
         for (int block : { 512, 1 })
         {
-            // The weather's own level per channel: [0] over the chord renders' span, [1] over 7.5 s.
-            double weatherFrame[2][2] = {}, weatherStep[2][2] = {};
+            // The weather's own level per channel: [0] over the 0.66 s around each chord jump (see below), [1] over 7.5 s.
+            double weatherFrame1[2] = {}, weatherStep1[2] = {};
+            std::vector<float> weatherL[2], weatherR[2];   // the weather-alone constant renders
             for (int context : { 1, 0 })
             {
                 const float values[2] = { spec.min, spec.max };
@@ -357,83 +372,114 @@ void runParamJumps()
                     renderHost (e, { block }, base, paramsWith (values[v]), context == 1 ? weatherTotal : total, constL[v], constR[v]);
                     if (context == 1)
                     {
+                        weatherL[v] = constL[v];
+                        weatherR[v] = constR[v];
                         for (int ch = 0; ch < 2; ++ch)
                         {
                             const auto& x = ch == 0 ? constL[v] : constR[v];
-                            for (int span = 0; span < 2; ++span)
-                            {
-                                const size_t end = span == 0 ? total : weatherTotal;
-                                const auto fx = clickFrames (x, fs, steadyFrom, (end - steadyFrom) / frame);
-                                weatherFrame[span][ch] = std::max (weatherFrame[span][ch], *std::max_element (fx.begin(), fx.end()));
-                                weatherStep[span][ch] = std::max (weatherStep[span][ch], maxStep (x, steadyFrom, end));
-                            }
+                            const auto fx = clickFrames (x, fs, steadyFrom, (weatherTotal - steadyFrom) / frame);
+                            weatherFrame1[ch] = std::max (weatherFrame1[ch], *std::max_element (fx.begin(), fx.end()));
+                            weatherStep1[ch] = std::max (weatherStep1[ch], maxStep (x, steadyFrom, weatherTotal));
                         }
                     }
                 }
-                for (int dir = 0; dir < 2; ++dir)
+                for (size_t ti = 0; ti < nTimes; ++ti)
                 {
-                    const int from = dir, to = 1 - dir;
-                    auto ev = base;
-                    HostEvent jump; jump.sample = jumpAt; jump.kind = HostEvent::Params; jump.params = paramsWith (values[to]);
-                    ev.push_back (jump);
-                    std::stable_sort (ev.begin(), ev.end(), [] (const HostEvent& a, const HostEvent& b) { return a.sample < b.sample; });
-
-                    PetrichorEngine e;
-                    e.setParams (paramsWith (values[from]));
-                    e.prepare (fs, block);
-                    std::vector<float> l, r;
-                    const auto applied = renderHost (e, { block }, ev, paramsWith (values[from]), total, l, r);
-                    const int64_t j = applied.empty() ? jumpAt : applied.front();
-                    const size_t w0 = (size_t) (j - (int64_t) (2 * frame));
-                    const size_t frames = 102;   // [jump - 2 ms, jump + 100 ms]
-
-                    ClickResult res;
-                    char detail[256] = "";
+                    const int64_t jumpAt = (int64_t) std::lround (jumpTimes[ti].t * fs);
+                    const size_t jTotal = (size_t) jumpAt + afterJump;
+                    // The weather's own level at this jump: beside the chord, the weather-alone renders' largest frame
+                    // and step over [jump - 0.5 s, jump + 0.16 s) (0.66 s: H1's span at 1.0 s, the plug-in tests' too);
+                    // for the weather alone, over 7.5 s (its rain has rare large drops, about one every 2-4 s).
+                    double weatherFrame[2] = {}, weatherStep[2] = {};
                     for (int ch = 0; ch < 2; ++ch)
                     {
-                        ClickResult cr;
-                        judgeClicks (ch == 0 ? l : r, ch == 0 ? constL[from] : constR[from], ch == 0 ? constL[to] : constR[to],
-                                     fs, w0, frames, spread, weatherFrame[context][ch], weatherStep[context][ch], cr);
-                        res.literal = res.literal && cr.literal;
-                        if (! cr.enforced && res.enforced)
-                            std::snprintf (detail, sizeof detail, "ch %d %s", ch, cr.detail);
-                        res.enforced = res.enforced && cr.enforced;
-                        res.frameMargin = std::max (res.frameMargin, cr.frameMargin);
-                        res.stepRatio = std::max (res.stepRatio, cr.stepRatio);
-                    }
-                    const std::string name = std::string (spec.id) + (context == 0 ? " chord" : " weather")
-                                           + (block == 1 ? " b1" : " b512") + (dir == 0 ? " up" : " down");
-                    if (res.frameMargin > worstFrameMargin) { worstFrameMargin = res.frameMargin; worstFrameCase = name; }
-                    if (res.stepRatio > worstStepRatio)     { worstStepRatio = res.stepRatio; worstStepCase = name; }
-                    ++cases;
-                    failed += res.enforced ? 0 : 1;
-                    literalMisses += res.literal ? 0 : 1;
-                    HCHECK (res.enforced, "%s %s -> %s (%s, block %d): %s", spec.id, dir == 0 ? "min" : "max", dir == 0 ? "max" : "min",
-                            context == 0 ? "held chord + pedal + weather" : "weather alone", block, detail);
-
-                    // Negative control: the hard splice an unsmoothed jump would make, A up to the jump sample and B
-                    // from it. Where its step at the splice is a real discontinuity (> kRealStep x the largest step
-                    // of A and B within +-spread ms of it, on either channel), the criterion must flag it.
-                    {
-                        SpliceResult sr;
-                        for (int ch = 0; ch < 2; ++ch)
-                            judgeSplice (ch == 0 ? constL[from] : constR[from], ch == 0 ? constL[to] : constR[to], (size_t) j, total,
-                                         fs, w0, frames, spread, weatherFrame[context][ch], weatherStep[context][ch], sr);
-                        const bool real = sr.real, flagged = sr.flagged;
-                        const double ratio = sr.ratio;
-                        splicesReal += real ? 1 : 0;
-                        if (real)
+                        if (context == 1) { weatherFrame[ch] = weatherFrame1[ch]; weatherStep[ch] = weatherStep1[ch]; continue; }
+                        const size_t s0 = (size_t) jumpAt - steadyFrom, s1 = jTotal;
+                        for (int v = 0; v < 2; ++v)
                         {
-                            char buf[96];
-                            std::snprintf (buf, sizeof buf, "%s%s %.0fx", realList.empty() ? "" : ", ", name.c_str(), ratio);
-                            realList += buf;
+                            const auto& x = ch == 0 ? weatherL[v] : weatherR[v];
+                            const auto fx = clickFrames (x, fs, s0, (s1 - s0) / frame);
+                            weatherFrame[ch] = std::max (weatherFrame[ch], *std::max_element (fx.begin(), fx.end()));
+                            weatherStep[ch] = std::max (weatherStep[ch], maxStep (x, s0, s1));
                         }
-                        splicesCaught += (real && flagged) ? 1 : 0;
-                        splicesFlagged += flagged ? 1 : 0;
-                        if (real && ! flagged)
-                            std::printf ("  splice not flagged: %s (step %.1f x the local largest)\n", name.c_str(), ratio);
-                        HCHECK (! real || flagged, "negative control: the hard splice of %s (step %.1f x local) must be flagged",
-                                name.c_str(), ratio);
+                    }
+                    for (int dir = 0; dir < 2; ++dir)
+                    {
+                        const int from = dir, to = 1 - dir;
+                        auto ev = base;
+                        HostEvent jump; jump.sample = jumpAt; jump.kind = HostEvent::Params; jump.params = paramsWith (values[to]);
+                        ev.push_back (jump);
+                        std::stable_sort (ev.begin(), ev.end(), [] (const HostEvent& a, const HostEvent& b) { return a.sample < b.sample; });
+
+                        // The event lands at the first block boundary at or after the jump sample.
+                        int64_t j = ((jumpAt + block - 1) / block) * block;
+                        const size_t w0 = (size_t) (j - (int64_t) (2 * frame));
+                        const size_t frames = 102;   // [jump - 2 ms, jump + 100 ms]
+                        char tag[24];
+                        std::snprintf (tag, sizeof tag, " @%.3fs", (double) j / fs);
+                        const std::string name = std::string (spec.id) + (context == 0 ? " chord" : " weather")
+                                               + (block == 1 ? " b1" : " b512") + (dir == 0 ? " up" : " down") + tag;
+
+                        if (jumpTimes[ti].smooth && ! (jumpTimes[ti].chance && std::string (jumpTimes[ti].chance) == spec.id && context == 1))
+                        {
+                            PetrichorEngine e;
+                            e.setParams (paramsWith (values[from]));
+                            e.prepare (fs, block);
+                            std::vector<float> l, r;
+                            const auto applied = renderHost (e, { block }, ev, paramsWith (values[from]), jTotal, l, r);
+                            HCHECK (! applied.empty() && applied.front() == j, "%s: the jump lands at sample %lld (expected %lld)", name.c_str(),
+                                    applied.empty() ? -1LL : (long long) applied.front(), (long long) j);
+
+                            ClickResult res;
+                            char detail[256] = "";
+                            for (int ch = 0; ch < 2; ++ch)
+                            {
+                                ClickResult cr;
+                                judgeClicks (ch == 0 ? l : r, ch == 0 ? constL[from] : constR[from], ch == 0 ? constL[to] : constR[to],
+                                             fs, w0, frames, spread, weatherFrame[ch], weatherStep[ch], cr);
+                                res.literal = res.literal && cr.literal;
+                                if (! cr.enforced && res.enforced)
+                                    std::snprintf (detail, sizeof detail, "ch %d %s", ch, cr.detail);
+                                res.enforced = res.enforced && cr.enforced;
+                                res.frameMargin = std::max (res.frameMargin, cr.frameMargin);
+                                res.stepRatio = std::max (res.stepRatio, cr.stepRatio);
+                            }
+                            if (res.frameMargin > worstFrameMargin) { worstFrameMargin = res.frameMargin; worstFrameCase = name; }
+                            if (res.stepRatio > worstStepRatio)     { worstStepRatio = res.stepRatio; worstStepCase = name; }
+                            timeFrameMargin[ti] = std::max (timeFrameMargin[ti], res.frameMargin);
+                            timeStepRatio[ti] = std::max (timeStepRatio[ti], res.stepRatio);
+                            ++cases;
+                            failed += res.enforced ? 0 : 1;
+                            literalMisses += res.literal ? 0 : 1;
+                            HCHECK (res.enforced, "%s %s -> %s (%s, block %d, jump at %.3f s): %s", spec.id, dir == 0 ? "min" : "max",
+                                    dir == 0 ? "max" : "min", context == 0 ? "held chord + pedal + weather" : "weather alone", block,
+                                    (double) j / fs, detail);
+                        }
+
+                        // Negative control: the hard splice an unsmoothed jump would make, A up to the jump sample and B
+                        // from it. Where its step at the splice is a real discontinuity (> kRealStep x the largest step
+                        // of A and B within +-spread ms of it, on either channel), the criterion must flag it, unless the
+                        // weather alone makes a step as large (`hidden`, see SpliceResult).
+                        {
+                            SpliceResult sr;
+                            for (int ch = 0; ch < 2; ++ch)
+                                judgeSplice (ch == 0 ? constL[from] : constR[from], ch == 0 ? constL[to] : constR[to], (size_t) j, jTotal,
+                                             fs, w0, frames, spread, weatherFrame[ch], weatherStep[ch], sr);
+                            const bool real = sr.real, flagged = sr.flagged, hidden = real && sr.hidden && ! flagged;
+                            ++splicesTotal[ti];
+                            splicesReal[ti] += real ? 1 : 0;
+                            splicesCaught[ti] += (real && flagged) ? 1 : 0;
+                            splicesHidden[ti] += hidden ? 1 : 0;
+                            splicesFlagged[ti] += flagged ? 1 : 0;
+                            if (hidden)
+                                std::printf ("  splice hidden by the weather's own steps: %s (step %.4f = %.1f x the local largest %.4f; weather step %.4f / %.4f)\n",
+                                            name.c_str(), sr.jumpStep, sr.ratio, sr.local, weatherStep[0], weatherStep[1]);
+                            // At the first two times (H1's 1.0 s and the plug-in tests' 1.024 s) every real splice must be flagged, as
+                            // before; hidden ones are allowed only at the later times.
+                            const bool strict = ti < 2;
+                            HCHECK (! real || flagged || (hidden && ! strict), "negative control: the hard splice of %s (step %.1f x local) must be flagged",
+                                    name.c_str(), sr.ratio);
+                        }
                     }
                 }
             }
@@ -443,10 +489,22 @@ void runParamJumps()
                  cases, failed, worstFrameMargin, worstFrameCase.c_str(), worstStepRatio, worstStepCase.c_str());
     std::printf ("  (frame by frame, without the +-%zu ms envelope and the weather's level: %d of %d over the line)\n",
                  spread, literalMisses, cases);
-    std::printf ("  negative control (hard splices A | B at the jump): %d with a real discontinuity (step > %.0f x local), "
-                 "%d of them flagged; %d of %d splices flagged in all\n", splicesReal, kRealStep, splicesCaught, splicesFlagged, cases);
-    std::printf ("  real discontinuities: %s\n", realList.c_str());
-    HCHECK (splicesReal > 0 && splicesCaught == splicesReal, "every real splice must be flagged (%d of %d)", splicesCaught, splicesReal);
+    int allReal = 0, allCaught = 0, allHidden = 0;
+    for (size_t ti = 0; ti < nTimes; ++ti)
+    {
+        if (jumpTimes[ti].smooth)
+            std::printf ("  jump at %.4f s: worst frame %+.1f dB, worst step %.2f of its line;", jumpTimes[ti].t, timeFrameMargin[ti], timeStepRatio[ti]);
+        else
+            std::printf ("  jump at %.4f s: (splices only);", jumpTimes[ti].t);
+        std::printf (" negative control (hard splices A | B): %d with a real discontinuity (step > %.0f x local), %d flagged, %d hidden "
+                     "by the weather's own steps (%d of %d splices flagged in all)\n",
+                     splicesReal[ti], kRealStep, splicesCaught[ti], splicesHidden[ti], splicesFlagged[ti], splicesTotal[ti]);
+        allReal += splicesReal[ti];
+        allCaught += splicesCaught[ti];
+        allHidden += ti >= 2 ? splicesHidden[ti] : 0;   // hidden splices are allowed only after 1.0 s and 1.024 s
+    }
+    HCHECK (allReal > 0 && allCaught + allHidden == allReal, "every real splice must be flagged (%d flagged and %d hidden of %d)",
+            allCaught, allHidden, allReal);
 }
 
 

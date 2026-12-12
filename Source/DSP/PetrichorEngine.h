@@ -176,7 +176,7 @@ private:
     struct SmoothedParams
     {
         float stereoWidth = 0.7f, tuningA4Hz = 440.0f, resonance = 0.5f, character = 0.0f;
-        float rainLevel = 0.35f, rainBlend = 0.5f, windBlend = 0.7f, turbulence = 0.35f, pianoLevelDb = 0.0f, masterDb = -2.0f;
+        float rainLevel = 0.35f, rainBlend = 0.5f, windBlend = 0.7f, windTimbre = 0.4f, turbulence = 0.35f, pianoLevelDb = 0.0f, masterDb = -2.0f;
     };
     static SmoothedParams smoothedFrom (const EngineParams& p) noexcept;
     void advanceSmoothing (float dt) noexcept;
