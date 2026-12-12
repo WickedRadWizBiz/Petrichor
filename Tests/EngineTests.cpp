@@ -447,6 +447,63 @@ void testVelocityIsDistance()
     CHECK (close > 2.0 * far, "close crack vs distant thud: %f / %f", close, far);
 }
 
+/** Air absorption on Piano I's three classes (B13): the strings (S), the body bank (G) and the strike modes (K) each
+    carry e^{-alpha(f) x} per mode, so a note struck from a distance (velocity is distance) has, class by class,
+    exactly the spectrum of the near note with every frequency weighted by atmos::absorptionGain. The classes are
+    isolated by difference (the model is linear): G = (S + G) - S, K = (S + K) - S. */
+void testAbsorptionOnClasses()
+{
+    std::printf ("Atmospheric absorption: per-mode gain on the strings, the body and the strike modes\n");
+    constexpr size_t kLen = (size_t) 1 << 15; // 0.68 s from the strike
+    const float kDistance = 8000.0f;
+    auto renderClasses = [&] (int key, int vel, float absorption, bool body, bool strike) {
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        EngineParams p = dryParams();
+        p.airAbsorption = absorption;
+        p.stormDistanceM = kDistance;
+        e.setParams (p);
+        e.setModelClasses (body, strike);
+        std::vector<float> l, r;
+        render (e, 0.75, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, vel); });
+        return mono (l, r);
+    };
+    auto minus = [] (std::vector<float> a, const std::vector<float>& b) {
+        for (size_t i = 0; i < a.size(); ++i) a[i] -= b[i];
+        return a;
+    };
+    for (int key : { 36, 60, 84 })
+    {
+        const int vel = 70;
+        const float x = atmos::velocityToDistance ((float) vel, kDistance); // the engine's own distance, absorption 1
+        struct Case { const char* name; std::vector<float> near, far; };
+        const auto nearS = renderClasses (key, vel, 0.0f, false, false), farS = renderClasses (key, vel, 1.0f, false, false);
+        const auto nearG = minus (renderClasses (key, vel, 0.0f, true, false), nearS);
+        const auto farG = minus (renderClasses (key, vel, 1.0f, true, false), farS);
+        const auto nearK = minus (renderClasses (key, vel, 0.0f, false, true), nearS);
+        const auto farK = minus (renderClasses (key, vel, 1.0f, false, true), farS);
+        const Case cases[3] = { { "strings", nearS, farS }, { "body", nearG, farG }, { "strike", nearK, farK } };
+        for (const auto& c : cases)
+        {
+            const auto A = magnitudeSpectrum (c.near, 0, kLen), B = magnitudeSpectrum (c.far, 0, kLen);
+            double near = 0.0, far = 0.0, predicted = 0.0;
+            for (size_t k = 1; k < A.size(); ++k)
+            {
+                const double f = (double) k * kFs / (double) kLen, g = atmos::absorptionGain ((float) f, x);
+                near += A[k] * A[k];
+                far += B[k] * B[k];
+                predicted += A[k] * A[k] * g * g;
+            }
+            const double measuredDb = 10.0 * std::log10 (far / near), predictedDb = 10.0 * std::log10 (predicted / near);
+            std::printf ("  key %d V%d, %.0f m, %s: absorbed power %.2f dB, predicted %.2f dB\n", key, vel, x, c.name,
+                         measuredDb, predictedDb);
+            CHECK (near > 0.0 && predictedDb < -0.3, "key %d %s: the near note sounds and the distance matters", key, c.name);
+            CHECK (std::abs (measuredDb - predictedDb) < 0.3, "key %d %s: per-mode absorption (%.2f dB against %.2f dB)", key,
+                   c.name, measuredDb, predictedDb);
+        }
+    }
+}
+
 /** The worst |level difference| (dB) between two renders in 300 ms frames where the reference is within
     40 dB of its loudest frame (the fused storm's level check). */
 double worstFrameDb (const std::vector<float>& reference, const std::vector<float>& variant)
@@ -2745,6 +2802,7 @@ int main (int argc, char** argv)
     RUN (testKolmogorovSpectrum);
     RUN (testPitchAndInharmonicity);
     RUN (testVelocityIsDistance);
+    RUN (testAbsorptionOnClasses);
     RUN (testThunderIsOnlyTheStrike);
     RUN (testThunderRumbleModulates);
     RUN (testPianoIIsSynthesised);
