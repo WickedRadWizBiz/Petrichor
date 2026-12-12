@@ -447,6 +447,16 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   level calibration to the analysis (gain to the recorded level at each layer centre on S, G and K; XFAD recomputed),
   which should also close V1's carried F#7 / C8 layer-1 item; D1 must lose no cell.
 
+- H1a round 1 (Opus 5.5 high; WIP 92e00fc on its worktree branch): Tests/HostTests.cpp (harness, block sizes,
+  parameter jumps; `PetrichorTests host` filter); engine: gain smoothing per control tick (F1), rain drawn per tick
+  (F2), Piano I pole corrections at tick ends (block 1 had -63 dB), 20 ms per-tick glide on the F3 list + piano_level,
+  master, turbulence (the one real click); combs glide per sample. Builder's numbers: 2234 checks, 0 failures; block
+  sizes worst -127 dB (Piano II exact); 144 --note renders, both --events and demos 01/04/05/07 bit-identical, 02/03/06
+  differ only from their automation on; calibrate identical; K1 0.67 / 0.93. Jump test passes only on an envelope
+  rule (A/B +-8 ms envelope + the weather's level); the plan's frame-by-frame rule fails 8 of 216 on random weather
+  draws and string phase. Director: the plan's rule is ill-posed for stochastic content; round 2 adds a negative
+  control (hard A|B splices must all be flagged) before the envelope rule is accepted.
+
 ## Next action
 - B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
   (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
