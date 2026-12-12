@@ -466,6 +466,11 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   7.71 / 7.41 s against 7.56 / 6.91 (shared machine). Own negative control: HostTests.cpp built against main's engine
   (no smoothing) fails testHostParamJumps on stereo_width at block 1 only (2 failures), its splices 19 of 19 flagged.
 
+- H2 environment prepared by the director (container only): the README's Linux packages installed (webkit2gtk-4.1
+  2.52.6, gtk+-3.0 3.24.41, alsa 1.2.11); JUCE 8.0.9 cloned to scratchpad/host/JUCE-8.0.9 (pass
+  -DFETCHCONTENT_SOURCE_DIR_JUCE); pluginval 1.0.4 at scratchpad/host/pluginval/pluginval. H1b (Sonnet 5.5 medium,
+  items 4 / 6 / 7) running; H1c (CPU spikes, Opus 5.5 high) waits for a quieter machine (after B13).
+
 ## Next action
 - B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
   (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
