@@ -10,6 +10,11 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 - 2026-12-10: Lightning "can be random though it should be off in the distance and striking the ground up front".
 - 2026-12-10: Brief approved (done = blind A/B page + 1/3-oct <= 2 dB, partial envelopes <= 1.5 dB, tests 0 failures,
   thunder rumble >= 20 dB under the note at defaults, C4+ hear only the strike); process files committed with the work.
+- 2026-12-12: B13 onward in loops "until this behaves more like a flagship VST product from a major company"; brief
+  (rewriter Opus 5.5 high): B13 as planned, then engine host robustness (every sample rate and block size, no clicks
+  on parameter jumps, denormals, CPU spikes, MIDI edge cases), then the plug-in (state round trip with a version tag,
+  pluginval strictness 10 headless), then B14-B16. User: no new product features for now (no presets, bypass
+  parameter or pitch bend).
 
 ## Classes (logged before round 1)
 - R1 research (methods, sources): non-code, normal, check judgment. Generator Sonnet 5.5 medium, judge Opus 5.5 medium.
@@ -419,6 +424,10 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   -0.3 / +0.1 / +0.4 dB (B13 recalibrates). Own spot check (Welch): F#5 L5 / L8 / L11 39-50 Hz late -6.1 / -4.0 /
   -1.0 -> -5.6 / -3.3 / -0.8 dB; F#6 L7 / L8 2-2.5 kHz first 100 ms -9.1 / -9.2 -> -9.8 / -8.8; F#6 L4 at 2 s +7.0 ->
   -2.2. Kept out: the strings floor bound and the strike refit (V1 at F#7 / C8 layer 1 carried to B16's notes).
+
+- B13 class: code, normal, script (routing_stats: B1, B2 finished at Sonnet 5.5 medium in 1 round; < 10 items, start
+  tier unchanged). Builder Sonnet 5.5 medium in its own worktree; no model judge; director re-runs. Planner P3 (Opus
+  5.5 high, multi-stage) writes plans/host-robustness.md for the host-robustness and plug-in stages beside it.
 
 ## Next action
 - B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
