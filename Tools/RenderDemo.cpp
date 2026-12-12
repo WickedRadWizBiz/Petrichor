@@ -1,6 +1,6 @@
 // Offline renderer: plays scripted performances through the engine and writes WAV files.
 //   PetrichorRender <output-dir>            render the demo pieces
-//   PetrichorRender --calibrate [I/II] [step] print per-key loudness at a fixed velocity (0 = I, 1 = II), every step keys
+//   PetrichorRender --calibrate [I/II] [step] print per-key loudness at a fixed velocity (0 = I, 1 = II), every step keys, and their mean
 //   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character] [resonance] [width] [settled] [masterDb]
 //                                           one bare note, for measurement (after 10 ms of silence, so the onset
 //                                           can be trimmed like a recording's): factory defaults with the weather off (wind,
@@ -388,6 +388,8 @@ void thunderStrike (const std::string& dir)
 void calibrate (float character, int step)
 {
     std::printf ("key  rms_dB(0.5s, >100Hz)\n");
+    double sumDb = 0.0;
+    int count = 0;
     for (int key = 21; key <= 108; key += std::max (step, 1))
     {
         PetrichorEngine e;
@@ -414,8 +416,13 @@ void calibrate (float character, int step)
             const float y = h2.process (h1.process (0.5f * (l[i] + r[i])));
             sum += (double) y * y;
         }
-        std::printf ("%3d  %6.1f\n", key, 10.0 * std::log10 (sum / (double) n + 1e-20));
+        const double db = 10.0 * std::log10 (sum / (double) n + 1e-20);
+        sumDb += db;
+        ++count;
+        std::printf ("%3d  %6.1f\n", key, db);
     }
+    // The mean of the printed keys: Piano I's calibration target is -32 +- 0.5 dB over all 88 keys (step 1).
+    std::printf ("mean %6.2f dB over %d keys\n", sumDb / (double) std::max (count, 1), count);
 }
 
 } // namespace
