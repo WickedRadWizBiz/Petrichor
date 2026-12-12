@@ -109,6 +109,7 @@ PetrichorEngine::SmoothedParams PetrichorEngine::smoothedFrom (const EngineParam
     s.rainLevel    = p.rainLevel;
     s.rainBlend    = p.rainBlend;
     s.windBlend    = p.windBlend;
+    s.windTimbre   = p.windTimbre;
     s.turbulence   = p.turbulence;
     s.pianoLevelDb = p.pianoLevelDb;
     s.masterDb     = p.masterDb;
@@ -139,6 +140,7 @@ void PetrichorEngine::advanceSmoothing (float dt) noexcept
         glide (live.rainLevel,    target.rainLevel,    1.0e-6f);
         glide (live.rainBlend,    target.rainBlend,    1.0e-6f);
         glide (live.windBlend,    target.windBlend,    1.0e-6f);
+        glide (live.windTimbre,   target.windTimbre,   1.0e-6f);
         glide (live.turbulence,   target.turbulence,   1.0e-6f);
         glide (live.pianoLevelDb, target.pianoLevelDb, 1.0e-5f);
         glide (live.masterDb,     target.masterDb,     1.0e-5f);
@@ -584,7 +586,7 @@ void PetrichorEngine::controlTick (float dt) noexcept
     VoiceWindSettings vw;
     vw.fuse   = fuseAmount (live.windBlend);
     vw.pitch  = params.windPitch;
-    vw.timbre = params.windTimbre;
+    vw.timbre = live.windTimbre;
     const float rainKick = rain.getFusedKickCents();
 
     const StrikeSettings strikeSettings = makeStrikeSettings();

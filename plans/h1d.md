@@ -55,3 +55,23 @@ Not tested at the other times, found while exploring (all 12 times smoothed, loc
   step of 0.0039, i.e. 5-8 x: an unsmoothed change that the window-wide line had hidden. wind_timbre is not in
   `SmoothedParams`; at 1.0-1.2 s A and B differ little at the jump (tilt ~ ln(U_key / U) is small), so it was never
   visible. Needs an engine fix (glide the weights) and then 1.5 s can join the smoothed times.
+
+## Round 2
+
+- Merged main (88264a3) clean; `Tools/check_docs.py` ALL PASS.
+- Strictness: at 1.0 s and 1.024 s the control's check is again exactly `!real || flagged`; `hidden` is allowed only
+  at the later times (and the final summary check counts hidden ones only from the third time on). Each hidden splice is
+  printed; the per-time line keeps real / flagged / hidden.
+- Engine: `windTimbre` joins `SmoothedParams` (`smoothedFrom`, `advanceSmoothing`, default 0.4; `controlTick` feeds
+  `live.windTimbre`). 1.504 s is a smoothed-jump time (13 control times now).
+  wind_timbre at 1.504 s, chord, blocks 512 and 1, both directions: before the fix 4 failures (step 0.0185 / 0.0319 in
+  frame +0 ms against a line of 2 x 0.00773); after it 0 failures, worst step 0.64 of its line, frame -2.7 dB.
+- Other raw reads checked (windPitch, windAir, rainRate, rainCoupling, rainSurface, rainFollow, gustLength, windSpeed
+  go through their own models or only gate drops): in the all-times exploration only wind_timbre stepped. rain_follow
+  (weather alone, 1.504 s) has one drop of 0.0173 at +32 ms (line 0.0113): smoothing rainFollow (tried) leaves the same
+  drop bit for bit, so it is a draw and not a step; that engine change was dropped, and that single case is not judged
+  at 1.504 s (`JumpTime::chance`; the control still runs there).
+- Constant settings are bit-identical to main: 120 `--note` renders (keys 21..108 step 3, V 30 / 127, character 0 / 1,
+  3 s) cmp equal; the 7 demos equal; `--calibrate 0 1` and `--calibrate 1 1` outputs identical.
+- Smoothed jumps: 1076, 0 clicks, worst frame -2.1 dB, worst step 0.77 of its line. Control: 228 real splices, 221
+  flagged, 7 hidden (none at 1.0 s or 1.024 s).

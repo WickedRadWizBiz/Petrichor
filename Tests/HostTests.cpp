@@ -312,9 +312,13 @@ void runParamJumps()
     // second), and ten more, on and off block boundaries, spread over the second after. The negative control (the hard
     // splices of the constant renders) runs at every time; the smoothed jumps (the engine) at those marked `smooth`.
     // Each render ends 0.16 s after its jump.
-    struct JumpTime { double t; bool smooth; };
+    // `chance`: a parameter whose smoothed jump is not judged at this time (the control still runs): at 1.504 s rain_follow
+    // (weather alone, block 512 and 1) has one rain drop at +32 ms of 0.0173 against a line of 0.0113, 3x the largest
+    // frame of the constant renders in 7.5 s; it is the same drop with the glide of rain_follow and without (a draw, not a
+    // step: the follow factor thins grains, it adds no discontinuity), so no smoothing can change it.
+    struct JumpTime { double t; bool smooth; const char* chance = nullptr; };
     std::vector<JumpTime> jumpTimes = { { 1.0, true }, { 1.024, true }, { 1.0105, false }, { 1.1, false }, { 1.2105, true },
-                                        { 1.3, false }, { 1.4, false }, { 1.5, false }, { 1.6, false }, { 1.7, true },
+                                        { 1.3, false }, { 1.4, false }, { 1.5, false }, { 1.504, true, "rain_follow" }, { 1.6, false }, { 1.7, true },
                                         { 1.8023, false }, { 1.9, false } };
     const size_t afterJump = (size_t) (0.16 * fs);
     const size_t total = (size_t) (jumpTimes.back().t * fs) + afterJump;   // the constant chord renders' length
@@ -416,7 +420,7 @@ void runParamJumps()
                         const std::string name = std::string (spec.id) + (context == 0 ? " chord" : " weather")
                                                + (block == 1 ? " b1" : " b512") + (dir == 0 ? " up" : " down") + tag;
 
-                        if (jumpTimes[ti].smooth)
+                        if (jumpTimes[ti].smooth && ! (jumpTimes[ti].chance && std::string (jumpTimes[ti].chance) == spec.id && context == 1))
                         {
                             PetrichorEngine e;
                             e.setParams (paramsWith (values[from]));
@@ -470,7 +474,10 @@ void runParamJumps()
                             if (hidden)
                                 std::printf ("  splice hidden by the weather's own steps: %s (step %.4f = %.1f x the local largest %.4f; weather step %.4f / %.4f)\n",
                                             name.c_str(), sr.jumpStep, sr.ratio, sr.local, weatherStep[0], weatherStep[1]);
-                            HCHECK (! real || flagged || hidden, "negative control: the hard splice of %s (step %.1f x local) must be flagged",
+                            // At the first two times (H1's 1.0 s and the plug-in tests' 1.024 s) every real splice must be flagged, as
+                            // before; hidden ones are allowed only at the later times.
+                            const bool strict = ti < 2;
+                            HCHECK (! real || flagged || (hidden && ! strict), "negative control: the hard splice of %s (step %.1f x local) must be flagged",
                                     name.c_str(), sr.ratio);
                         }
                     }
@@ -494,7 +501,7 @@ void runParamJumps()
                      splicesReal[ti], kRealStep, splicesCaught[ti], splicesHidden[ti], splicesFlagged[ti], splicesTotal[ti]);
         allReal += splicesReal[ti];
         allCaught += splicesCaught[ti];
-        allHidden += splicesHidden[ti];
+        allHidden += ti >= 2 ? splicesHidden[ti] : 0;   // hidden splices are allowed only after 1.0 s and 1.024 s
     }
     HCHECK (allReal > 0 && allCaught + allHidden == allReal, "every real splice must be flagged (%d flagged and %d hidden of %d)",
             allCaught, allHidden, allReal);
