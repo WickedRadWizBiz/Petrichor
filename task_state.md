@@ -457,6 +457,15 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
   draws and string phase. Director: the plan's rule is ill-posed for stochastic content; round 2 adds a negative
   control (hard A|B splices must all be flagged) before the envelope rule is accepted.
 
+- H1a round 2: pass; merged. Negative control in testHostParamJumps: hard A|B splices at the jump, 18 with a real
+  discontinuity (step > 4x local), 18 flagged (42 of 216 in all); the frame-by-frame count is information (8 of 216).
+  The 13 ms one-pole on piano_level / master stays (it is the start-up ramp). Director, clean build of 8b56b9e: 0
+  warnings; 2451 checks, 0 failures; 146 --note / --events renders bit-identical to main; demos 01 / 04 / 05 / 07
+  identical, 02 / 03 / 06 differ only from their automation on (8.0 / 8.0 / 9.0 s; 1 s levels within 0.04 / 0.48 /
+  0.00 dB; 03 is new rain draws, residual -7.4 dB; 06 -140 dB); calibrate 0 and 1 identical; K1 0.67 / 0.93; CPU
+  7.71 / 7.41 s against 7.56 / 6.91 (shared machine). Own negative control: HostTests.cpp built against main's engine
+  (no smoothing) fails testHostParamJumps on stereo_width at block 1 only (2 failures), its splices 19 of 19 flagged.
+
 ## Next action
 - B13 (weather re-validation and calibration; kMeasuredTrimDb is stale), B14 (CPU, Wasm, release-block spikes), B15
   (A/B page), B16 (docs and final run; README's PianoHybrid text, B18 research scripts, blob.py verify's RELS source;
