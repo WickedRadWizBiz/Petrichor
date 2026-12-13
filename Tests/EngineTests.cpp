@@ -2845,6 +2845,7 @@ int main (int argc, char** argv)
     RUN (hosttests::testHostMidi);
     RUN (hosttests::testHostPrepareReset);
     RUN (hosttests::testHostCpuSpikes);
+    RUN (hosttests::testHostStandIns);
 #undef RUN
     checks += hosttests::checks();
     failures += hosttests::failures();

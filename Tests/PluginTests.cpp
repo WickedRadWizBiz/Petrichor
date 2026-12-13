@@ -517,6 +517,8 @@ juce::XmlElement* findParam (juce::XmlElement& xml, const char* id)
 
 /** The v0 fixture's values: parameter i is at normalised fmod (0.137 + 0.311 i, 1) (Tests/fixtures/state_v0.bin). */
 float fixtureNormalised (size_t i) { return std::fmod (0.137f + 0.311f * (float) i, 1.0f); }
+/** The v1 fixture's values (Tests/fixtures/state_v1.bin, saved by stateVersion 1's processor): fmod (0.531 + 0.217 i, 1). */
+float fixtureV1Normalised (size_t i) { return std::fmod (0.531f + 0.217f * (float) i, 1.0f); }
 
 void runState()
 {
@@ -584,6 +586,40 @@ void runState()
         p.getStateInformation (mb);
         auto saved = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
         CHECK (saved != nullptr && saved->getIntAttribute ("stateVersion") == 1, "a v0 state is saved as v1");
+    }
+
+    // v1: the fixture saved by this format's processor (H1e). PETRICHOR_WRITE_STATE_V1=<path> writes it (once, when the
+    // format is new; a later format keeps this file as it is and adds its own).
+    if (const char* out = std::getenv ("PETRICHOR_WRITE_STATE_V1"))
+    {
+        Proc p;
+        for (size_t i = 0; i < all().size(); ++i)
+            p.apvts.getParameter (all()[i].id)->setValueNotifyingHost (fixtureV1Normalised (i));
+        juce::MemoryBlock mb;
+        p.getStateInformation (mb);
+        CHECK (juce::File (out).replaceWithData (mb.getData(), mb.getSize()), "wrote %s", out);
+    }
+    const auto v1Fixture = loadFixture ("state_v1.bin");
+    CHECK (v1Fixture.getSize() > 0, "Tests/fixtures/state_v1.bin is present");
+    {
+        auto xml = juce::AudioProcessor::getXmlFromBinary (v1Fixture.getData(), (int) v1Fixture.getSize());
+        CHECK (xml != nullptr && xml->getIntAttribute ("stateVersion", -1) == 1, "the v1 fixture says stateVersion 1");
+        Proc p;
+        p.setStateInformation (v1Fixture.getData(), (int) v1Fixture.getSize());
+        double worst = 0.0;
+        for (size_t i = 0; i < all().size(); ++i)
+            worst = std::max (worst, (double) std::abs (getNormalised (p, all()[i].id) - fixtureV1Normalised (i)));
+        std::printf ("  v1 fixture: all 27 ids loaded, worst error %.2e\n", worst);
+        CHECK (worst <= 1.0e-6, "v1 loads (worst %.2e)", worst);
+        // ... and saves the same values again.
+        juce::MemoryBlock mb;
+        p.getStateInformation (mb);
+        Proc q;
+        q.setStateInformation (mb.getData(), (int) mb.getSize());
+        double again = 0.0;
+        for (size_t i = 0; i < all().size(); ++i)
+            again = std::max (again, (double) std::abs (getNormalised (q, all()[i].id) - fixtureV1Normalised (i)));
+        CHECK (again <= 1.0e-6, "v1 saves and loads again (worst %.2e)", again);
     }
 
     // A newer version: the ids this build knows load, the unknown ones (a parameter, a child, an attribute) are ignored.
@@ -1583,6 +1619,35 @@ void runUiKeyboard()
         const auto afterPrepare = renderProcessor (g.p, samples (0.2), 512, {});
         CHECK (afterPrepare.zeroBetween (0, afterPrepare.l.size()) && g.p.getTelemetry().strikeCount.load() == 0,
                "prepareToPlay discards queued UI notes");
+    }
+
+    // H1e: the note-off of a UI note-on that was dropped (stale, or discarded by prepareToPlay) is not delivered: it
+    // would release a host note held on the same key. The host's note sounds on exactly as with no UI notes at all.
+    for (int way = 0; way < 2; ++way)
+    {
+        Host a, b;
+        const auto hostOn = renderProcessor (a.p, samples (0.1), 512, { { 0, on (1, 60, 100) } });
+        renderProcessor (b.p, samples (0.1), 512, { { 0, on (1, 60, 100) } });
+        CHECK (a.p.queueUiNoteOn (60, 90), "queued");
+        if (way == 0)
+            std::this_thread::sleep_for (std::chrono::milliseconds (UiNoteQueue::kStaleMilliseconds + 150));
+        else
+        {
+            a.p.prepareToPlay (kFs, 512);   // (b is prepared again too: prepareToPlay clears the engine)
+            b.p.prepareToPlay (kFs, 512);
+            renderProcessor (a.p, samples (0.1), 512, { { 0, on (1, 60, 100) } });
+            renderProcessor (b.p, samples (0.1), 512, { { 0, on (1, 60, 100) } });
+        }
+        const auto x0 = renderProcessor (a.p, samples (0.1), 512, {});
+        CHECK (a.p.queueUiNoteOff (60), "the keyboard releases its key");
+        const auto x = renderProcessor (a.p, samples (1.0), 512, {});
+        const auto y0 = renderProcessor (b.p, samples (0.1), 512, {});
+        const auto y = renderProcessor (b.p, samples (1.0), 512, {});
+        CHECK (x0.same (y0) && x.same (y) && a.p.getTelemetry().activeVoices.load() == 1,
+               "%s: the UI's note-off leaves the host's note on key 60 sounding (max diff %.3g, %d voices, %.1f dB)",
+               way == 0 ? "a stale UI note-on" : "a UI note-on discarded by prepareToPlay", x.maxDiff (y),
+               a.p.getTelemetry().activeVoices.load(), x.levelDb (kFs, 0.8, 1.0));
+        (void) hostOn;
     }
 
     // A writer thread against the audio thread: every accepted note is played, every key released, no allocation.

@@ -23,7 +23,7 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
         auto& slot = voices[(size_t) i];
         slot.voice = &voiceStore[(size_t) i];
         slot.voice->prepare (sampleRate, seed += 0x9E3779B9u);
-        slot.keyHeld = slot.hasPending = false;
+        slot.keyHeld = slot.hasPending = slot.earlyFailed = false;
         slot.early = nullptr;
         slot.earlyBody = -1;
     }
@@ -181,8 +181,22 @@ bool PetrichorEngine::sameSettings (const StrikeSettings& a, const StrikeSetting
     return a.a4Hz == b.a4Hz && a.hammerHardness == b.hammerHardness && a.decayScale == b.decayScale
         && a.unisonCents == b.unisonCents && a.maxDistanceM == b.maxDistanceM && a.absorption == b.absorption
         && a.crackLevel == b.crackLevel && a.multipath == b.multipath && a.rumbleLevel == b.rumbleLevel
-        && a.rumbleSeconds == b.rumbleSeconds && a.character == b.character && a.stereoWidth == b.stereoWidth
-        && a.softPedal == b.softPedal;
+        && a.rumbleSeconds == b.rumbleSeconds && a.character == b.character && a.softPedal == b.softPedal;
+    // (H1e: not the stereo width. The voice follows the live width every tick, setStereoWidth(), and a stand-in struck at
+    // another one is retuned to it on its start tick before it renders: its pan gains and output coefficients are
+    // computed again from the same inputs as a strike there would use.)
+}
+
+const PianoVoice::BodyStrikeShape& PetrichorEngine::pendingShape (VoiceSlot& slot, const StrikeSettings& s) noexcept
+{
+    if (! slot.shapeKnown || slot.shapeMultipath != s.multipath || slot.shapeCharacter != s.character)
+    {
+        slot.shape = PianoVoice::bodyStrikeShape (slot.pendingKey, slot.pendingVelocity, s);
+        slot.shapeMultipath = s.multipath;
+        slot.shapeCharacter = s.character;
+        slot.shapeKnown = true;
+    }
+    return slot.shape;
 }
 
 void PetrichorEngine::strikeEarly (const StrikeSettings& s) noexcept
@@ -203,8 +217,9 @@ void PetrichorEngine::strikeEarly (const StrikeSettings& s) noexcept
         int work = 0;
         if (slot.early != nullptr)
             work = body.contactsLeft (slot.earlyBody) * PianoBody::kWorkContact;
-        else if (slot.hasPending && slot.voice->isActive())
-            work = kWorkVoiceStrike + PianoBody::kWorkStrike + PianoBody::kWorkContact;   // (its contacts: one, until struck)
+        else if (slot.hasPending && slot.voice->isActive() && ! slot.earlyFailed)
+            work = kWorkVoiceStrike + PianoBody::kWorkStrike   // (H1e: and every contact it will have: parts x taps)
+                 + pendingShape (voices[(size_t) i], s).contacts() * PianoBody::kWorkContact;
         if (work <= 0)
             continue;
         // the ticks left before the note's: this one and those the fade still covers
@@ -231,7 +246,11 @@ void PetrichorEngine::strikeEarly (const StrikeSettings& s) noexcept
             auto& slot = voices[(size_t) i];
             if (slot.early == nullptr)
             {
-                if (spareCount <= 0)
+                if (spareCount <= 0 || slot.earlyFailed)
+                    continue;
+                // H1e: only when the body has room for it now (else tried again on the next tick): no strike for nothing.
+                const auto& shape = pendingShape (slot, s);
+                if (shape.parts > 0 && ! body.canPrepare (shape.anchor, shape.parts, shape.taps))
                     continue;
                 PianoVoice* const stand = spares[(size_t) --spareCount];
                 stand->standInFor (*slot.voice);
@@ -243,7 +262,11 @@ void PetrichorEngine::strikeEarly (const StrikeSettings& s) noexcept
                 const int h = body.prepareStrike (b);
                 if (h == -1)
                 {
-                    spares[(size_t) spareCount++] = stand;   // no room in the body: struck when it starts, as usual
+                    // (canPrepare() said there was room: not expected.) Struck when it starts, as usual, never again
+                    // ahead; the strike's work is spent.
+                    spares[(size_t) spareCount++] = stand;
+                    slot.earlyFailed = true;
+                    spent += kWorkVoiceStrike;
                     continue;
                 }
                 slot.early = stand;
@@ -368,6 +391,7 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
         if (slot.voice->isActive())
         {
             slot.hasPending = true;
+            slot.earlyFailed = slot.shapeKnown = false;
             slot.pendingKey = midiKey;
             slot.pendingVelocity = velocity01;
         }
@@ -494,7 +518,7 @@ void PetrichorEngine::allNotesOff() noexcept
     for (auto& slot : voices)
     {
         slot.keyHeld = false;
-        slot.hasPending = false;
+        slot.hasPending = slot.earlyFailed = false;
         releaseVoice (slot);
     }
     for (int key = 0; key < (int) keyRelease.size(); ++key)
@@ -511,7 +535,7 @@ void PetrichorEngine::fadeSoundOff() noexcept
     // The state a note-off would leave is set now (nothing is held, nothing queued, no pedal); the sound goes
     // with the fade, then allSoundOff() clears the voices, the body and the combs.
     for (auto& slot : voices)
-        slot.keyHeld = slot.hasPending = false;
+        slot.keyHeld = slot.hasPending = slot.earlyFailed = false;
     keyRelease.fill (KeyRelease{});
     sustainPedal = softPedal = false;
     fadeLength = fadeLeft = std::max (1, (int) std::lround ((double) kSoundOffFadeSeconds * sampleRate));
@@ -532,7 +556,7 @@ void PetrichorEngine::allSoundOff() noexcept
     {
         dropEarly (slot);
         slot.voice->kill();
-        slot.keyHeld = slot.hasPending = false;
+        slot.keyHeld = slot.hasPending = slot.earlyFailed = false;
     }
     keyRelease.fill (KeyRelease{});
     body.clear();
@@ -599,6 +623,7 @@ void PetrichorEngine::controlTick (float dt) noexcept
         if (slot.hasPending && ! slot.voice->isActive())
         {
             slot.hasPending = false;
+            slot.earlyFailed = false;
             if (slot.early != nullptr && slot.earlyKey == slot.pendingKey && slot.earlyVelocity == slot.pendingVelocity
                 && sameSettings (slot.earlySettings, strikeSettings))
                 commitEarly (slot);   // H1c: struck during the fade, exactly as now
@@ -627,6 +652,10 @@ void PetrichorEngine::controlTick (float dt) noexcept
 
     // H1c: the notes waiting for stolen voices are struck ahead, during the fades, a few per tick.
     strikeEarly (strikeSettings);
+
+    // H1e: the pool modes this tick's streamed releases staged (a pending note released at its start, past the tick's
+    // first two releases) join the pool now, before the tick renders: each on its own sample, whatever the host's blocks.
+    body.flushStaged();
 
     // H1c: this tick's set-up work, with the events before it.
     setupSpent += body.takeWork();

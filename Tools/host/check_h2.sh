@@ -69,7 +69,7 @@ section() { # item, section, text
     fi
     report "$1" $ok "$3 ($(grep -E '[0-9]+ checks' "$log" | tail -1))"
 }
-section 1 state      "state versioning (v0 fixture, v99, missing, NaN, range, bad data, 27-parameter round trip)"
+section 1 state      "state versioning (v0 and v1 fixtures, v99, missing, NaN, range, bad data, 27-parameter round trip)"
 section 2 hygiene    "processor hygiene (latency, reset, tail, 0 / 8192 samples, mono, no allocation, counter self-check)"
 section 3 midi       "MIDI through the processor (channels, V0, CC64/67/120/121/123, 1000 events, UI note queue, editor)"
 section 4 automation "automation (27 parameters min <-> max from the message thread at blocks 32 / 4096, click metric + negative control; slider relays, gestures)"

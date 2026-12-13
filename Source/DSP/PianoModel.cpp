@@ -111,6 +111,9 @@ void PianoModel::load (const std::uint8_t* src, std::size_t size)
     valid = parse();
     poleBands.clear();
     companions.clear();
+    modeAmps.clear();
+    strikeCentreAmps.clear();
+    crossfadeMemo.clear();
     relAtomList.clear();
     harmAtomList.clear();
     relLocalList.clear();
@@ -452,6 +455,17 @@ bool PianoModel::amplitudeDbPhase (int a, int m, int layer, int channel, double&
 
 std::complex<float> PianoModel::amplitude (int a, int m, int layer, int channel) const noexcept
 {
+    if (! modeOk (a, m) || layer < 0 || layer >= kLayers || channel < 0 || channel >= kChannels)
+        return { 0.0f, 0.0f };
+    const std::size_t at = ((anchors[(size_t) a].modeIndex + (std::size_t) m) * kLayers + (std::size_t) layer) * kChannels
+                         + (std::size_t) channel;
+    if (at < modeAmps.size())
+        return modeAmps[at];
+    return computeAmplitude (a, m, layer, channel);
+}
+
+std::complex<float> PianoModel::computeAmplitude (int a, int m, int layer, int channel) const noexcept
+{
     double db, ph;
     if (! amplitudeDbPhase (a, m, layer, channel, db, ph))
         return { 0.0f, 0.0f };
@@ -742,6 +756,9 @@ PianoModel::StrikeBlend PianoModel::strikeBlend (float velocity) const noexcept
         return b;
     }
     const float v = std::isfinite (velocity) ? velocity : 0.0f;
+    for (int l = 0; l < kLayers; ++l)
+        if (v == (float) centres[l])
+            b.centre = l;   // H1e: the same blend as at that centre (strikeAmplitudeAt's table)
     auto centre = [&] (int i) noexcept { return (float) centres[strk.layers[i] - 1]; };
     const int count = strk.stored;
     if (v <= centre (0))
@@ -770,6 +787,18 @@ PianoModel::StrikeBlend PianoModel::strikeBlend (float velocity) const noexcept
 }
 
 std::complex<float> PianoModel::strikeAmplitudeAt (int a, int i, const StrikeBlend& b, int ch) const noexcept
+{
+    if (strikeOk (a, i) && b.centre >= 0 && b.centre < kLayers && ch >= 0 && ch < kChannels)
+    {
+        const std::size_t at = ((anchors[(size_t) a].strikeIndex + (std::size_t) i) * kLayers + (std::size_t) b.centre) * kChannels
+                             + (std::size_t) ch;
+        if (at < strikeCentreAmps.size())
+            return strikeCentreAmps[at];
+    }
+    return computeStrikeAmplitudeAt (a, i, b, ch);
+}
+
+std::complex<float> PianoModel::computeStrikeAmplitudeAt (int a, int i, const StrikeBlend& b, int ch) const noexcept
 {
     if (b.count == 1)
         return strikeAmplitude (a, i, b.index[0], ch) * b.weight[0];
@@ -1168,11 +1197,13 @@ void PianoModel::derive()
     for (int p = 0; p < glob.poles; ++p)
         poles.push_back ((double) bodyFreq (p));
     std::sort (poles.begin(), poles.end());
-    std::size_t total = 0;
+    std::size_t total = 0, modeTotal = 0;
     for (auto& a : anchors)
     {
         a.strikeIndex = total;
         total += (std::size_t) a.strikeModes;
+        a.modeIndex = modeTotal;
+        modeTotal += (std::size_t) a.modes;
     }
     companions.assign (total, 0);
     for (int a = 0; a < numAnchors(); ++a)
@@ -1213,6 +1244,33 @@ void PianoModel::derive()
         for (int i = 0; i < pedl.modes[t]; ++i)
             pedalModeList.push_back (modeRecord (pedl.modeAt[t] + (std::size_t) i * kRelModeRecord));
     }
+
+    // H1e: a strike's lookups, each the exact result of its computation (filled before the tables are read).
+    std::vector<std::complex<float>> amps (modeTotal * kLayers * kChannels);
+    for (int a = 0; a < numAnchors(); ++a)
+        for (int m = 0; m < modeCount (a); ++m)
+            for (int l = 0; l < kLayers; ++l)
+                for (int ch = 0; ch < kChannels; ++ch)
+                    amps[((anchors[(size_t) a].modeIndex + (std::size_t) m) * kLayers + (std::size_t) l) * kChannels + (std::size_t) ch]
+                        = computeAmplitude (a, m, l, ch);
+    std::vector<std::complex<float>> strikes (total * kLayers * kChannels);
+    for (int l = 0; l < kLayers; ++l)
+    {
+        auto b = strikeBlend ((float) centres[l]);
+        b.centre = -1;
+        for (int a = 0; a < numAnchors(); ++a)
+            for (int i = 0; i < strikeModeCount (a); ++i)
+                for (int ch = 0; ch < kChannels; ++ch)
+                    strikes[((anchors[(size_t) a].strikeIndex + (std::size_t) i) * kLayers + (std::size_t) l) * kChannels + (std::size_t) ch]
+                        = computeStrikeAmplitudeAt (a, i, b, ch);
+    }
+    std::vector<Crossfade> fades ((std::size_t) numAnchors() * kCrossfadeMemoVelocities);
+    for (int a = 0; a < numAnchors(); ++a)
+        for (int v = 0; v < kCrossfadeMemoVelocities; ++v)
+            fades[(std::size_t) a * kCrossfadeMemoVelocities + (std::size_t) v] = computeCrossfade (a, (float) v);
+    modeAmps = std::move (amps);
+    strikeCentreAmps = std::move (strikes);
+    crossfadeMemo = std::move (fades);
 }
 
 double PianoModel::crossfadeArcWeight (double gaa, double gbb, double gab, double a, double kappa) noexcept
@@ -1250,6 +1308,17 @@ double PianoModel::crossfadeArcWeight (double gaa, double gbb, double gab, doubl
 }
 
 PianoModel::Crossfade PianoModel::crossfade (int a, float velocity) const noexcept
+{
+    if (inRange (a) && velocity >= 0.0f && velocity < (float) kCrossfadeMemoVelocities && velocity == std::floor (velocity))
+    {
+        const std::size_t at = (std::size_t) a * kCrossfadeMemoVelocities + (std::size_t) velocity;
+        if (at < crossfadeMemo.size())
+            return crossfadeMemo[at];
+    }
+    return computeCrossfade (a, velocity);
+}
+
+PianoModel::Crossfade PianoModel::computeCrossfade (int a, float velocity) const noexcept
 {
     Crossfade x;
     const auto b = layerBlend (velocity);

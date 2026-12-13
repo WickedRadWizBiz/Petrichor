@@ -1,6 +1,7 @@
 #include "PianoBody.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <cmath>
 #include <complex>
@@ -79,6 +80,8 @@ void PianoBody::prepare (double sampleRate)
         v->assign (padded, 0.0f);
     gSigma.assign (padded, 0.0);
     gOmega.assign (padded, 0.0);
+    gZinvRe.assign (padded, 0.0);
+    gZinvIm.assign (padded, 0.0);
     gBand.assign (padded, 0);
     for (int i = 0; i < numPoles; ++i)
     {
@@ -86,14 +89,48 @@ void PianoBody::prepare (double sampleRate)
         poleIndex[(size_t) i] = p;
         gSigma[(size_t) i] = (double) pm.bodyDecay (p);
         gOmega[(size_t) i] = kTwoPiD * (double) pm.bodyFreq (p);
+        const std::complex<double> zInv = std::polar (std::exp (gSigma[(size_t) i] / fs), -gOmega[(size_t) i] / fs);
+        gZinvRe[(size_t) i] = zInv.real();
+        gZinvIm[(size_t) i] = zInv.imag();
         gAlpha[(size_t) i] = atmos::absorptionCoefficient (pm.bodyFreq (p));
         gBand[(size_t) i] = (std::uint8_t) pm.bodyCrossfadeBand (p);
         makePole (gSigma[(size_t) i], gOmega[(size_t) i], fs, gZr[(size_t) i], gZi[(size_t) i], gCr[(size_t) i], gCi[(size_t) i]);
     }
+    shareStepC.assign ((size_t) kShareSteps * padded, 0.0);
+    shareStepS.assign ((size_t) kShareSteps * padded, 0.0);
+    shareStepZero.assign ((size_t) kShareSteps * padded, 1);
+    for (int d = 1; d <= kShareSteps; ++d)
+    {
+        const double dt = (double) d / fs;
+        const size_t row = (size_t) (d - 1) * padded;
+        for (int i = 0; i < numPoles; ++i)
+        {
+            const double g = std::exp (-gSigma[(size_t) i] * dt);
+            if (! (g > 1.0e-12))
+                continue;
+            const double ph = std::fmod (gOmega[(size_t) i] * dt, kTwoPiD);
+            shareStepC[row + (size_t) i] = g * std::cos (ph);
+            shareStepS[row + (size_t) i] = g * std::sin (ph);
+            shareStepZero[row + (size_t) i] = 0;
+        }
+    }
     bandGains.assign ((size_t) std::max (1, pm.bodyBands()), 0.0f);
-    logScratch.assign (2 * poleIndex.size(), 0.0f);
-    phaseScratch.assign (2 * poleIndex.size(), 0.0f);
-    okScratch.assign (poleIndex.size(), 0);
+    logScratch.assign ((size_t) kAmpCache * 2 * poleIndex.size(), 0.0f);
+    phaseScratch.assign ((size_t) kAmpCache * 2 * poleIndex.size(), 0.0f);
+    okScratch.assign ((size_t) kAmpCache * poleIndex.size(), 0);
+    std::fill (std::begin (ampAnchor), std::end (ampAnchor), -1);
+    ampNext = 0;
+    for (auto* v : { &cacheLr, &cacheLi, &cacheRr, &cacheRi })
+        v->assign ((size_t) kContactCache * poleIndex.size(), 0.0f);
+    cacheOk.assign ((size_t) kContactCache * poleIndex.size(), 0);
+    for (auto& k : contactKey)
+        k = ContactKey{};
+    contactNext = 0;
+    pulseRe.assign (poleIndex.size(), 0.0);
+    pulseIm.assign (poleIndex.size(), 0.0);
+    pulseStamp.assign (poleIndex.size(), 0u);
+    pulseGeneration = 0;
+    std::fill (std::begin (pulseKey), std::end (pulseKey), 0.0f);
     pending.assign ((size_t) kMaxPending, Pending{});
 
     // Class K pool and the strike staging (one anchor's modes x the crossfade's two parts x the hammer's taps).
@@ -101,10 +138,13 @@ void PianoBody::prepare (double sampleRate)
         v->assign ((size_t) kPoolSlots, 0.0f);
     kStart.assign ((size_t) kPoolSlots, -1);
     kTag.assign ((size_t) kPoolSlots, 0);
+    // (At least kMaxLateFade and kMaxFade: stage() drops what does not fit while the bank subtraction still runs, so a
+    // damper's or an end's move must always fit.)
     staged.assign ((size_t) std::max ({ 1, 2 * pm.maxStrikeModes() * BodyStrike::kMaxTaps,
                                         pm.maxReleaseLocals() + pm.maxReleaseAtoms(), pm.maxPedalModes(),
-                                        pm.maxHarmLocals() + pm.maxHarmAtoms(), kMaxFade }),
+                                        pm.maxHarmLocals() + pm.maxHarmAtoms(), kMaxFade, kMaxLateFade }),
                    Staged{});
+    assert (staged.size() >= (size_t) kMaxLateFade && staged.size() >= (size_t) kMaxFade);
     rankEnergy.assign ((size_t) kPoolSlots + staged.size(), 0.0f);
     rankIndex.assign (rankEnergy.size(), 0);
     dropped.assign (rankEnergy.size(), 0);
@@ -493,6 +533,7 @@ void PianoBody::clear() noexcept
     std::fill (kStart.begin(), kStart.end(), -1);
     std::fill (kTag.begin(), kTag.end(), (unsigned char) 0);
     poolCount = 0;
+    poolAt = 0;
     for (auto& r : releases)
         r = Release{};
     releaseCount = 0;
@@ -534,8 +575,15 @@ PianoBody::TapConstants PianoBody::tapConstants (const BodyStrike& s, int k) noe
     return c;
 }
 
+void PianoBody::tapPulse (const BodyStrike& s, const TapConstants& tc, double omega, double& re, double& im) noexcept
+{
+    const double xm = omega * (double) s.thetaMeas, xc = omega * (double) s.thetaCur, kappa = (double) s.order;
+    re = tc.ratioLog + 0.5 * kappa * (std::log1p (xm * xm) - std::log1p (xc * xc));
+    im = kappa * (std::atan (xm) - std::atan (xc));
+}
+
 void PianoBody::tapFactor (const BodyStrike& s, int k, const TapConstants& tc, double sigma, double omega, double& logRe,
-                           double& logIm) const noexcept
+                           double& logIm, const std::complex<double>* zInvGiven, const double* pulse) const noexcept
 {
     // g_k: the tap's share of the contact force (1 for a single contact).
     logRe = tc.gainLog;
@@ -544,17 +592,21 @@ void PianoBody::tapFactor (const BodyStrike& s, int k, const TapConstants& tc, d
     const double a = (double) s.tapCoef[k];
     if (a < 1.0)
     {
-        const std::complex<double> zInv = std::polar (std::exp (sigma / fs), -omega / fs);
+        const std::complex<double> zInv = zInvGiven != nullptr ? *zInvGiven : std::polar (std::exp (sigma / fs), -omega / fs);
         const std::complex<double> h = std::max (a, 1.0e-12) / (1.0 - (1.0 - a) * zInv);
         logRe += std::log (std::abs (h));
         logIm += std::arg (h);
     }
     // F_cur / F_meas of the two gamma pulses at the mode's frequency: (imp_c / imp_m) ((1 + j w th_m) / (1 + j w th_c))^kappa.
-    if (s.impulseRatio != 1.0f || s.thetaCur != s.thetaMeas)
+    if (hasTapPulse (s))
     {
-        const double xm = omega * (double) s.thetaMeas, xc = omega * (double) s.thetaCur, kappa = (double) s.order;
-        logRe += tc.ratioLog + 0.5 * kappa * (std::log1p (xm * xm) - std::log1p (xc * xc));
-        logIm += kappa * (std::atan (xm) - std::atan (xc));
+        double re, im;
+        if (pulse != nullptr)
+            re = pulse[0], im = pulse[1];
+        else
+            tapPulse (s, tc, omega, re, im);
+        logRe += re;
+        logIm += im;
     }
 }
 
@@ -651,8 +703,12 @@ int PianoBody::stageStrike (const BodyStrike& s, Staged* out, int capacity) noex
     const double dist = (double) std::max (s.absorbingDistance, 0.0f);
     const double tr = s.transpose > 0.0 ? s.transpose : 1.0;
     TapConstants tc[BodyStrike::kMaxTaps];
+    bool onePoles = false;   // any tap with a re-contact's one-pole (tapFactor())
     for (int k = 0; k < taps; ++k)
+    {
         tc[k] = tapConstants (s, k);
+        onePoles = onePoles || (double) s.tapCoef[k] < 1.0;
+    }
     const int shifted = shiftedFirst (a, tr);   // the transposed poles' cache entry (-1: none)
     int count = 0;
     for (int q = 0; q < s.parts; ++q)
@@ -690,10 +746,16 @@ int PianoBody::stageStrike (const BodyStrike& s, Staged* out, int capacity) noex
             const Pole pole = r == 1.0 ? strikePole (a, i, r, sigma, omega)
                             : shifted >= 0 ? strikeShiftedPoles[(size_t) (shifted + i)] : strikePole (a, i, r, sigma, omega);
             const double baseLog = partLog - sigma * dt - (double) atmos::absorptionCoefficient ((float) f) * dist;
+            double pulse[2] { 0.0, 0.0 };   // the taps' common F_cur / F_meas term (tc[k].ratioLog is the strike's)
+            if (hasTapPulse (s))
+                tapPulse (s, tc[0], omega, pulse[0], pulse[1]);
+            std::complex<double> zInv;      // the mode's z^-1 for the taps' one-pole, as tapFactor() computes it
+            if (onePoles)
+                zInv = std::polar (std::exp (sigma / fs), -omega / fs);
             for (int k = 0; k < taps && count < capacity; ++k)
             {
                 double lr, li;
-                tapFactor (s, k, tc[k], sigma, omega, lr, li);
+                tapFactor (s, k, tc[k], sigma, omega, lr, li, onePoles ? &zInv : nullptr, pulse);
                 const std::complex<float> c = (std::complex<float>) std::polar (std::exp (baseLog + lr), std::fmod (omega * dt + li, kTwoPiD));
                 const std::complex<float> l = ampL * c, rr = ampR * c;
                 auto& st = out[count++];
@@ -792,6 +854,33 @@ int PianoBody::prepareStrike (const BodyStrike& in) noexcept
     return h;
 }
 
+bool PianoBody::canPrepare (int anchor, int parts, int taps) const noexcept
+{
+    if (preparedCount >= kMaxPrepared)
+        return false;
+    const int contacts = std::max (1, parts) * std::max (1, taps);
+    if (playGlobal && numPoles > 0)
+    {
+        if (contacts > PreparedStrike::kMaxContacts)
+            return false;
+        int free = 0;
+        for (int j = 0; j < kMaxPreparedContacts; ++j)
+            free += contactUsed[j] ? 0 : 1;
+        if (free < contacts)
+            return false;
+    }
+    if (playStrike)
+    {
+        // stageStrike() gives at most modes x parts x taps; prepareStrike() fails only when the arena's room is less
+        // than the staging and the strike fills it.
+        const int room = kPreparedStaging - stagingUsed;
+        const int most = PianoModel::instance().strikeModeCount (anchor) * contacts;
+        if (room < (int) staged.size() && most >= room)
+            return false;
+    }
+    return true;
+}
+
 bool PianoBody::prepareContact (int h) noexcept
 {
     if (h < 0 || h >= kMaxPrepared || ! prepared[h].used)
@@ -869,7 +958,82 @@ void PianoBody::freePrepared (int h) noexcept
     }
 }
 
+bool PianoBody::ContactKey::operator== (const ContactKey& o) const noexcept
+{
+    if (anchor != o.anchor || tOn != o.tOn || partVelocity != o.partVelocity || distance != o.distance || gain != o.gain
+        || tapGain != o.tapGain || tapCoef != o.tapCoef || impulseRatio != o.impulseRatio || thetaCur != o.thetaCur
+        || thetaMeas != o.thetaMeas || order != o.order)
+        return false;
+    for (int b = 0; b < BodyStrike::kBands; ++b)
+        if (weight[b] != o.weight[b])
+            return false;
+    return true;
+}
+
 void PianoBody::contactValues (const BodyStrike& s, int part, int tap, int c) noexcept
+{
+    // H1e: everything computeContactValues() reads (the poles are fixed from prepare() on). The pulses' ratio is
+    // read only when it differs from 1, the one-pole only below 1.
+    part = std::clamp (part, 0, 1);
+    tap = std::clamp (tap, 0, BodyStrike::kMaxTaps - 1);
+    ContactKey key;
+    key.anchor = s.anchor;
+    key.tOn = std::max (std::ceil (s.partOnset[part] * fs - 1.0e-9), s.onsetSample) / fs;
+    key.partVelocity = s.partVelocity[part];
+    for (int b = 0; b < BodyStrike::kBands; ++b)
+        key.weight[b] = s.partWeight[part][b];
+    key.distance = s.absorbingDistance;
+    key.gain = s.gain;
+    key.tapGain = s.tapGain[tap];
+    key.tapCoef = s.tapCoef[tap] < 1.0f ? s.tapCoef[tap] : 1.0f;
+    key.impulseRatio = s.impulseRatio;
+    if (s.impulseRatio != 1.0f || s.thetaCur != s.thetaMeas)
+    {
+        key.thetaCur = s.thetaCur;
+        key.thetaMeas = s.thetaMeas;
+        key.order = s.order;
+    }
+    const size_t padded = (size_t) numGroups * kLanes, stride = poleIndex.size();
+    float* const vLr = contactLr.data() + (size_t) c * padded;
+    float* const vLi = contactLi.data() + (size_t) c * padded;
+    float* const vRr = contactRr.data() + (size_t) c * padded;
+    float* const vRi = contactRi.data() + (size_t) c * padded;
+    unsigned char* const ok = contactOk.data() + (size_t) c * padded;
+    const size_t n = (size_t) numPoles;
+    for (int e = 0; e < kContactCache; ++e)
+        if (contactKey[e] == key)
+        {
+            const size_t base = (size_t) e * stride;
+            std::copy_n (cacheOk.data() + base, n, ok);
+            for (size_t i = 0; i < n; ++i)
+            {
+                // (as computed: only the poles a channel is set for are read, inject())
+                if ((ok[i] & 1) != 0)
+                {
+                    vLr[i] = cacheLr[base + i];
+                    vLi[i] = cacheLi[base + i];
+                }
+                if ((ok[i] & 2) != 0)
+                {
+                    vRr[i] = cacheRr[base + i];
+                    vRi[i] = cacheRi[base + i];
+                }
+            }
+            return;
+        }
+    computeContactValues (s, part, tap, c);
+    const int e = contactNext;
+    contactNext = (contactNext + 1) % kContactCache;
+    const size_t base = (size_t) e * stride;
+    contactKey[e] = key;
+    std::copy_n (ok, n, cacheOk.data() + base);
+    std::copy_n (vLr, n, cacheLr.data() + base);
+    std::copy_n (vLi, n, cacheLi.data() + base);
+    std::copy_n (vRr, n, cacheRr.data() + base);
+    std::copy_n (vRi, n, cacheRi.data() + base);
+}
+
+void PianoBody::computeContactValues (const BodyStrike& s, int part, int tap, int c) noexcept
 {
     // Each pole's value at the part's first sample, t_on = its onset sample / fs in the anchor's frame, or the
     // strike's first sample when the part started before it (B20 round 3: advanced to the sound's start):
@@ -884,22 +1048,51 @@ void PianoBody::contactValues (const BodyStrike& s, int part, int tap, int c) no
     unsigned char* const ok = contactOk.data() + (size_t) c * padded;
     const int a = s.anchor;
     part = std::clamp (part, 0, 1);
-    const auto blend = pm.bodyBlend (s.partVelocity[part]);
-    const float* gains = nullptr;
-    if (pm.bodyForm() == PianoModel::kBodyRank1)
+    // Every pole's log amplitudes at once (the same values as a call per pole), or the same values kept from an
+    // earlier call for this anchor and part velocity.
+    const float partVelocity = s.partVelocity[part];
+    int entry = 0;
+    while (entry < kAmpCache && ! (ampAnchor[entry] == a && ampVelocity[entry] == partVelocity))
+        ++entry;
+    if (entry == kAmpCache)
     {
-        pm.bodyGainsDb (a, blend, bandGains.data());
-        gains = bandGains.data();
+        entry = ampNext;
+        ampNext = (ampNext + 1) % kAmpCache;
+        const auto blend = pm.bodyBlend (partVelocity);
+        const float* gains = nullptr;
+        if (pm.bodyForm() == PianoModel::kBodyRank1)
+        {
+            pm.bodyGainsDb (a, blend, bandGains.data());
+            gains = bandGains.data();
+        }
+        pm.bodyLogAmplitudes (a, poleIndex.data(), numPoles, blend, gains, logScratch.data() + (size_t) entry * 2 * poleIndex.size(),
+                              phaseScratch.data() + (size_t) entry * 2 * poleIndex.size(),
+                              okScratch.data() + (size_t) entry * poleIndex.size());
+        ampAnchor[entry] = a;
+        ampVelocity[entry] = partVelocity;
     }
+    const float* const logs = logScratch.data() + (size_t) entry * 2 * poleIndex.size();
+    const float* const phases = phaseScratch.data() + (size_t) entry * 2 * poleIndex.size();
+    const std::uint8_t* const oks = okScratch.data() + (size_t) entry * poleIndex.size();
     const double tOn = std::max (std::ceil (s.partOnset[part] * fs - 1.0e-9), s.onsetSample) / fs;
     const double dist = (double) std::max (s.absorbingDistance, 0.0f);
     const double gainLog = std::log ((double) std::max (s.gain, 1.0e-30f));
     const TapConstants tc = tapConstants (s, tap);
+    // The hammer pulses' term per pole, kept while the pulses stay the same (every contact of a strike shares it).
+    const bool pulsed = hasTapPulse (s);
+    if (pulsed && ! (pulseKey[0] == s.impulseRatio && pulseKey[1] == s.thetaCur && pulseKey[2] == s.thetaMeas
+                     && pulseKey[3] == s.order && pulseGeneration != 0))
+    {
+        if (++pulseGeneration == 0)
+        {
+            std::fill (pulseStamp.begin(), pulseStamp.end(), 0u);
+            pulseGeneration = 1;
+        }
+        pulseKey[0] = s.impulseRatio; pulseKey[1] = s.thetaCur; pulseKey[2] = s.thetaMeas; pulseKey[3] = s.order;
+    }
     double weightLog[BodyStrike::kBands];
     for (int b = 0; b < BodyStrike::kBands; ++b)
         weightLog[b] = s.partWeight[part][b] > 0.0f ? std::log ((double) s.partWeight[part][b]) : 0.0;
-    // Every pole's log amplitudes at once (the same values as a call per pole).
-    pm.bodyLogAmplitudes (a, poleIndex.data(), numPoles, blend, gains, logScratch.data(), phaseScratch.data(), okScratch.data());
     for (int i = 0; i < numPoles; ++i)
     {
         ok[i] = 0;
@@ -907,14 +1100,26 @@ void PianoBody::contactValues (const BodyStrike& s, int part, int tap, int c) no
         const float weight = s.partWeight[part][band];   // the part's weight in the pole's band
         if (! (weight > 0.0f))
             continue;
-        const bool okL = (okScratch[(size_t) i] & 1) != 0, okR = (okScratch[(size_t) i] & 2) != 0;
-        const float lmL = logScratch[2 * (size_t) i], phL = phaseScratch[2 * (size_t) i];
-        const float lmR = logScratch[2 * (size_t) i + 1], phR = phaseScratch[2 * (size_t) i + 1];
+        const bool okL = (oks[i] & 1) != 0, okR = (oks[i] & 2) != 0;
+        const float lmL = logs[2 * (size_t) i], phL = phases[2 * (size_t) i];
+        const float lmR = logs[2 * (size_t) i + 1], phR = phases[2 * (size_t) i + 1];
         if (! okL && ! okR)
             continue;
         const double sigma = gSigma[(size_t) i], omega = gOmega[(size_t) i];
         double lr, li;
-        tapFactor (s, tap, tc, sigma, omega, lr, li);
+        const std::complex<double> zInv (gZinvRe[(size_t) i], gZinvIm[(size_t) i]);
+        double pulse[2] { 0.0, 0.0 };
+        if (pulsed)
+        {
+            if (pulseStamp[(size_t) i] != pulseGeneration)
+            {
+                tapPulse (s, tc, omega, pulseRe[(size_t) i], pulseIm[(size_t) i]);
+                pulseStamp[(size_t) i] = pulseGeneration;
+            }
+            pulse[0] = pulseRe[(size_t) i];
+            pulse[1] = pulseIm[(size_t) i];
+        }
+        tapFactor (s, tap, tc, sigma, omega, lr, li, &zInv, pulse);
         const double common = gainLog + weightLog[band] - sigma * tOn - (double) gAlpha[(size_t) i] * dist + lr;
         const double turn = std::fmod (omega * tOn + li, kTwoPiD);
         if (okL)
@@ -982,7 +1187,8 @@ void PianoBody::admitStaged (const Staged* const sg, int count) noexcept
     unsigned char* const drop = dropped.data();
 
     // A full pool recycles its quietest slots: the current energy of a sounding slot, the start energy of a
-    // waiting one, ranked together with the new modes.
+    // waiting one, ranked together with the new modes. (Inside a chunk the pool has been rendered up to this sample,
+    // poolAt: a slot that started before it is sounding.)
     const int excess = poolCount + count - kPoolSlots;
     const int ranked = poolCount;            // staged mode j is ranked at ranked + j (the pool before compaction)
     if (excess > 0)
@@ -992,7 +1198,7 @@ void PianoBody::admitStaged (const Staged* const sg, int count) noexcept
         float* const en = rankEnergy.data();
         int* const idx = rankIndex.data();
         for (int j = 0; j < poolCount; ++j)
-            en[j] = ks[j] < 0 ? lr[j] * lr[j] + li[j] * li[j] + rr[j] * rr[j] + ri[j] * ri[j]
+            en[j] = ks[j] < poolAt ? lr[j] * lr[j] + li[j] * li[j] + rr[j] * rr[j] + ri[j] * ri[j]
                               : ilr[j] * ilr[j] + ili[j] * ili[j] + irr[j] * irr[j] + iri[j] * iri[j];
         for (int j = 0; j < count; ++j)
             en[poolCount + j] = sg[j].energy;
@@ -1284,8 +1490,8 @@ void PianoBody::endTable (int slot, int64_t at) noexcept
         laterCount = w;
     }
 
-    // Its modes in the pool fade from here (their poles moved, as liftPedal() does; within this chunk, since the
-    // pool renders whole chunks); one that has not started yet never will.
+    // Its modes in the pool fade from here (their poles moved, as liftPedal() does; inside a chunk the pool has been
+    // rendered up to here, poolAt); one that has not started yet never will.
     const unsigned char tag = (unsigned char) (kTagRelease + slot);
     const float fade = (float) std::exp (-kEndRate / fs);
     for (int j = 0; j < poolCount; ++j)
@@ -1296,7 +1502,7 @@ void PianoBody::endTable (int slot, int64_t at) noexcept
         kTag[i] = 0;
         kZr[i] *= fade;
         kZi[i] *= fade;
-        if (kStart[i] >= 0)
+        if (kStart[i] >= poolAt)
             kInjLr[i] = kInjLi[i] = kInjRr[i] = kInjRi[i] = 0.0f;
     }
 
@@ -1605,6 +1811,31 @@ void PianoBody::advanceShare (int o, int64_t at) noexcept
     float* li = sLi.data() + base;
     float* rr = sRr.data() + base;
     float* ri = sRi.data() + base;
+    if (d <= kShareSteps)
+    {
+        // (the same values, from the table prepare() made)
+        const size_t row = (size_t) (d - 1) * (size_t) numGroups * kLanes;
+        const double* const sc = shareStepC.data() + row;
+        const double* const ss = shareStepS.data() + row;
+        const std::uint8_t* const sz = shareStepZero.data() + row;
+        for (int i = 0; i < numPoles; ++i)
+        {
+            if (lr[i] == 0.0f && li[i] == 0.0f && rr[i] == 0.0f && ri[i] == 0.0f)
+                continue;
+            if (sz[i] != 0)
+            {
+                lr[i] = li[i] = rr[i] = ri[i] = 0.0f;
+                continue;
+            }
+            const double c = sc[i], sn = ss[i];
+            const double l0 = lr[i], l1 = li[i], r0 = rr[i], r1 = ri[i];
+            lr[i] = (float) (l0 * c - l1 * sn);
+            li[i] = (float) (l0 * sn + l1 * c);
+            rr[i] = (float) (r0 * c - r1 * sn);
+            ri[i] = (float) (r0 * sn + r1 * c);
+        }
+        return;
+    }
     for (int i = 0; i < numPoles; ++i)
     {
         if (lr[i] == 0.0f && li[i] == 0.0f && rr[i] == 0.0f && ri[i] == 0.0f)
@@ -1909,6 +2140,12 @@ void PianoBody::renderChunk (float* left, float* right, int n) noexcept
         const int at = std::max (from, (int) (next - now));
         renderGlobal (from, at);
         from = at;
+        // H1e: a contact after its key's damper or a table's end acts on the pool: on its state at this sample.
+        if (poolCount > 0 && at > poolAt && eventsTouchPool (now + at))
+        {
+            renderPool (poolAt, at, n);
+            poolAt = at;
+        }
         for (int i = 0; i < pendingCount;)
         {
             if (pending[(size_t) i].when <= now + at)
@@ -1923,9 +2160,10 @@ void PianoBody::renderChunk (float* left, float* right, int n) noexcept
     }
     renderGlobal (from, n);
 
-    // Class K.
+    // Class K (the rest of the chunk).
     if (poolCount > 0)
-        renderPool (n);
+        renderPool (poolAt, n, n);
+    poolAt = 0;
 
     // I: pull each pole from its float value back onto the model's exact one once per kChunk samples, or at the
     // engine's tick end for a part of one (correctPoles()).
@@ -1991,7 +2229,25 @@ void PianoBody::renderGlobal (int from, int to) noexcept
     }
 }
 
-void PianoBody::renderPool (int n) noexcept
+bool PianoBody::eventsTouchPool (int64_t at) const noexcept
+{
+    for (int i = 0; i < pendingCount; ++i)
+    {
+        const Pending& e = pending[(size_t) i];
+        if (e.when <= at && e.s.owner >= 0 && e.s.owner < kMaxOwners && dampedKey[e.s.owner] >= 0)
+            return true;
+    }
+    if (releaseCount > 0)
+        for (int i = 0; i < releaseHigh; ++i)
+        {
+            const Release& e = releases[i];
+            if (e.on && ! e.streamed && e.next <= at && e.end <= at)
+                return true;
+        }
+    return false;
+}
+
+void PianoBody::renderPool (int from, int to, int n) noexcept
 {
     const int end = ((poolCount + kLanes - 1) / kLanes) * kLanes;
     for (int base = 0; base < end; base += kLanes)
@@ -2005,15 +2261,15 @@ void PianoBody::renderPool (int n) noexcept
             lr[j] = kLr[i]; li[j] = kLi[i]; rr[j] = kRr[i]; ri[j] = kRi[i];
             ar[j] = kZr[i]; ai[j] = kZi[i];
             start[j] = kStart[i];
-            starting |= start[j] >= 0 && start[j] < n;
+            starting |= start[j] >= from && start[j] < to;
         }
-        // A mode that begins inside this chunk gets its first value on its own sample, just before it is output.
+        // A mode that begins inside these samples gets its first value on its own sample, just before it is output.
         alignas (32) unsigned char hits[kChunk] = {};
         if (starting)
             for (int j = 0; j < kLanes; ++j)
-                if (start[j] >= 0 && start[j] < n)
+                if (start[j] >= from && start[j] < to)
                     hits[start[j]] = 1;
-        for (int t = 0; t < n; ++t)
+        for (int t = from; t < to; ++t)
         {
             if (hits[t] != 0)
                 for (int j = 0; j < kLanes; ++j)
@@ -2038,7 +2294,8 @@ void PianoBody::renderPool (int n) noexcept
         {
             const size_t i = (size_t) (base + j);
             kLr[i] = lr[j]; kLi[i] = li[j]; kRr[i] = rr[j]; kRi[i] = ri[j];   // (pole correction: correctPoles())
-            kStart[i] = start[j] >= n ? start[j] - n : -1;
+            if (to == n)
+                kStart[i] = start[j] >= n ? start[j] - n : -1;
         }
     }
 }
