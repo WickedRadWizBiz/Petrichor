@@ -80,6 +80,8 @@ void PianoBody::prepare (double sampleRate)
         v->assign (padded, 0.0f);
     gSigma.assign (padded, 0.0);
     gOmega.assign (padded, 0.0);
+    gZinvRe.assign (padded, 0.0);
+    gZinvIm.assign (padded, 0.0);
     gBand.assign (padded, 0);
     for (int i = 0; i < numPoles; ++i)
     {
@@ -87,9 +89,30 @@ void PianoBody::prepare (double sampleRate)
         poleIndex[(size_t) i] = p;
         gSigma[(size_t) i] = (double) pm.bodyDecay (p);
         gOmega[(size_t) i] = kTwoPiD * (double) pm.bodyFreq (p);
+        const std::complex<double> zInv = std::polar (std::exp (gSigma[(size_t) i] / fs), -gOmega[(size_t) i] / fs);
+        gZinvRe[(size_t) i] = zInv.real();
+        gZinvIm[(size_t) i] = zInv.imag();
         gAlpha[(size_t) i] = atmos::absorptionCoefficient (pm.bodyFreq (p));
         gBand[(size_t) i] = (std::uint8_t) pm.bodyCrossfadeBand (p);
         makePole (gSigma[(size_t) i], gOmega[(size_t) i], fs, gZr[(size_t) i], gZi[(size_t) i], gCr[(size_t) i], gCi[(size_t) i]);
+    }
+    shareStepC.assign ((size_t) kShareSteps * padded, 0.0);
+    shareStepS.assign ((size_t) kShareSteps * padded, 0.0);
+    shareStepZero.assign ((size_t) kShareSteps * padded, 1);
+    for (int d = 1; d <= kShareSteps; ++d)
+    {
+        const double dt = (double) d / fs;
+        const size_t row = (size_t) (d - 1) * padded;
+        for (int i = 0; i < numPoles; ++i)
+        {
+            const double g = std::exp (-gSigma[(size_t) i] * dt);
+            if (! (g > 1.0e-12))
+                continue;
+            const double ph = std::fmod (gOmega[(size_t) i] * dt, kTwoPiD);
+            shareStepC[row + (size_t) i] = g * std::cos (ph);
+            shareStepS[row + (size_t) i] = g * std::sin (ph);
+            shareStepZero[row + (size_t) i] = 0;
+        }
     }
     bandGains.assign ((size_t) std::max (1, pm.bodyBands()), 0.0f);
     logScratch.assign ((size_t) kAmpCache * 2 * poleIndex.size(), 0.0f);
@@ -97,6 +120,12 @@ void PianoBody::prepare (double sampleRate)
     okScratch.assign ((size_t) kAmpCache * poleIndex.size(), 0);
     std::fill (std::begin (ampAnchor), std::end (ampAnchor), -1);
     ampNext = 0;
+    for (auto* v : { &cacheLr, &cacheLi, &cacheRr, &cacheRi })
+        v->assign ((size_t) kContactCache * poleIndex.size(), 0.0f);
+    cacheOk.assign ((size_t) kContactCache * poleIndex.size(), 0);
+    for (auto& k : contactKey)
+        k = ContactKey{};
+    contactNext = 0;
     pending.assign ((size_t) kMaxPending, Pending{});
 
     // Class K pool and the strike staging (one anchor's modes x the crossfade's two parts x the hammer's taps).
@@ -542,7 +571,7 @@ PianoBody::TapConstants PianoBody::tapConstants (const BodyStrike& s, int k) noe
 }
 
 void PianoBody::tapFactor (const BodyStrike& s, int k, const TapConstants& tc, double sigma, double omega, double& logRe,
-                           double& logIm) const noexcept
+                           double& logIm, const std::complex<double>* zInvGiven) const noexcept
 {
     // g_k: the tap's share of the contact force (1 for a single contact).
     logRe = tc.gainLog;
@@ -551,7 +580,7 @@ void PianoBody::tapFactor (const BodyStrike& s, int k, const TapConstants& tc, d
     const double a = (double) s.tapCoef[k];
     if (a < 1.0)
     {
-        const std::complex<double> zInv = std::polar (std::exp (sigma / fs), -omega / fs);
+        const std::complex<double> zInv = zInvGiven != nullptr ? *zInvGiven : std::polar (std::exp (sigma / fs), -omega / fs);
         const std::complex<double> h = std::max (a, 1.0e-12) / (1.0 - (1.0 - a) * zInv);
         logRe += std::log (std::abs (h));
         logIm += std::arg (h);
@@ -903,7 +932,82 @@ void PianoBody::freePrepared (int h) noexcept
     }
 }
 
+bool PianoBody::ContactKey::operator== (const ContactKey& o) const noexcept
+{
+    if (anchor != o.anchor || tOn != o.tOn || partVelocity != o.partVelocity || distance != o.distance || gain != o.gain
+        || tapGain != o.tapGain || tapCoef != o.tapCoef || impulseRatio != o.impulseRatio || thetaCur != o.thetaCur
+        || thetaMeas != o.thetaMeas || order != o.order)
+        return false;
+    for (int b = 0; b < BodyStrike::kBands; ++b)
+        if (weight[b] != o.weight[b])
+            return false;
+    return true;
+}
+
 void PianoBody::contactValues (const BodyStrike& s, int part, int tap, int c) noexcept
+{
+    // H1e: everything computeContactValues() reads (the poles are fixed from prepare() on). The pulses' ratio is
+    // read only when it differs from 1, the one-pole only below 1.
+    part = std::clamp (part, 0, 1);
+    tap = std::clamp (tap, 0, BodyStrike::kMaxTaps - 1);
+    ContactKey key;
+    key.anchor = s.anchor;
+    key.tOn = std::max (std::ceil (s.partOnset[part] * fs - 1.0e-9), s.onsetSample) / fs;
+    key.partVelocity = s.partVelocity[part];
+    for (int b = 0; b < BodyStrike::kBands; ++b)
+        key.weight[b] = s.partWeight[part][b];
+    key.distance = s.absorbingDistance;
+    key.gain = s.gain;
+    key.tapGain = s.tapGain[tap];
+    key.tapCoef = s.tapCoef[tap] < 1.0f ? s.tapCoef[tap] : 1.0f;
+    key.impulseRatio = s.impulseRatio;
+    if (s.impulseRatio != 1.0f || s.thetaCur != s.thetaMeas)
+    {
+        key.thetaCur = s.thetaCur;
+        key.thetaMeas = s.thetaMeas;
+        key.order = s.order;
+    }
+    const size_t padded = (size_t) numGroups * kLanes, stride = poleIndex.size();
+    float* const vLr = contactLr.data() + (size_t) c * padded;
+    float* const vLi = contactLi.data() + (size_t) c * padded;
+    float* const vRr = contactRr.data() + (size_t) c * padded;
+    float* const vRi = contactRi.data() + (size_t) c * padded;
+    unsigned char* const ok = contactOk.data() + (size_t) c * padded;
+    const size_t n = (size_t) numPoles;
+    for (int e = 0; e < kContactCache; ++e)
+        if (contactKey[e] == key)
+        {
+            const size_t base = (size_t) e * stride;
+            std::copy_n (cacheOk.data() + base, n, ok);
+            for (size_t i = 0; i < n; ++i)
+            {
+                // (as computed: only the poles a channel is set for are read, inject())
+                if ((ok[i] & 1) != 0)
+                {
+                    vLr[i] = cacheLr[base + i];
+                    vLi[i] = cacheLi[base + i];
+                }
+                if ((ok[i] & 2) != 0)
+                {
+                    vRr[i] = cacheRr[base + i];
+                    vRi[i] = cacheRi[base + i];
+                }
+            }
+            return;
+        }
+    computeContactValues (s, part, tap, c);
+    const int e = contactNext;
+    contactNext = (contactNext + 1) % kContactCache;
+    const size_t base = (size_t) e * stride;
+    contactKey[e] = key;
+    std::copy_n (ok, n, cacheOk.data() + base);
+    std::copy_n (vLr, n, cacheLr.data() + base);
+    std::copy_n (vLi, n, cacheLi.data() + base);
+    std::copy_n (vRr, n, cacheRr.data() + base);
+    std::copy_n (vRi, n, cacheRi.data() + base);
+}
+
+void PianoBody::computeContactValues (const BodyStrike& s, int part, int tap, int c) noexcept
 {
     // Each pole's value at the part's first sample, t_on = its onset sample / fs in the anchor's frame, or the
     // strike's first sample when the part started before it (B20 round 3: advanced to the sound's start):
@@ -965,7 +1069,8 @@ void PianoBody::contactValues (const BodyStrike& s, int part, int tap, int c) no
             continue;
         const double sigma = gSigma[(size_t) i], omega = gOmega[(size_t) i];
         double lr, li;
-        tapFactor (s, tap, tc, sigma, omega, lr, li);
+        const std::complex<double> zInv (gZinvRe[(size_t) i], gZinvIm[(size_t) i]);
+        tapFactor (s, tap, tc, sigma, omega, lr, li, &zInv);
         const double common = gainLog + weightLog[band] - sigma * tOn - (double) gAlpha[(size_t) i] * dist + lr;
         const double turn = std::fmod (omega * tOn + li, kTwoPiD);
         if (okL)
@@ -1657,6 +1762,31 @@ void PianoBody::advanceShare (int o, int64_t at) noexcept
     float* li = sLi.data() + base;
     float* rr = sRr.data() + base;
     float* ri = sRi.data() + base;
+    if (d <= kShareSteps)
+    {
+        // (the same values, from the table prepare() made)
+        const size_t row = (size_t) (d - 1) * (size_t) numGroups * kLanes;
+        const double* const sc = shareStepC.data() + row;
+        const double* const ss = shareStepS.data() + row;
+        const std::uint8_t* const sz = shareStepZero.data() + row;
+        for (int i = 0; i < numPoles; ++i)
+        {
+            if (lr[i] == 0.0f && li[i] == 0.0f && rr[i] == 0.0f && ri[i] == 0.0f)
+                continue;
+            if (sz[i] != 0)
+            {
+                lr[i] = li[i] = rr[i] = ri[i] = 0.0f;
+                continue;
+            }
+            const double c = sc[i], sn = ss[i];
+            const double l0 = lr[i], l1 = li[i], r0 = rr[i], r1 = ri[i];
+            lr[i] = (float) (l0 * c - l1 * sn);
+            li[i] = (float) (l0 * sn + l1 * c);
+            rr[i] = (float) (r0 * c - r1 * sn);
+            ri[i] = (float) (r0 * sn + r1 * c);
+        }
+        return;
+    }
     for (int i = 0; i < numPoles; ++i)
     {
         if (lr[i] == 0.0f && li[i] == 0.0f && rr[i] == 0.0f && ri[i] == 0.0f)

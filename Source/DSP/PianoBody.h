@@ -327,6 +327,7 @@ private:
     int stageStrike (const BodyStrike& s, Staged* out, int capacity) noexcept;
     Pole strikePole (int anchor, int i, double r, double sigma, double omega) const noexcept;
     void contactValues (const BodyStrike& s, int part, int tap, int c) noexcept;
+    void computeContactValues (const BodyStrike& s, int part, int tap, int c) noexcept;
     void freePrepared (int handle) noexcept;
     /** log of tap k's factor g_k H_k(z) F_cur / F_meas at a pole (sigma 1/s, omega rad/s): real and imaginary part. */
     struct TapConstants
@@ -334,8 +335,9 @@ private:
         double gainLog = 0.0, ratioLog = 0.0;  // log g_k, log of F_cur / F_meas's impulse ratio
     };
     static TapConstants tapConstants (const BodyStrike& s, int k) noexcept;
+    /** (zInv, if given: e^(-lambda / fs) at this pole, as computed here: the bank's poles keep theirs, gZinvRe/Im.) */
     void tapFactor (const BodyStrike& s, int k, const TapConstants& tc, double sigma, double omega, double& logRe,
-                    double& logIm) const noexcept;
+                    double& logIm, const std::complex<double>* zInv = nullptr) const noexcept;
     /** The first of anchor a's strike poles transposed by r in strikeShiftedPoles (-1: not cached). */
     int shiftedFirst (int a, double r) const noexcept;
 
@@ -351,6 +353,12 @@ private:
     std::vector<float> gZr, gZi, gCr, gCi;     // float pole, and log(z_exact / z_float) per sample
     std::vector<float> gLr, gLi, gRr, gRi;     // states
     std::vector<double> gSigma, gOmega;        // 1/s, rad/s
+    std::vector<double> gZinvRe, gZinvIm;      // H1e: z^-1 = e^(-lambda / fs) per pole, for the taps' one-pole (tapFactor())
+    // H1e: advanceShare()'s per-pole step e^(lambda d / fs) for d = 1..kShareSteps samples (a contact landing soon after
+    // its strike), as it computes it: c, s = g cos, g sin (row d - 1, padded per row), and whether g is negligible.
+    static constexpr int kShareSteps = 64;
+    std::vector<double> shareStepC, shareStepS;
+    std::vector<std::uint8_t> shareStepZero;
     std::vector<float> gAlpha;                 // air absorption coefficient alpha(f), Np/m
     std::vector<std::uint8_t> gBand;           // the pole's crossfade band (PianoModel::bodyCrossfadeBand)
     std::vector<float> bandGains;              // rank1 scratch
@@ -361,6 +369,21 @@ private:
     // Entry e holds its poles' values at e x 2 x numPoles (log, phase) and e x numPoles (ok); round-robin, from
     // prepare() on.
     static constexpr int kAmpCache = 4;
+    // H1e: the values of the last kContactCache contacts, by everything they depend on (the keys of an anchor struck
+    // at one velocity share them): a contact with the same inputs copies them (only the poles it sets). Round-robin.
+    struct ContactKey
+    {
+        int anchor = -1;
+        double tOn = 0.0;
+        float partVelocity = 0.0f, weight[BodyStrike::kBands] {}, distance = 0.0f, gain = 0.0f;
+        float tapGain = 0.0f, tapCoef = 0.0f, impulseRatio = 0.0f, thetaCur = 0.0f, thetaMeas = 0.0f, order = 0.0f;
+        bool operator== (const ContactKey& o) const noexcept;
+    };
+    static constexpr int kContactCache = 16;
+    ContactKey contactKey[kContactCache];
+    std::vector<float> cacheLr, cacheLi, cacheRr, cacheRi;   // kContactCache x padded
+    std::vector<std::uint8_t> cacheOk;
+    int contactNext = 0;
     int ampAnchor[kAmpCache] { -1, -1, -1, -1 };
     float ampVelocity[kAmpCache] {};
     int ampNext = 0;

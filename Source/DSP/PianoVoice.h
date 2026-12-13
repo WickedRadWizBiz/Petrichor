@@ -336,11 +336,21 @@ private:
         float decay[kMaxModes] {}, gainI[kMaxModes] {};
         float fmRe[kMaxModes] {}, fmIm[kMaxModes] {}, fcRe[kMaxModes] {}, fcIm[kMaxModes] {};
     };
-    std::vector<ModelScratch> model;   // one element, allocated in prepare()
+    /** H1e: a buffer each strike writes before it reads (over the lengths it then uses), so a copy of the voice
+        (standInFor()) does not copy it: the stand-in keeps its own, of the same size (prepare()). A copy
+        construction still copies it. */
+    template <typename T>
+    struct StrikeBuffer : std::vector<T>
+    {
+        StrikeBuffer() = default;
+        StrikeBuffer (const StrikeBuffer&) = default;
+        StrikeBuffer& operator= (const StrikeBuffer&) noexcept { return *this; }
+    };
+    StrikeBuffer<ModelScratch> model;   // one element, allocated in prepare()
 
     // Hammer-string contact: the full excitation force, built at strike time (allocated in prepare).
-    std::vector<float> force, forceDiff, scratch, measured;
-    std::vector<float> crackForce, crackScratch; // the crack, kept apart: it drives the modes by their shape
+    StrikeBuffer<float> force, forceDiff, scratch, measured;
+    StrikeBuffer<float> crackForce, crackScratch; // the crack, kept apart: it drives the modes by their shape
     int maxExcitation = 0, maxForce = 0;
     int forceLength = 0, forcePos = 0, stepAt = -1, measuredLength = 0, currentPulseLength = 0;
     int forceOrigin = 0; // the first contact's sample in the force (the jitter): the reference's time origin

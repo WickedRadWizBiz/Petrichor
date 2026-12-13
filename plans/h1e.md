@@ -119,3 +119,43 @@ pool full. Each shown failing on the current code first.
   sounding, bit-same); `state_v1.bin` fixture and test; staged >= kMaxLateFade asserted; `sameSettings` without the
   width (`standins`: committed while the width glides, bit-identical).
 - check_h2 items 0-6 PASS (0 warnings; pluginval strictness 10).
+
+## Round 2: the real cost of a steal
+
+One V80 stand-in, measured (core 3, best of 5, keys 90-105 over 64 held voices; callgrind for the split):
+
+| step | before (round 1) | after |
+|---|---|---|
+| `standInFor` copy (`*this = from`: 221 KB, 148 KB of it the strike's own buffers) | 32 us | 11 us |
+| `PianoVoice::strike` (strikeModel 56 %, startReference 30 %, buildForce 13 % of its instructions) | 101 us | 99 us |
+| `prepareStrike` / `stageStrike` | 39 us | 37 us |
+| a contact (`contactValues`, 1024 poles: bodyLogAmplitudes, 2 exp + 2 sincos each) x 2 | 80 us each | 86-94 us computed, 2 us from the cache |
+| a re-contact's one-pole (V40 tap 1: + polar, log, atan2 per pole) | ~124 us | 123 us (z^-1 kept per pole) |
+| `commitEarly` (admitStaged into a full pool) | ~150 k instructions | same |
+| the start tick's share steps (`advanceShare`: exp + sincos per pole per landing contact; V40 start tick extra) | 2.6 M instructions, 844 us | a table: 482 us |
+
+Changes (all bit-identical: each cached or tabled value is what the code computed, from the same inputs):
+- `PianoVoice::StrikeBuffer`: the strike's buffers (model scratch, force, difference force, crack force, pulse
+  scratch, measured pulse) are not copied by `standInFor`; every strike writes them before it reads them (lengths
+  reset by `endFade`/`buildForce`). The spare count and the stand-in bookkeeping are unchanged.
+- `PianoBody::kContactCache` (16): a contact's values by everything `computeContactValues()` reads (anchor, onset,
+  part velocity and weights, distance, gain, the tap's gain and one-pole, the pulses' ratio when it is used); the
+  keys of an anchor at one velocity share them (V80: 20 of 32 contacts here).
+- `gZinvRe/Im`: each bank pole's e^(-lambda/fs) for `tapFactor()`'s one-pole.
+- `shareStepC/S`: `advanceShare()`'s step for 1-64 samples (a contact landing after its strike), as it computes it.
+- Tried and dropped: charging contacts their real units (hits 4, one-pole 120) and capping each tick at its budget
+  (the schedule then front-loads: worse), and leaving a share of contacts to the start tick (no gain).
+
+Wall max / median at 16 steals (core 3, `PetrichorTests cpu`, three runs), set-up peaks unchanged (525 / 765 / 765):
+
+| scene | block 32 | block 256 |
+|---|---|---|
+| V100 | x2.26-2.41 (round 1 x2.67) | x1.83-1.86 (x2.12) |
+| V80 | x2.96-3.00 (x3.38) | x2.35-2.38 (x2.96) |
+| V40 | x3.09-3.10 (x3.62) | x2.60-2.62 (x3.25) |
+
+Floor: per fade tick the set-up is now ~700-760 us over a ~380-400 us median (16 stand-ins of 110-140 us strike +
+30-40 us staging + 85-125 us per computed contact, spread evenly over the 4 ms fade's six ticks; the start tick
+carries ~450 us of the notes' own first samples). V40 cannot reach x3 with margin without changing the sound or the
+fade: what would be needed is a longer steal fade (8 ticks would give ~560 us a tick), or a cheaper strike or contact
+(their math is fixed by bit-identity to main here).
