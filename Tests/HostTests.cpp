@@ -594,7 +594,8 @@ void runParamJumps()
     // are others: the piano's energy thins and thickens the overlay grains). Each case here has one drop of 0.0097 to
     // 0.0162 in a frame (a step of 0.0299 or 0.0302 in two) against a line of 2 x 0.0047 to 2 x 0.0139 (at most 2.3 x
     // the line), at a frame where the constant renders A and B of the same chord have none (0.0023 to 0.0051). With Rain
-    // Level 0 all 1116 jumps pass, so it is the overlay rain's draw, not the parameter's glide.
+    // Level 0 all 1116 jumps pass, so it is the overlay rain's draw, not the parameter's glide. The seven are judged at
+    // Storm Follow 0 instead (below the loops: no note raises the storm there, so the weather-alone reference is exact).
     static const char* const chordDrops[] = {
         "turbulence chord b512 down @1.216s", "gust_length chord b512 up @1.216s", "gust_length chord b1 up @1.700s",
         "rain_rate chord b512 down @1.504s",  "rain_rate chord b512 down @1.707s", "rain_rate chord b1 down @1.504s",
@@ -665,6 +666,8 @@ void runParamJumps()
                      (double) probeActivity.front(), (double) probeActivity.back());
     }
     int failed = 0, literalMisses = 0, cases = 0, chordDropsSkipped = 0;
+    struct Deferred { const params::Spec* spec; int block, dir; size_t ti; std::string name; };
+    std::vector<Deferred> deferred;
     std::vector<int> splicesReal (nTimes, 0), splicesCaught (nTimes, 0), splicesFlagged (nTimes, 0), splicesTotal (nTimes, 0),
                      splicesHidden (nTimes, 0);
     std::vector<double> timeFrameMargin (nTimes, -400.0), timeStepRatio (nTimes, 0.0);
@@ -765,7 +768,10 @@ void runParamJumps()
 
                         const bool chordDrop = std::find (std::begin (chordDrops), std::end (chordDrops), name) != std::end (chordDrops);
                         if (chordDrop && jumpTimes[ti].smooth)
+                        {
                             ++chordDropsSkipped;
+                            deferred.push_back ({ &spec, block, dir, ti, name });
+                        }
                         if (jumpTimes[ti].smooth && ! chordDrop && ! (jumpTimes[ti].chance && std::string (jumpTimes[ti].chance) == spec.id && context == 1))
                         {
                             PetrichorEngine e;
@@ -830,6 +836,73 @@ void runParamJumps()
                 }
             }
         }
+    }
+    {
+        // The chord drop cases at Storm Follow 0: the jump render, the two constant chord renders and the weather-alone
+        // reference all at stormFollow 0, with the same limits and the same enforced check as every other case.
+        int passed = 0;
+        double worstMargin = -400.0, worstRatio = 0.0;
+        for (const auto& d : deferred)
+        {
+            const float values[2] = { d.spec->min, d.spec->max };
+            auto paramsAt = [&] (float v) { EngineParams p; p.stormFollow = 0.0f; p.*(d.spec->field) = v; return p; };
+            const auto base = contextEvents (0);
+            const int64_t jumpAt = (int64_t) std::lround (jumpTimes[d.ti].t * fs);
+            const size_t jTotal = (size_t) jumpAt + afterJump;
+            std::vector<float> constL[2], constR[2], refL[2], refR[2];
+            for (int v = 0; v < 2; ++v)
+            {
+                PetrichorEngine e;
+                e.setParams (paramsAt (values[v]));
+                e.prepare (fs, d.block);
+                renderHost (e, { d.block }, base, paramsAt (values[v]), total, constL[v], constR[v]);
+                PetrichorEngine w;
+                w.setParams (paramsAt (values[v]));
+                w.prepare (fs, d.block);
+                renderHost (w, { d.block }, {}, paramsAt (values[v]), jTotal, refL[v], refR[v]);
+            }
+            const size_t s0 = (size_t) jumpAt - steadyFrom;
+            double weatherFrame[2] = {}, weatherStep[2] = {};
+            for (int v = 0; v < 2; ++v)
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const auto& x = ch == 0 ? refL[v] : refR[v];
+                    const auto fx = clickFrames (x, fs, s0, (jTotal - s0) / frame);
+                    weatherFrame[ch] = std::max (weatherFrame[ch], *std::max_element (fx.begin(), fx.end()));
+                    weatherStep[ch] = std::max (weatherStep[ch], maxStep (x, s0, jTotal));
+                }
+            const int from = d.dir, to = 1 - d.dir;
+            auto ev = base;
+            HostEvent jump; jump.sample = jumpAt; jump.kind = HostEvent::Params; jump.params = paramsAt (values[to]);
+            ev.push_back (jump);
+            std::stable_sort (ev.begin(), ev.end(), [] (const HostEvent& a, const HostEvent& b) { return a.sample < b.sample; });
+            const int64_t j = ((jumpAt + d.block - 1) / d.block) * d.block;
+            const size_t w0 = (size_t) (j - (int64_t) (2 * frame));
+            PetrichorEngine e;
+            e.setParams (paramsAt (values[from]));
+            e.prepare (fs, d.block);
+            std::vector<float> l, r;
+            renderHost (e, { d.block }, ev, paramsAt (values[from]), jTotal, l, r);
+            ClickResult res;
+            char detail[256] = "";
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                ClickResult cr;
+                judgeClicks (ch == 0 ? l : r, ch == 0 ? constL[from] : constR[from], ch == 0 ? constL[to] : constR[to],
+                             fs, w0, 102, spread, weatherFrame[ch], weatherStep[ch], cr);
+                if (! cr.enforced && res.enforced)
+                    std::snprintf (detail, sizeof detail, "ch %d %s", ch, cr.detail);
+                res.enforced = res.enforced && cr.enforced;
+                res.frameMargin = std::max (res.frameMargin, cr.frameMargin);
+                res.stepRatio = std::max (res.stepRatio, cr.stepRatio);
+            }
+            passed += res.enforced ? 1 : 0;
+            worstMargin = std::max (worstMargin, res.frameMargin);
+            worstRatio = std::max (worstRatio, res.stepRatio);
+            HCHECK (res.enforced, "%s at Storm Follow 0: %s", d.name.c_str(), detail);
+        }
+        std::printf ("  the %zu chord drop cases at Storm Follow 0: %d pass, worst frame %+.1f dB against its line, worst step %.2f of its line\n",
+                     deferred.size(), passed, worstMargin, worstRatio);
     }
     std::printf ("  %d jumps, %d click; worst frame %+.1f dB against its line (%s), worst step %.2f of its line (%s)\n",
                  cases, failed, worstFrameMargin, worstFrameCase.c_str(), worstStepRatio, worstStepCase.c_str());
