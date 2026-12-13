@@ -143,6 +143,28 @@ def piecewise_basis(keys, anchors):
     return A
 
 
+MAX_RESID80 = 0.7   # phon: how far an every-key L80 may sit from the exact solve (L1's limit is 1.0)
+MAX_STEP80 = 1.9    # dB: the largest change of L80 between adjacent keys (PetrichorTests testPianoIILevel: 2.0)
+
+
+def regularise(values, max_dev, max_step):
+    """The smoothest every-key L80 within max_dev of the exact per-key solution: II's own per-key loudness irregularity
+    (+-1.4 dB, a sawtooth of period 3-4 keys) is followed to within max_dev, not to the last 2.8 dB step. Projection
+    iteration: each value moves toward the mean of its neighbours, clipped to the band around the exact value."""
+    import numpy as np
+    exact = np.asarray(values, float)
+    x = exact.copy()
+    for _ in range(4000):
+        nb = x.copy()
+        nb[1:-1] = 0.5 * (x[:-2] + x[2:])
+        x = np.clip(0.5 * x + 0.5 * nb, exact - max_dev, exact + max_dev)
+        if np.abs(np.diff(x)).max() <= max_step - 0.05:
+            break
+    if np.abs(np.diff(x)).max() > max_step:
+        sys.stderr.write(f"fit_tine_level: L80 step {np.abs(np.diff(x)).max():.2f} dB still above {max_step} within +-{max_dev} phon\n")
+    return [float(v) for v in x]
+
+
 #==============================================================================
 
 def main():
@@ -194,6 +216,8 @@ def main():
     newL = {p: cur.level(p[0], p[1]) + g for p, g in zip(pts, gains)}
 
     level80 = [newL[(k, 80)] for k in keys80]
+    if step == 1:
+        level80 = regularise(level80, MAX_RESID80, MAX_STEP80)
     new = Table(step, level80, [[0.0] * 5 for _ in VEL_KEYS], offset)
     fitkeys = list(range(21, 109, 3))
     A = piecewise_basis(fitkeys, VEL_KEYS)
