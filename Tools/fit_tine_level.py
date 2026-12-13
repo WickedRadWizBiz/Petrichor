@@ -34,7 +34,7 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 HEADER = os.path.join(ROOT, "Source", "DSP", "TineLevelTable.h")
 REFERENCE = os.path.join(ROOT, "Tools", "data", "piano1_loudness.json")
-VEL_KEYS = [21, 27, 33, 39, 45, 51, 57, 63, 69, 75, 81, 87, 93, 99, 105, 108]
+VEL_KEYS = list(range(21, 109, 3))   # the velocity corrections' key anchors: the 30 keys the fit measures
 VEL_ANCHORS = [30, 50, 80, 110, 127]
 FIT_VELS = [30, 50, 110, 127]
 
@@ -50,7 +50,8 @@ def todays_trim_db(k):
 # The table: read, evaluate (the C++ law), write
 
 class Table:
-    def __init__(self, step, level80, delta, offset, notes=None):
+    def __init__(self, step, level80, delta, offset, notes=None, vel_keys=None):
+        self.vel_keys = list(vel_keys or VEL_KEYS)
         self.step = step
         self.level80 = [float(x) for x in level80]
         self.delta = [[float(x) for x in row] for row in delta]
@@ -69,9 +70,9 @@ class Table:
         i = min(int(pos), len(self.level80) - 2)
         l80 = self.level80[i] + (self.level80[i + 1] - self.level80[i]) * (pos - i)
         j = 0
-        while j < len(VEL_KEYS) - 2 and k > VEL_KEYS[j + 1]:
+        while j < len(self.vel_keys) - 2 and k > self.vel_keys[j + 1]:
             j += 1
-        kt = (k - VEL_KEYS[j]) / (VEL_KEYS[j + 1] - VEL_KEYS[j])
+        kt = (k - self.vel_keys[j]) / (self.vel_keys[j + 1] - self.vel_keys[j])
         v = min(max(vel, VEL_ANCHORS[0]), VEL_ANCHORS[-1])
         q = 0
         while q < len(VEL_ANCHORS) - 2 and v > VEL_ANCHORS[q + 1]:
@@ -91,9 +92,10 @@ class Table:
         step = int(re.search(r"kKeyStep80\s*=\s*(\d+)", text).group(1))
         level80 = arr("kLevel80Db")
         flat = arr("kDeltaDb")
-        delta = [flat[i * 5:(i + 1) * 5] for i in range(len(VEL_KEYS))]
+        vel_keys = [int(x) for x in re.search(r"kVelKeys\[[^\]]*\]\s*=\s*\{(.*?)\};", text, re.S).group(1).split(",")]
+        delta = [flat[i * 5:(i + 1) * 5] for i in range(len(vel_keys))]
         offset = float(re.search(r"kOffsetPhon\s*=\s*([-+]?\d+\.?\d*)f", text).group(1))
-        return Table(step, level80, delta, offset)
+        return Table(step, level80, delta, offset, vel_keys=vel_keys)
 
     def write(self, path=HEADER):
         def fl(x):
@@ -119,12 +121,12 @@ class Table:
         for i in range(0, len(self.level80), 10):
             lines.append("    " + ", ".join(fl(x) for x in self.level80[i:i + 10]) + ",")
         lines.append("};")
-        lines.append(f"constexpr int kVelKeyAnchors = {len(VEL_KEYS)};")
-        lines.append("constexpr int kVelKeys[kVelKeyAnchors] = { " + ", ".join(str(k) for k in VEL_KEYS) + " };")
+        lines.append(f"constexpr int kVelKeyAnchors = {len(self.vel_keys)};")
+        lines.append("constexpr int kVelKeys[kVelKeyAnchors] = { " + ", ".join(str(k) for k in self.vel_keys) + " };")
         lines.append(f"constexpr int kVelAnchorCount = {len(VEL_ANCHORS)};")
         lines.append("constexpr float kVelAnchors[kVelAnchorCount] = { " + ", ".join(f"{v}.0f" for v in VEL_ANCHORS) + " };")
         lines.append("constexpr float kDeltaDb[kVelKeyAnchors][kVelAnchorCount] = {   // V30, V50, V80 (0), V110, V127")
-        for k, row in zip(VEL_KEYS, self.delta):
+        for k, row in zip(self.vel_keys, self.delta):
             lines.append("    { " + ", ".join(fl(x) for x in row) + " },   // key " + str(k))
         lines.append("};")
         lines.append("} // namespace tine")
@@ -133,7 +135,8 @@ class Table:
             f.write("\n".join(lines) + "\n")
 
 
-HALF_FIT = 9.0   # keys: the table's smoothing window (Piano I's is +-6): smoother, so that the law is smooth in the ear's sense
+LAMBDA = 6.0     # weight (phon^2 per dB^2) of L80's second difference (per key) against the smoothed-loudness mismatch
+LAMBDA_V = 0.08  # the same for the velocity levels, on the 3-key grid of the points measured (x 9 for a per-key grid)
 
 
 def piecewise_basis(keys, anchors):
@@ -202,56 +205,70 @@ def main():
 
     # The exact per-point gains carry the loudness model's staircase (a near-sine fundamental crossing a third-octave
     # band edge steps in the model, not in the ear; measured: ISO 532-1 band edges at keys 65-66 and 88-90 made
-    # neighbouring keys uneven by up to 1.6 dB). Piano I's curve is smoothed over keys, so II's is: the gains are
-    # smoothed across keys (loudness.smooth_keys, +-6 keys) before they enter the table.
-    new = Table(1, L.smooth_keys(keys80, [newL[(k, 80)] for k in keys80], HALF_FIT), [[0.0] * 5 for _ in VEL_KEYS], offset)
-    A = piecewise_basis(fitkeys, VEL_KEYS)
+    # neighbouring keys uneven by up to 1.6 dB). Piano I's curve is smoothed over keys (+-6, local-linear) and gates
+    # L1 / L2 compare smoothed II with it, so the table is the smoothest law whose smoothed loudness matches: a
+    # penalised least squares. With U (k) the exact gain for key k (the table value that puts its N5 on the target; phon
+    # and dB taken one for one, then refined by re-measuring), smoothed II - target = S (L - U) + (S target - target) for
+    # the smoother S, and the law minimises |S (L - U) + bias|^2 + LAMBDA |second difference of L|^2.
+    new = Table(1, [cur.level(k, 80) for k in keys80], [[cur.level(k, v) - cur.level(k, 80) for v in VEL_ANCHORS] for k in VEL_KEYS],
+                offset, vel_keys=VEL_KEYS)
 
-    def set_delta(vi, d):
-        sol = np.linalg.lstsq(A, np.asarray(d, float), rcond=None)[0]
-        for j in range(len(VEL_KEYS)):
-            new.delta[j][vi] += float(sol[j])
+    def smoothing_matrix(keys):
+        n = len(keys)
+        return np.array([L.smooth_keys(keys, np.eye(n)[i], 6.0) for i in range(n)]).T
 
-    for vi, v in enumerate(VEL_ANCHORS):
-        if v != 80:
-            set_delta(vi, L.smooth_keys(fitkeys, [newL[(k, v)] - newL[(k, 80)] for k in fitkeys], HALF_FIT))
+    S80, SV = smoothing_matrix(keys80), smoothing_matrix(fitkeys)
+
+    def second_difference(n):
+        return np.diff(np.eye(n), 2, axis=0)
+
+    D80, DV = second_difference(len(keys80)), second_difference(len(fitkeys))
+    tgt = {p: float(t) for p, t in zip(pts, targets)}
+    t80 = np.array([tgt[(k, 80)] for k in keys80])
+    bias80 = S80 @ t80 - t80
 
     def residuals():
         gain = [new.level(k, v) - cur.level(k, v) for k, v in pts]
         res = L.zwicker_many(powers, gain)
         return {p: L.n5_phon(N) - t for p, N, t in zip(pts, res, targets)}
 
-    tgt = {p: float(t) for p, t in zip(pts, targets)}
-
-    def smoothed(resid, half=6.0):
+    def smoothed(resid):
         """smooth (II's N5) - target, as gates L1 / L2 compute it (the target is already Piano I's smoothed curve)."""
-        def one(ks, v):
-            return dict(zip(ks, np.asarray(L.smooth_keys(ks, [resid[(k, v)] + tgt[(k, v)] for k in ks], half)) - [tgt[(k, v)] for k in ks]))
-        out = {80: one(keys80, 80)}
+        out = {80: dict(zip(keys80, S80 @ np.array([resid[(k, 80)] + tgt[(k, 80)] for k in keys80]) - t80))}
         for v in FIT_VELS:
-            out[v] = one(fitkeys, v)
+            tv = np.array([tgt[(k, v)] for k in fitkeys])
+            out[v] = dict(zip(fitkeys, SV @ np.array([resid[(k, v)] + tgt[(k, v)] for k in fitkeys]) - tv))
         return out
 
-    # The table is a law in dB and the loudness is in phon (not one for one): refine on the smoothed residual
-    # (no new renders: the solve works on the third-octave powers) until it is within 0.1 phon everywhere.
     best = None
-    for it in range(6):
+    for it in range(5):
         resid = residuals()
-        sm = smoothed(resid)               # what gate L1 / L2 measure (+-6 keys)
+        if os.environ.get("FIT_DUMP"):
+            import pickle
+            pickle.dump(dict(resid=resid, level80=list(new.level80), delta=new.delta, tgt=tgt, pts=pts), open(os.environ["FIT_DUMP"], "wb"))
+            return 0
+        sm = smoothed(resid)               # what gate L1 / L2 measure
         worst_sm = max(abs(x) for d in sm.values() for x in d.values())
         print(f"refine {it}: largest |smoothed residual| {worst_sm:.3f} phon")
-        if best is None or worst_sm < best[0]:
+        if it >= 1 and (best is None or worst_sm < best[0]):   # state 0 is the table the run started from (not smooth)
             best = (worst_sm, list(new.level80), [row[:] for row in new.delta])
-        if worst_sm <= 0.1 or (it >= 2 and worst_sm > best[0]):
+        if (it >= 1 and worst_sm <= 0.1) or it == 4:
             break
-        corr = smoothed(resid, HALF_FIT)   # the correction itself is as smooth as the table
-        for i, k in enumerate(keys80):
-            new.level80[i] -= corr[80][k]
+        # V80
+        U80 = np.array([new.level(k, 80) - resid[(k, 80)] for k in keys80])
+        Mx = S80.T @ S80 + LAMBDA * D80.T @ D80
+        L80 = np.linalg.solve(Mx, S80.T @ (S80 @ U80 - bias80))
         for vi, v in enumerate(VEL_ANCHORS):
-            if v != 80:
-                set_delta(vi, [-corr[v][k] + corr[80][k] for k in fitkeys])
+            if v == 80:
+                continue
+            Uv = np.array([new.level(k, v) - resid[(k, v)] for k in fitkeys])
+            tv = np.array([tgt[(k, v)] for k in fitkeys])
+            X = np.linalg.solve(SV.T @ SV + LAMBDA_V * DV.T @ DV, SV.T @ (SV @ Uv - (SV @ tv - tv)))
+            for j, k in enumerate(VEL_KEYS):
+                new.delta[j][vi] = float(X[j] - L80[k - 21])
+        new.level80 = [float(x) for x in L80]
     if best[1] != new.level80 or best[2] != new.delta:
-        new.level80, new.delta = best[1], best[2]   # the best state seen (the loop can overshoot)
+        new.level80, new.delta = best[1], best[2]   # the best state seen
         print(f"refine: kept the best state, largest |smoothed residual| {best[0]:.3f} phon")
 
     # Peak cap: II's V127 per-channel peak at width 0.7 <= Piano I's loudest V127 single note
