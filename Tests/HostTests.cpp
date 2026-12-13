@@ -595,7 +595,9 @@ void runParamJumps()
     // 0.0162 in a frame (a step of 0.0299 or 0.0302 in two) against a line of 2 x 0.0047 to 2 x 0.0139 (at most 2.3 x
     // the line), at a frame where the constant renders A and B of the same chord have none (0.0023 to 0.0051). With Rain
     // Level 0 all 1116 jumps pass, so it is the overlay rain's draw, not the parameter's glide. The seven are judged at
-    // Storm Follow 0 instead (below the loops: no note raises the storm there, so the weather-alone reference is exact).
+    // Storm Follow 0 instead (below the loops), as every chord jump was before S1: the rain is not raised there, so a
+    // large drop in the judged frames is rarer. The overlay still follows the piano's energy (rain_follow), so the
+    // reference is the weather alone's as it always was, not an exact one; all seven pass (the run prints them).
     static const char* const chordDrops[] = {
         "turbulence chord b512 down @1.216s", "gust_length chord b512 up @1.216s", "gust_length chord b1 up @1.700s",
         "rain_rate chord b512 down @1.504s",  "rain_rate chord b512 down @1.707s", "rain_rate chord b1 down @1.504s",
@@ -882,7 +884,9 @@ void runParamJumps()
             e.setParams (paramsAt (values[from]));
             e.prepare (fs, d.block);
             std::vector<float> l, r;
-            renderHost (e, { d.block }, ev, paramsAt (values[from]), jTotal, l, r);
+            const auto applied = renderHost (e, { d.block }, ev, paramsAt (values[from]), jTotal, l, r);
+            HCHECK (! applied.empty() && applied.front() == j, "%s at Storm Follow 0: the jump lands at sample %lld (expected %lld)",
+                    d.name.c_str(), applied.empty() ? -1LL : (long long) applied.front(), (long long) j);
             ClickResult res;
             char detail[256] = "";
             for (int ch = 0; ch < 2; ++ch)
@@ -906,7 +910,8 @@ void runParamJumps()
     }
     std::printf ("  %d jumps, %d click; worst frame %+.1f dB against its line (%s), worst step %.2f of its line (%s)\n",
                  cases, failed, worstFrameMargin, worstFrameCase.c_str(), worstStepRatio, worstStepCase.c_str());
-    std::printf ("  (%d of the chord's jumps are not judged: one rain drop of the chord's own, see chordDrops)\n", chordDropsSkipped);
+    std::printf ("  (%d of the chord's jumps are not judged at the default Storm Follow: one rain drop of the chord's own, see chordDrops;"
+                 " they are judged at Storm Follow 0, above)\n", chordDropsSkipped);
     HCHECK (chordDropsSkipped == (int) (sizeof chordDrops / sizeof chordDrops[0]), "every listed chord drop case ran once (%d of %zu)",
             chordDropsSkipped, sizeof chordDrops / sizeof chordDrops[0]);
     std::printf ("  (frame by frame, without the +-%zu ms envelope and the weather's level: %d of %d over the line)\n",
@@ -1367,6 +1372,15 @@ void runMidi()
                          " bit-equal to a control without CC120, worst relative difference %.1e\n",
                          (double) activity, (double) c.e->getTelemetry().windSpeed, (double) c.e->getTelemetry().rainRate, equal, steps, worstRel);
             HCHECK (activity > 0.0f && c.e->getPlayingActivity() > 0.0f, "the chord raised the storm (A %.3f)", (double) activity);
+            {
+                // and the storm it is compared in is a raised one: against the same weather with no notes at all
+                Rig calm (fs, weather);
+                calm.advanceTo (3.0);
+                const float calmWind = calm.e->getTelemetry().windSpeed, calmRain = calm.e->getTelemetry().rainRate;
+                HCHECK (c.e->getTelemetry().rainRate > 1.5f * calmRain && c.e->getTelemetry().windSpeed > calmWind,
+                        "the control's storm is above the calm one at 3 s (rain %.1f against %.1f mm/h, wind %.2f against %.2f m/s)",
+                        (double) c.e->getTelemetry().rainRate, (double) calmRain, (double) c.e->getTelemetry().windSpeed, (double) calmWind);
+            }
             HCHECK (equal == steps, "CC120 leaves the raised weather as it is: %d of %d readings equal (worst relative difference %.1e)",
                     equal, steps, worstRel);
         }

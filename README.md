@@ -607,7 +607,7 @@ All MIDI channels are treated alike. MIDI is handled in `PluginProcessor::handle
 
 ## Parameters
 
-All 28 parameters are defined in `Source/Plugin/Parameters.h`, which is the single source of truth. Each one is an automatable `AudioParameterFloat` with `ParameterID{id, 1}`, mapped by member pointer onto `EngineParams` in physical units. The 27 original parameters have version hint 1; a parameter added later takes the state version it arrived in as its hint (`storm_follow`: 2), so the Audio Unit lists it after the original ones (JUCE sorts AU parameters by version hint, then by a hash of the id; a new one at hint 1 would shift the others' indices in Logic and GarageBand). Where the "Skew centre" column has a value, that value sits at the knob's midpoint (`setSkewForCentre`). Unitless 0 to 1 controls are displayed as percentages.
+All 28 parameters are defined in `Source/Plugin/Parameters.h`, which is the single source of truth. Each one is an automatable `AudioParameterFloat` with `ParameterID{id, hint}`, mapped by member pointer onto `EngineParams` in physical units. The 27 original parameters have version hint 1; a parameter added later takes the state version it arrived in as its hint (`storm_follow`: 2), so the Audio Unit lists it after the original ones (JUCE sorts AU parameters by version hint, then by a hash of the id; a new one at hint 1 would shift the others' indices in Logic and GarageBand). Where the "Skew centre" column has a value, that value sits at the knob's midpoint (`setSkewForCentre`). Unitless 0 to 1 controls are displayed as percentages.
 
 | id | Name | Range | Default | Skew centre | What it does physically |
 |----|------|-------|---------|-------------|-------------------------|
