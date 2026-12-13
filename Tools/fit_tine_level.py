@@ -8,13 +8,13 @@ loudness equals Piano I's smoothed curve plus one global offset T (plan L1, amen
         [--renderer PATH] [--reference Tools/data/piano1_loudness.json] [--jobs N]
 
 The table: L (k, V) = L80 (k) + Delta (k, V) dB. L80 has one value per key (21 to 108); Delta is bilinear over keys
-21, 27, ..., 105, 108 and ln V at V 30 / 50 / 80 / 110 / 127, 0 at V80, held at its V30 value below V30. The fit
+21, 24, ..., 108 and ln V at V 30 / 50 / 80 / 110 / 127, 0 at V80, held at its V30 value below V30. The fit
 renders II (character 1, `PetrichorRender --note k v 2.2 out.wav 1 0 0 1 -12`) at every key at V80 and at keys 21, 24,
 ..., 108 at V30 / 50 / 110 / 127, and solves each point's gain to the target exactly (II alone scales with its drive).
 Those gains carry the loudness model's staircase (a near-sine fundamental crossing an ISO 532-1 third-octave band
-edge steps in the model, not in the ear), so they are smoothed across keys with the same local-linear smoother as
-Piano I's curve before they enter the table (L80: the smoothed gains; Delta: the smoothed V - V80 gain differences,
-by least squares over its piecewise-linear basis), then refined on the smoothed residual until it is within 0.1 phon.
+edge steps in the model, not in the ear), so the table is the smoothest law whose loudness, smoothed across keys with
+Piano I's own local-linear smoother, matches the target (a penalised least squares on the second difference, re-measured
+and repeated; the best state is kept).
 It caps II's V127 per-channel peak at width 0.7 at Piano I's loudest single note (lowering Delta (k, 127);
 "peak-limited" is printed), prints the table with its raw and smoothed residuals and, with --write, rewrites the
 header. Without --offset the header's own offset is kept, so `--offset T --write` and a rebuild is the one step that
