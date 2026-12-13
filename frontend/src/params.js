@@ -84,7 +84,7 @@ export const PARAMS = [
     desc: "Output gain after the whole storm." },
 
   // Storm (appended last, as in Parameters.h; shown in the Rain panel)
-  { id: "storm_follow", name: "Storm Follow", short: "Storm Follow", unit: "", min: 0, max: 1, def: 0.5, centre: 0, group: "rain",
+  { id: "storm_follow", name: "Storm Follow", short: "Storm Fol.", unit: "", min: 0, max: 1, def: 0.5, centre: 0, group: "rain",
     desc: "How much the storm follows your playing: at full, harder and faster playing raises the wind (up to ×2) and the rain (up to ×10) over a second or two, and they calm over several seconds when you stop. Acts on Overlay and Fuse alike. 0: the storm ignores the playing." },
 ];
 
