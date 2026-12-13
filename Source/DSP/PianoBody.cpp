@@ -575,6 +575,12 @@ PianoBody::TapConstants PianoBody::tapConstants (const BodyStrike& s, int k) noe
     return c;
 }
 
+bool PianoBody::hasTapPulse (const BodyStrike& s) noexcept
+{
+    // (defined here, not in the header: the plug-in compiles its sources with -Wfloat-equal; an exact compare is meant)
+    return s.impulseRatio != 1.0f || s.thetaCur != s.thetaMeas;
+}
+
 void PianoBody::tapPulse (const BodyStrike& s, const TapConstants& tc, double omega, double& re, double& im) noexcept
 {
     const double xm = omega * (double) s.thetaMeas, xc = omega * (double) s.thetaCur, kappa = (double) s.order;
