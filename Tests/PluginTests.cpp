@@ -1650,6 +1650,23 @@ void runUiKeyboard()
         (void) hostOn;
     }
 
+    // Two pointers on one key: the first note-on plays, the second goes stale (the host stalled), then the keyboard's
+    // one note-off. The note that played must still be released: the render equals a single UI note-on and note-off.
+    {
+        Host a, b;
+        CHECK (a.p.queueUiNoteOn (60, 100) && b.p.queueUiNoteOn (60, 100), "queued");
+        const auto a0 = renderProcessor (a.p, samples (0.1), 512, {});
+        const auto b0 = renderProcessor (b.p, samples (0.1), 512, {});
+        CHECK (a.p.queueUiNoteOn (60, 80), "a second note-on on the held key is queued");
+        std::this_thread::sleep_for (std::chrono::milliseconds (UiNoteQueue::kStaleMilliseconds + 150));
+        CHECK (a.p.queueUiNoteOff (60) && b.p.queueUiNoteOff (60), "the keyboard releases its key");
+        const auto x = renderProcessor (a.p, samples (1.5), 512, {});
+        const auto y = renderProcessor (b.p, samples (1.5), 512, {});
+        CHECK (a0.same (b0) && x.same (y) && a.p.getTelemetry().strikeCount.load() == 1,
+               "a stale second note-on on a sounding UI key does not keep it from being released (max diff %.3g, %u strikes)",
+               x.maxDiff (y), a.p.getTelemetry().strikeCount.load());
+    }
+
     // A writer thread against the audio thread: every accepted note is played, every key released, no allocation.
     {
         Host h;

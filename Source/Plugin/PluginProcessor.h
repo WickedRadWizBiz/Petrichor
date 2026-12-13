@@ -31,8 +31,10 @@ public:
 
     /** Reader side (the audio thread, or prepareToPlay while no block runs): calls fn (key, velocity) for each queued
         note in order (velocity 0: note-off), skipping stale note-ons. A key whose note-on was skipped (or discarded)
-        has its next note-off skipped too: the keyboard's note never reached the engine, so its note-off must not
-        release a host note on the same key. No lock, no allocation. */
+        has its next note-off skipped too, unless an earlier note-on of the keyboard on that key did reach the engine
+        and is still unreleased (two pointers on one key): the keyboard's note never reached the engine, so its
+        note-off must not release a host note on the same key; but a note it did play must still be released. No
+        lock, no allocation. */
     template <typename Function>
     void read (Function&& fn) noexcept
     {
@@ -53,13 +55,15 @@ public:
                     if (! dropped.test (k))
                         fn (n.key, 0);
                     dropped.reset (k);
+                    delivered.reset (k);
                 }
                 else if (now - n.timeMs <= kStaleMilliseconds)
                 {
                     dropped.reset (k);
+                    delivered.set (k);
                     fn (n.key, n.velocity);
                 }
-                else
+                else if (! delivered.test (k))
                 {
                     dropped.set (k);
                 }
@@ -71,9 +75,12 @@ public:
     }
 
     /** Reader side: drops everything queued (prepareToPlay; the engine is cleared there anyway). A note-on dropped here
-        has its later note-off skipped, as a stale one's. */
+        has its later note-off skipped, as a stale one's; so has a note that already reached the engine (prepareToPlay
+        clears the engine, so its note-off must not release a later host note on the key). */
     void discardPending() noexcept
     {
+        dropped |= delivered;
+        delivered.reset();
         const int ready = fifo.getNumReady();
         if (ready <= 0)
             return;
@@ -108,6 +115,7 @@ private:
     std::array<Note, (size_t) kCapacity> notes {};
     std::bitset<128> held;             // writer side, under writerLock
     std::bitset<128> dropped;          // reader side only: the key's last note-on was dropped (its note-off is skipped)
+    std::bitset<128> delivered;        // reader side only: a note-on of the key reached the engine, not yet released
     juce::CriticalSection writerLock;  // never taken by the audio thread
 };
 
