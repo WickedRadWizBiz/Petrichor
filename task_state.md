@@ -603,7 +603,13 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 
 - Re-check on 0387013 (scratchpad/b16/recheck.log): engine 0 warnings; suite 7664 / 0; 180 singles identical to f246fbf; cpu 39 / 0; check_h2 items 0-6 PASS (0 warnings; pluginval 10 SUCCESS). H1e verified. Web test build 15 (H1e) published, Version 7, same link (page errors none). Follow-up second opinion (the same Opus 5.5 high reviewer: its 9 findings on 0387013, H1e's new code, the V40 gate decision) running.
 
+- Follow-up second opinion on 0387013 (Opus 5.5 high, same reviewer): pass. B1, B2 resolved (126 probe scenes bit-identical), M1 partly resolved and the rest documented, minors 2-5 resolved, 1 and 6 documented; the V40 block-256 gate judged honest. Open minors, fixed by the director in-session (small; self-check, no separate critic: the scripted checks and a mutation are the evidence), a3ab61f:
+  N1: two pointers on one UI key, the second note-on going stale (host stalled), then the keyboard's one note-off: the stale on marked the key dropped, so the note-off was swallowed and the first note stuck. UiNoteQueue now keeps a reader-side `delivered` bitset: a stale note-on drops the key only when no note-on of it reached the engine; discardPending() (prepareToPlay) turns delivered keys into dropped ones. New PluginTests midi case (two processors: stale second on + off == plain on + off, 1 strike). Mutation: the test on 0387013's code FAILS (max diff 0.135, the note stuck), passes with the fix.
+  D1: AGENTS.md set-up bullet names the 16-steals-at-V40 exception (blocks of 256 only). D2: README CPU text gives the 1165 / 8-within figures at the default crack (0.3) and adds crack 1 (director's peak3 probe: 16 steals up to 1565 units, 8 up to 830, 4 within).
+  Checks on a3ab61f: check_h2 items 0-6 PASS (0 warnings; MIDI 129 / 0; pluginval 10 SUCCESS), engine 0 warnings, suite 7664 / 0, check_docs ALL PASS. Engine unchanged, so no renders, calibration or web build change (the web build has no UI note queue).
+
 ## Next action
+- All engineering items closed (B13, H1, H2, B14, B16, H1d, H1e, the second opinion and its follow-up). Open: B15 acceptance, the user's listening test at https://claude.ai/artifact/583cmCi8UqrwtW89qwsEV7; the manual checklist (docs/manual-checklist.md) for what the container cannot run.
 - B15 final stimuli (director, self-check: running the existing pipeline): build_abtest.py --inline (full, 8.78 MB,
   46 trials) and --lite with today's engine (build-engine at f4f4835; native, which nulls the Wasm engine at
   -110 to -130 dB, so render_note.mjs was not needed) and build-baseline as the detect control; check_abtest 27/27 on
