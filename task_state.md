@@ -595,6 +595,8 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 
 - H1e round 3 (fb7e573): exact lookup tables in PianoModel built at the first prepare() (strings' amplitudes 1.65 MB, strike modes at layer centres 0.67 MB, crossfade per anchor x integer velocity 0.95 MB; 3.3 MB), hammer pulse and z^-1 once per strike: V80 strike 100 -> 76-80 us, staging 37 -> 24 us; bit-identical (180 notes, calibrate, host 5683 / 0, suite 7664 / 0). cpu block 32, 5 runs: V100 2.24-2.30, V80 2.63-2.69, V40 2.96 / 3.10 / 3.00 / 3.06 / 2.99 (2 runs with 1 failure). Floor: V40's two contacts, 70-76 us each. Round cap reached (large: 3). Director decision pending the critic: the V40 scene is new in H1e (main never had it; main's V40 is x4.44): gate it at block 256 (< 3) and print block 32 as information + a README known limit, rather than ship a flaky gate.
 
+- H1e round 3 cost (director probe, core 3): first prepare() 33 -> 104 ms once per process (the tables are built in PianoModel::instance()'s function-local static: thread-safe init, shared by every engine), later prepares 15-18 -> 17-21 ms; RSS +6 MB for two engines. Acceptable for plug-in load.
+
 ## Next action
 - B15 final stimuli (director, self-check: running the existing pipeline): build_abtest.py --inline (full, 8.78 MB,
   46 trials) and --lite with today's engine (build-engine at f4f4835; native, which nulls the Wasm engine at
