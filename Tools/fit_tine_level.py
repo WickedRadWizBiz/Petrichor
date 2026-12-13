@@ -133,7 +133,7 @@ class Table:
             f.write("\n".join(lines) + "\n")
 
 
-HALF_FIT = 12.0   # keys: the table's smoothing window (twice Piano I's +-6), so that the law is smooth in the ear's sense
+HALF_FIT = 9.0   # keys: the table's smoothing window (Piano I's is +-6): smoother, so that the law is smooth in the ear's sense
 
 
 def piecewise_basis(keys, anchors):
@@ -221,29 +221,38 @@ def main():
         res = L.zwicker_many(powers, gain)
         return {p: L.n5_phon(N) - t for p, N, t in zip(pts, res, targets)}
 
+    tgt = {p: float(t) for p, t in zip(pts, targets)}
+
     def smoothed(resid, half=6.0):
-        out = {80: dict(zip(keys80, L.smooth_keys(keys80, [resid[(k, 80)] for k in keys80], half)))}
+        """smooth (II's N5) - target, as gates L1 / L2 compute it (the target is already Piano I's smoothed curve)."""
+        def one(ks, v):
+            return dict(zip(ks, np.asarray(L.smooth_keys(ks, [resid[(k, v)] + tgt[(k, v)] for k in ks], half)) - [tgt[(k, v)] for k in ks]))
+        out = {80: one(keys80, 80)}
         for v in FIT_VELS:
-            out[v] = dict(zip(fitkeys, L.smooth_keys(fitkeys, [resid[(k, v)] for k in fitkeys], half)))
+            out[v] = one(fitkeys, v)
         return out
 
     # The table is a law in dB and the loudness is in phon (not one for one): refine on the smoothed residual
     # (no new renders: the solve works on the third-octave powers) until it is within 0.1 phon everywhere.
-    prev = None
+    best = None
     for it in range(6):
         resid = residuals()
         sm = smoothed(resid)               # what gate L1 / L2 measure (+-6 keys)
         worst_sm = max(abs(x) for d in sm.values() for x in d.values())
         print(f"refine {it}: largest |smoothed residual| {worst_sm:.3f} phon")
-        if worst_sm <= 0.1 or (prev is not None and prev - worst_sm < 0.01):
+        if best is None or worst_sm < best[0]:
+            best = (worst_sm, list(new.level80), [row[:] for row in new.delta])
+        if worst_sm <= 0.1 or (it >= 2 and worst_sm > best[0]):
             break
-        prev = worst_sm
         corr = smoothed(resid, HALF_FIT)   # the correction itself is as smooth as the table
         for i, k in enumerate(keys80):
             new.level80[i] -= corr[80][k]
         for vi, v in enumerate(VEL_ANCHORS):
             if v != 80:
                 set_delta(vi, [-corr[v][k] + corr[80][k] for k in fitkeys])
+    if best[1] != new.level80 or best[2] != new.delta:
+        new.level80, new.delta = best[1], best[2]   # the best state seen (the loop can overshoot)
+        print(f"refine: kept the best state, largest |smoothed residual| {best[0]:.3f} phon")
 
     # Peak cap: II's V127 per-channel peak at width 0.7 <= Piano I's loudest V127 single note
     cap = ref["peak127_w07_max"]
