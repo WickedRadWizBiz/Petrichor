@@ -181,4 +181,51 @@ inline float velocityToDistance (float midiVelocity, float maxDistanceM) noexcep
     return maxDistanceM * clampf ((127.0f - midiVelocity) / 126.0f, 0.0f, 1.0f);
 }
 
+//==============================================================================
+// Storm follows the playing (storm_follow): an open-loop playing-activity measure A (0..1) from the note-ons
+// alone (velocity and rate, never the audio) raises the mean wind and the rain rate. Per control tick (dt s):
+//   rho <- rho e^(-dt/kFollowRateSeconds) + sum w(V) / kFollowRateSeconds   (velocity-weighted notes/s)
+//   A   -> 1 - e^(-rho/kFollowRateRef), a one-pole rising with kFollowRiseSeconds, falling with kFollowFallSeconds
+//   U'  = min (U (1 + phi gW A), max (U, kFollowMaxWindMs)),  R' = min (R (1 + phi gR A), max (R, kFollowMaxRainMMh))
+
+constexpr float kFollowRateSeconds = 1.0f;    // s, the note-rate counter's leak time constant
+constexpr float kFollowRateRef     = 2.3f;    // weighted notes/s for A = 1 - 1/e (4 notes/s at V80 -> A 0.5)
+constexpr float kFollowRiseSeconds = 0.5f;    // s, A's rise toward its target
+constexpr float kFollowFallSeconds = 3.0f;    // s, A's fall (the storm calms over several seconds)
+constexpr float kFollowWindGain    = 1.0f;    // full follow and full activity double the mean wind
+constexpr float kFollowRainGain    = 9.0f;    // ... and multiply the rain rate by 10
+constexpr float kFollowMaxWindMs   = 30.0f;   // m/s, the wind parameter's maximum
+constexpr float kFollowMaxRainMMh  = 150.0f;  // mm/h, the rain-rate parameter's maximum
+
+/** One note-on's weight w = v^2 (v = velocity / 127, 0..1): the hammer's kinetic energy; a soft note counts little. */
+inline float playingWeight (float velocity01) noexcept
+{
+    const float v = clampf (velocity01, 0.0f, 1.0f);
+    return v * v;
+}
+
+/** Target activity 1 - e^(-rate / kFollowRateRef) (0..1) for a velocity-weighted note rate (weighted notes/s). */
+inline float playingActivityTarget (float rate) noexcept
+{
+    return 1.0f - std::exp (-std::max (rate, 0.0f) / kFollowRateRef);
+}
+
+/** Mean wind (m/s) raised by the playing: min (U (1 + follow gW A), max (U, 30 m/s)); exactly U when follow A = 0. */
+inline float stormFollowWind (float meanMs, float follow, float activity) noexcept
+{
+    const float raise = follow * kFollowWindGain * activity;
+    if (! (raise > 0.0f))
+        return meanMs;
+    return std::min (meanMs * (1.0f + raise), std::max (meanMs, kFollowMaxWindMs));
+}
+
+/** Rain rate (mm/h) raised by the playing: min (R (1 + follow gR A), max (R, 150 mm/h)); exactly R when follow A = 0. */
+inline float stormFollowRain (float rateMMh, float follow, float activity) noexcept
+{
+    const float raise = follow * kFollowRainGain * activity;
+    if (! (raise > 0.0f))
+        return rateMMh;
+    return std::min (rateMMh * (1.0f + raise), std::max (rateMMh, kFollowMaxRainMMh));
+}
+
 } // namespace petrichor::atmos

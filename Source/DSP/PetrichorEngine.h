@@ -46,6 +46,9 @@ struct EngineParams
     float rainBlend      = 0.5f;    // 0 = overlay layer, 1 = fused into the piano sound
     float rainFollow     = 0.6f;    // overlay: how much the rain follows the piano's dynamics
 
+    // Storm
+    float stormFollow    = 0.5f;    // 0..1, how much the wind and rain follow the playing (note-on velocity and rate)
+
     // Global
     float tuningA4Hz     = 440.0f;
     float character      = 0.0f;    // I (acoustic grand) .. II (Rhodes-style tine piano)
@@ -98,6 +101,9 @@ public:
     /** The largest set-up work of a control tick (with the events before it) since resetSetupPeak(). */
     int getSetupPeak() const noexcept { return setupPeak; }
     void resetSetupPeak() noexcept { setupPeak = 0; }
+    /** The playing activity A (0..1) that raises the wind and the rain (storm_follow; atmos::stormFollowWind/Rain):
+        from the note-ons alone, updated once per control tick; 0 after prepare(), kept by reset() and CC120. */
+    float getPlayingActivity() const noexcept { return activity; }
 
     void prepare (double sampleRate, int maxBlockSize);
     void reset();
@@ -183,11 +189,15 @@ private:
     {
         float stereoWidth = 0.7f, tuningA4Hz = 440.0f, resonance = 0.5f, character = 0.0f;
         float rainLevel = 0.35f, rainBlend = 0.5f, windBlend = 0.7f, windTimbre = 0.4f, turbulence = 0.35f, pianoLevelDb = 0.0f, masterDb = -2.0f;
+        float stormFollow = 0.5f;
     };
     static SmoothedParams smoothedFrom (const EngineParams& p) noexcept;
     void advanceSmoothing (float dt) noexcept;
 
     void controlTick (float dt) noexcept;
+    /** The storm follows the playing: the note-on deposits since the last tick feed the leaky note-rate counter and
+        the activity glides toward its target (atmos::playingActivityTarget). Once per control tick. */
+    void updateActivity (float dt) noexcept;
     void landDrops() noexcept;
     /** The key is up and the pedal too: the damper lands (once per strike) and Piano I's release noise plays. */
     void releaseVoice (VoiceSlot& slot) noexcept;
@@ -239,6 +249,9 @@ private:
     double followEnergy = 0.0, followSlopeEnergy = 0.0;
     int followSamples = 0;
     float followPrevious = 0.0f;
+    // The storm follows the playing: the note-on weights since the last tick (/ s), the velocity-weighted note rate
+    // (weighted notes/s) and the activity A (0..1). Open-loop (note-ons only); zeroed by prepare() alone.
+    float activityPending = 0.0f, noteRate = 0.0f, activity = 0.0f;
     Rng dropRng { 0xD20Bu };
     int numDropEvents = 0;
 

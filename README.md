@@ -14,12 +14,12 @@ It builds as a VST3, AU and Standalone instrument (JUCE 8) with an offline React
 
 ### Overlay and Fuse
 
-Wind and Rain each have an **Overlay ↔ Fuse** slider. The blend is equal-power: overlay gain $\cos(b\pi/2)$, fuse amount $\sin(b\pi/2)$.
+Wind and Rain each have an **Overlay ↔ Fuse** slider. The blend is equal-power: overlay gain $\cos(b\pi/2)$, fuse amount $\sin(b\pi/2)$. On both sides the storm follows the playing (**Storm Follow**, see [Storm follows the playing](#storm-follows-the-playing)).
 
 | | Overlay (left) | Fuse (right) |
 |---|---|---|
-| **Wind** | The wind is its own sound beside the piano: a roar that follows dynamic pressure ($\propto U^2$) and three wires whistling at $f = St\,U/D$ (`wind_air`). The notes are untouched. | The wind lives inside the notes: each note's pitch follows the local wind like an Aeolian tone ($f \propto U$), gusts tilt its brightness and sweep a resonance through its partials (`wind_pitch`, `wind_timbre`), at the note's own level. |
-| **Rain** | A texturiser-style layer beside the piano: Marshall-Palmer grains driven by the wind's gusts *and* by the piano: louder playing brings denser, louder drops whose tone leans toward the piano's (`rain_follow`). | A shimmer inside the piano sound: every drop kicks the pitch of the ringing partials in its impact band by a fraction of a cent to a few cents, relaxing in 40 ms; on puddles the kicks go sharp, like a bubble's rising chirp. Nothing is added: no hiss, no level. Silent when nothing is sounding. |
+| **Wind** | The wind is its own sound beside the piano: a roar that follows dynamic pressure ($\propto U^2$) and three wires whistling at $f = St\,U/D$ (`wind_air`). The notes are untouched. Harder, faster playing raises the mean wind (`storm_follow`). | The wind lives inside the notes: each note's pitch follows the local wind like an Aeolian tone ($f \propto U$), gusts tilt its brightness and sweep a resonance through its partials (`wind_pitch`, `wind_timbre`), at the note's own level; the wind the playing raises (`storm_follow`) bends and tilts them further. |
+| **Rain** | A texturiser-style layer beside the piano: Marshall-Palmer grains driven by the wind's gusts *and* by the piano: louder playing brings denser, louder drops whose tone leans toward the piano's (`rain_follow`); harder, faster playing also raises the rain rate itself (`storm_follow`). | A shimmer inside the piano sound: every drop kicks the pitch of the ringing partials in its impact band by a fraction of a cent to a few cents, relaxing in 40 ms; on puddles the kicks go sharp, like a bubble's rising chirp. Nothing is added: no hiss, no level. Silent when nothing is sounding. The rain the playing raises (`storm_follow`) lands more, smaller kicks. |
 | **Piano I ↔ II** | I: a real grand, resynthesised: the Salamander Yamaha C5's strings, soundboard body and hammer transients as fitted modes, with its release, pedal and string-resonance sounds | II: a Rhodes-style tine piano: harmonic partials with a round fundamental, a bell ping at the attack, pickup "bark" when struck hard, a soft tip and no crack |
 | **Thunder** | (no slider: always fused) | The strike is the lightning: velocity is distance, and the crack and the air absorption happen in the hammer-string contact. Below middle C the rumble then modulates the string (Rumble, Rumble Decay): a pitch sag and a darkening during each swell, no sound of its own. |
 
@@ -36,6 +36,7 @@ Wind and Rain each have an **Overlay ↔ Fuse** slider. The blend is equal-power
              v
  PetrichorEngine::process        control tick every 32 samples
  +-------------------------------------------------------------------------------------------+
+ | note-ons -> activity A (velocity, rate) -> U and R raised (Storm Follow, open-loop)       |
  | StormWind     U(t) = U (1 + I G(t)),  G = Kolmogorov noise, corner U / (8.41 L)           |
  |   |  WindState { meanSpeed, speed, gust, gustFactor, intensity }                          |
  |   +--> RainTexture.beginBlock   R(t) -> Lambda -> flux -> Poisson drop events             |
@@ -284,6 +285,34 @@ This is the **overlay** wind, in `WindAir.h`. Its level is `wind_air` × $\cos(b
 
 - **Wires:** three wires whistle at 800, 500 and 308 Hz at 10 m/s, and their pitch glides with the gusts. Each whistle is noise through a band-pass with Q = 28, normalised to unit variance. Vortex shedding only locks into a clean tone above a few m/s, so the whistles fade in linearly between 3 and 10 m/s.
 - **Roar:** decorrelated low-passed noise at $90 + 22U$ Hz (left) and $95 + 23U$ Hz (right). Its gain follows the dynamic pressure, $\propto \min(U/20, 1.6)^2$.
+
+### Storm follows the playing
+
+Harder and faster playing raises the storm: the mean wind and the rain rate rise with a playing-activity measure $A \in [0, 1]$, on the Overlay and the Fuse side alike (`storm_follow`, $\varphi_s$). $A$ is open-loop: it counts note-ons (velocity and rate), never the sound, so a held chord does not keep the storm up. Per control tick ($dt$ = 32 / $f_s$):
+
+$$
+w = (V/127)^2, \qquad \rho \leftarrow \rho\, e^{-dt/1\,\mathrm s} + \sum_\text{note-ons} \frac{w}{1\ \mathrm s}, \qquad A \to 1 - e^{-\rho/2.3}
+$$
+
+$\rho$ is the velocity-weighted note rate (weighted notes per second); $A$ follows its target with a one-pole that rises with 0.5 s and falls with 3 s (weather, not a wobble), and $\rho$ and $A$ land exactly on 0 below $10^{-7}$. Then
+
+$$
+\bar U' = \min\big(\bar U(1 + \varphi_s A),\ \max(\bar U, 30\ \mathrm{m/s})\big), \qquad R_0' = \min\big(R_0(1 + 9\varphi_s A),\ \max(R_0, 150\ \mathrm{mm/h})\big)
+$$
+
+replace `wind_speed` and `rain_rate` where the engine reads them, so everything downstream follows: the roar and the wires, the gust tempo ($\propto \bar U$), the fused pitch depth and timbre, the rain's grain rate, bed, drop sizes and impact speed, and the fused kicks (more, smaller kicks: the shimmer's RMS grows only with $\sqrt{\min(\rho_d, 2)}$). The wind's own 0.35 s glide and the rain's 0.25 s glide smooth the rest. Products, not sums: a knob at 0 stays 0, and the raised values never pass what a user can set (30 m/s, 150 mm/h). At 0, or with no note played since `prepare()`, the engine is bit-identical to one without the law; CC120, CC123 and `reset()` keep $A$ (the weather is not a note), `prepare()` zeroes it.
+
+Under $n$ notes/s at velocity $V$, $A \to 1 - e^{-n w/2.3}$. From wind 8 m/s and rain 8 mm/h:
+
+| Playing | $A$ | follow 0.5: $\bar U'$ / $R_0'$ | follow 1: $\bar U'$ / $R_0'$ |
+|---|---|---|---|
+| one note at V40 (peak, 0.7 s) | 0.021 | 8.1 m/s / 8.8 mm/h | 8.2 / 9.5 |
+| 4 notes/s at V80, after 1 s / 2 s / 6 s | 0.26 / 0.41 / 0.51 | 9.0 / 17.2, 9.6 / 22.6, 10.0 / 26.3 | 10.1 / 26.5, 11.3 / 37.2, 12.1 / 44.7 |
+| the same, 4 s / 9 s after the last note | 0.20 / 0.04 | 8.8 / 15.2, 8.2 / 9.4 | 9.6 / 22.4, 8.3 / 10.8 |
+| 12 notes/s at V110, after 1 s / 2 s / 4 s | 0.71 / 0.92 / 0.98 | 10.8 / 33.4, 11.7 / 41.2, 11.9 / 43.1 | 13.6 / 58.8, 15.4 / 74.4, 15.8 / 78.3 |
+| the same, 4 s / 8 s after the last note | 0.51 / 0.14 | 10.1 / 26.4, 8.6 / 13.2 | 12.1 / 44.9, 9.2 / 18.3 |
+
+At full follow and fortissimo the wind doubles (the roar, $\propto U^2$, rises 12 dB, and 16 m/s is where the fused pitch depth's $\min(\bar U/8, 2)$ saturates) and the rain reaches about 80 mm/h, violent rain. **Code:** `atmos::playingWeight()`, `playingActivityTarget()`, `stormFollowWind()`, `stormFollowRain()` and the constants `kFollow*` in `Atmosphere.h`; the deposit in `PetrichorEngine::noteOn()` (per note-on event, never per strike: a stolen voice's queued note and a re-strike count once), `PetrichorEngine::updateActivity()` once per tick in `controlTick()`; `PetrichorEngine::getPlayingActivity()` for the tests.
 
 ### Thunder
 
@@ -534,7 +563,7 @@ When a key's damper lands, the Salamander's sampler plays a second set of record
   - Bit-identical speed-ups: the release tables decoded once, every pool pole precomputed per sample rate, the crack's deposit in explicit vectors (AVX where the CPU has it, without FMA), the body contacts' log amplitudes in one pass.
 
   The engine counts its set-up work per control tick in units of about 1 µs on the reference machine (`getSetupPeak()`). `PetrichorTests` holds the busiest tick of each scene below within `kSetupBudget` (800, twice a plain 64-voice tick there), and `PetrichorTests cpu` checks the wall clock (pin it to an idle core, `taskset -c 3`): 64 sustained voices, then the pedal lifting, 16 notes stealing 16 voices (at V100, V80 and V40), or CC123 in one host block, at 44.1 kHz in blocks of 256 and 32, best of 5 per block: the slowest block within 3 × the scene's median. Here, at blocks of 32, the steals at V100 and V80 run at ×2.2–2.3 and ×2.6–2.7 (before H1e ×4.2 at V80), and V40 sits at the limit, ×2.96–3.10 (×4.4 before), so its wall clock is gated at blocks of 256 only (its set-up work at both). That is the floor of this design here: a V40 stand-in still costs about 75–80 µs to strike, 25 µs to stage and 70–76 µs for each of its two contacts (1024 bank poles, each an `exp` and a `sincos` per channel plus the re-contact's one-pole, all fixed by the exact values), and sixteen of them fill the 4 ms fade's six ticks evenly at 700–800 µs each over a median near 380 µs. A strike reads its velocity-independent values from tables that `PianoModel` builds once per process at the first `prepare()` (3.3 MB: the strings' amplitudes per layer, the strike modes' at each layer centre, the crossfade per anchor and integer velocity), each the exact value it computed before. A longer steal fade or a cheaper contact would be needed for margin at V40. It also prints, for information, steals past the design: 16 at V25 (with the default crack, 16 stealing notes at 29 velocities between V15 and V47 strike more re-contacts and peak at 1165 units; 8 notes stay within 590), 16 and 32 at V20 with crack 1 (6 contacts each), 32 at V100 (more than the 24 stand-ins).
-- **Parameter glides:** the parameters that act continuously glide once per control tick toward the host's value with a 20 ms time constant (`PetrichorEngine::SmoothedParams`, `kSmoothSeconds`): `stereo_width`, `tuning` (the sympathetic combs' delays), `resonance`, `piano_character` (the combs' share), `rain_level`, `rain_blend`, `wind_blend`, `wind_timbre`, `turbulence`, `piano_level` and `master`. The two gains then follow their own one-pole (0.05 per tick at 48 kHz, about 13 ms at every rate), ramped linearly across each tick's samples. Wind speed (0.35 s), rain rate (0.25 s) and the air level (one tick) glide in their own models; the strike-time controls (hammer, sustain, unison, crack, absorption, distance, rumble) act at the next strike and the pedal sound at its event, from the host's value. Until the first sample after `prepare()` the glides sit on the host's values, so a setting made before playing renders as if it had never moved. `PetrichorTests host` jumps each of the 27 parameters from its minimum to its maximum and back, under a held chord with the pedal and weather and with the weather alone, at host blocks of 512 and 1: no jump clicks (each 1 ms frame of the first difference within 6 dB of the constant renders' envelope over ±8 ms and the weather's own level, no sample step over twice the largest of theirs within ±8 ms of it, at least the weather's own), at 1.0, 1.024, 1.2105, 1.504 and 1.7 s. A negative control runs with it at 13 times from 1.0 s to 1.9 s: the hard splice of the two constant renders at the jump, the click an unsmoothed jump would make, is flagged wherever its step is a real discontinuity (over 4× the renders' largest step within ±8 ms; 221 of the 228 splices with a real step flagged, the other 7 no larger than the weather's own largest step).
+- **Parameter glides:** the parameters that act continuously glide once per control tick toward the host's value with a 20 ms time constant (`PetrichorEngine::SmoothedParams`, `kSmoothSeconds`): `stereo_width`, `tuning` (the sympathetic combs' delays), `resonance`, `piano_character` (the combs' share), `rain_level`, `rain_blend`, `wind_blend`, `wind_timbre`, `turbulence`, `storm_follow`, `piano_level` and `master`. The two gains then follow their own one-pole (0.05 per tick at 48 kHz, about 13 ms at every rate), ramped linearly across each tick's samples. Wind speed (0.35 s), rain rate (0.25 s) and the air level (one tick) glide in their own models; the strike-time controls (hammer, sustain, unison, crack, absorption, distance, rumble) act at the next strike and the pedal sound at its event, from the host's value. Until the first sample after `prepare()` the glides sit on the host's values, so a setting made before playing renders as if it had never moved. `PetrichorTests host` jumps each of the 28 parameters from its minimum to its maximum and back, under a held chord with the pedal and weather and with the weather alone, at host blocks of 512 and 1: no jump clicks (each 1 ms frame of the first difference within 6 dB of the constant renders' envelope over ±8 ms and the weather's own level, no sample step over twice the largest of theirs within ±8 ms of it, at least the weather's own), at 1.0, 1.024, 1.2105, 1.504 and 1.7 s. A negative control runs with it at 13 times from 1.0 s to 1.9 s: the hard splice of the two constant renders at the jump, the click an unsmoothed jump would make, is flagged wherever its step is a real discontinuity (over 4× the renders' largest step within ±8 ms; 221 of the 228 splices with a real step flagged, the other 7 no larger than the weather's own largest step).
 
 ### Spec vs. implementation at a glance
 
@@ -578,7 +607,7 @@ All MIDI channels are treated alike. MIDI is handled in `PluginProcessor::handle
 
 ## Parameters
 
-All 27 parameters are defined in `Source/Plugin/Parameters.h`, which is the single source of truth. Each one is an automatable `AudioParameterFloat` with `ParameterID{id, 1}`, mapped by member pointer onto `EngineParams` in physical units. Where the "Skew centre" column has a value, that value sits at the knob's midpoint (`setSkewForCentre`). Unitless 0 to 1 controls are displayed as percentages.
+All 28 parameters are defined in `Source/Plugin/Parameters.h`, which is the single source of truth. Each one is an automatable `AudioParameterFloat` with `ParameterID{id, 1}`, mapped by member pointer onto `EngineParams` in physical units. Where the "Skew centre" column has a value, that value sits at the knob's midpoint (`setSkewForCentre`). Unitless 0 to 1 controls are displayed as percentages.
 
 | id | Name | Range | Default | Skew centre | What it does physically |
 |----|------|-------|---------|-------------|-------------------------|
@@ -609,6 +638,7 @@ All 27 parameters are defined in `Source/Plugin/Parameters.h`, which is the sing
 | `rain_blend` | Rain Overlay/Fuse | 0 – 1 | 0.5 | | Equal-power blend: overlay (rain layer beside the piano) ↔ fuse (rain inside the notes). |
 | `rain_follow` | Piano Follow | 0 – 1 | 0.6 | | Overlay: how much the rain layer follows the piano's envelope and spectral centre. |
 | `master` | Master | −24 – +6 dB | −2.0 | | Output gain ahead of the soft-knee limiter. |
+| `storm_follow` | Storm Follow | 0 – 1 | 0.5 | | Wind and rain rise with the playing (note-on velocity and rate): mean wind × (1 + φA) ≤ 30 m/s, rain rate × (1 + 9φA) ≤ 150 mm/h; A builds over 1–2 s, calms over several. 0 = off. States saved before v2 load 0. Shown in the Rain panel; appended last so the earlier parameters keep their index. |
 
 ---
 
@@ -656,7 +686,7 @@ cmake --build build-engine --parallel
 ctest --test-dir build-engine --output-on-failure   # or: ./build-engine/PetrichorTests
 
 mkdir -p renders
-./build-engine/PetrichorRender renders               # writes 7 demo WAVs (24-bit, 48 kHz, stereo)
+./build-engine/PetrichorRender renders               # writes 8 demo WAVs (24-bit, 48 kHz, stereo)
 ./build-engine/PetrichorRender --calibrate           # per-key loudness table
 python3 Tools/hybrid/compare_release.py              # Piano I's release noise, pedal and whole release (R1-R3) vs the recordings
 python3 Tools/check_docs.py                          # the docs: no stale terms, params.js = Parameters.h, the credit, the parameter table
@@ -665,7 +695,7 @@ python3 Tools/hybrid/check_crossfade_late.py --renderer build-engine/PetrichorRe
 python3 Tools/hybrid/scan_band_regression.py <Samples> --baseline OLD/PetrichorRender --renderer build-engine/PetrichorRender   # no band worse vs the recordings
 ```
 
-`PetrichorRender <dir>` writes into an existing directory (the default is `.`). Renders are deterministic, so a before/after comparison of the files is a valid regression check.
+`PetrichorRender <dir>` writes into an existing directory (the default is `.`). Renders are deterministic, so a before/after comparison of the files is a valid regression check. Demos 01–07 play at the factory `storm_follow` 0.5 and 08 at 1; `PETRICHOR_STORM_FOLLOW=<0..1>` sets it in every demo, and `PETRICHOR_STORM_FOLLOW=0` renders them as before the storm followed the playing.
 
 | File | What you hear |
 |------|---------------|
@@ -676,6 +706,7 @@ python3 Tools/hybrid/scan_band_regression.py <Samples> --baseline OLD/PetrichorR
 | `05_dry_piano.wav` | The bare instrument: A0 to A7 at V = 90, then a C chord at V = 20 to 120 |
 | `06_piano_I_to_II.wav` | The same phrase three times: the resynthesised grand (I), halfway, and the Rhodes-style tine (II), with a hard hit (bark) and a soft one (near-sine) |
 | `07_thunder_strike.wav` | A0, E1 and an A1 chord three times: with the crack (and its re-contacts) off, at the default and at full |
+| `08_storm_follows_playing.wav` | Storm Follow at 1 from wind 8 m/s and rain 8 mm/h: a calm phrase (2 notes/s, V50) leaves the weather near its settings, a D-minor run accelerating to 12 notes/s at V110 raises it to about 16 m/s and 78 mm/h, and in the silence after it the storm calms over several seconds |
 
 `--calibrate [c] [step]` strikes every `step`-th key (default 3, the sampled keys; 1 for all) at piano character c (default 0) from A0 to C8 at V = 80, with all weather off. It prints the RMS level of the first 0.5 s, after a 100 Hz high-pass, and the mean over the keys it struck. Use it after any change that affects level: keep Piano I's mean over all 88 keys (`--calibrate 0 1`) at −32 ± 0.5 dB and run `Tools/hybrid/check_calibration.py` (Piano I's key balance is the recordings', not flat); Piano II's curve is trimmed by ear.
 
@@ -695,13 +726,14 @@ The test suite (`Tests/EngineTests.cpp`, with the host tests in `Tests/HostTests
 - gust-coupled rain density and brightness,
 - thunder in the hammer-string contact (one contact when close, a longer rolling contact when distant; the crack heard only through the string's own modes),
 - wind overlay leaving pitch alone and wind fuse bending it, growing in over the strike; the fused wind timbre moving the spectral centroid at a held level,
+- the storm following the playing: the activity against a float64 simulation of its law (four cases, within 0.005), harder and faster playing raising it more, a V0 note-on depositing nothing, the calm after the playing, only `prepare()` resetting it, the reported wind and rain equal to the law's and capped at 30 m/s and 150 mm/h, the fused drops and wind following it, follow 1 bit-identical to 0 with the weather off, and K1 with dense playing (10 notes/s V100, then a held C4: within 1 dB at the defaults and 2 dB at the extremes),
 - overlay rain following the piano; fused rain silent without notes, kicking the partials in a drop's band without adding energy, adding no hiss, holding the notes' level and staying finite at its extremes,
 - piano I ↔ II: II rounder than I, harmonic, barking harder when struck harder; sympathetic strings ringing with the pedal,
 - Piano I's release: the dampers (a damped key falls ≥ 20 dB within its fitted time, an undamped one loses < 1 dB in the 100 ms after its release), the release noise at the SFZ's level through the body, an exact sum of its atoms and modes up to its recording's end (keys 60 and 96 against a double-precision synthesis, < −55 dB), still played when the key's voice has gone idle (key 105 after 3 s), and the pedal's sound,
 - Piano I's release string resonance: the 69 harm tables, each release of keys 21–88 playing its zone's harmL or harmS and harmV3 (none above), the two tables at the SFZ's level (a null against their own synthesis, < −55 dB), and the damper on the body bank (nothing changes before the release; 0.5 s after it the note is > 35 dB down, and > 3 dB further down than with the bank left ringing),
 - stability with extreme settings at 96 kHz (finite output, peak ≤ 1),
 - 64 sustained voices with all weather running faster than real time (`PetrichorTests` gates `< 10 s` for 10 s of audio, since a wall-clock limit is flaky on a shared machine; `taskset -c 3 PetrichorTests cpu` takes the best of 5 and requires ≤ 7.5 s, i.e. ≥ 1.3× real time; 6.0 s best of 5 here at 48 kHz),
-- the host's view: block sizes and split points that change nothing, parameter jumps that do not click, and no block whose event set-up exceeds the budget (see [Control rate and host blocks](#control-rate-and-host-blocks)).
+- the host's view: block sizes and split points that change nothing, parameter jumps that do not click, the storm's activity bit-identical across host blocks (1 to 4096, at 44.1, 48 and 96 kHz) and after a mid-run `prepare()`, and no block whose event set-up exceeds the budget (see [Control rate and host blocks](#control-rate-and-host-blocks)).
 
 ### In a browser (quick tests)
 
@@ -747,9 +779,9 @@ What this build does:
 
 The engine is always compiled with `-O3` on GCC and Clang, even in Debug, because the modal bank relies on auto-vectorisation.
 
-**Plug-in tests.** `-DPETRICHOR_PLUGIN_TESTS=ON` adds `PetrichorPluginTests` (`Tests/PluginTests.cpp`), which runs the real `PetrichorAudioProcessor` and editor the way a host does and must report `0 failures`. On Linux it needs a display, so run it under Xvfb: `xvfb-run -a build/PetrichorPluginTests_artefacts/Release/PetrichorPluginTests [state|hygiene|midi|automation|lifecycle]`. Its sections: **state** (versioning, the v0 and v1 fixtures `Tests/fixtures/state_v0.bin` and `state_v1.bin`, a newer version, missing ids, NaN, out-of-range, empty, truncated and random data, the 27-parameter round trip), **hygiene** (latency, `reset()`, the measured tail, 0 samples, more samples than prepared, a mono bus, no allocation in `processBlock`), **midi** (MidiBuffers on all 16 channels, V0, CC64/67/120/121/123, same-sample note pairs, 1000 events in one block, host MIDI with pending on-screen notes, the UI note queue's order, reserve, stale notes and a writer thread, the editor releasing held keys), **automation** (each of the 27 parameters jumped min ↔ max by `setValueNotifyingHost` on the message thread while an audio thread renders blocks of 32 and of 4096: once between the two blocks that meet at 1.0 s, judged by the engine tests' click metric and its hard-splice negative control (`Tests/ClickMetric.h`), and once racing `processBlock`, which must equal bit for bit the jump at the start of the block that took the value; no allocation on the audio thread; then every slider relay driven from the page as `frontend/src/juce.js` does, with the host seeing gesture begin, changes and end, and host changes reaching the page) and **lifecycle** (20 cycles of opening the editor in a window, sizing it 1120 × 740, 900 × 600, 2000 × 1400 and beyond the limits, and closing it: RSS growth, WebKit processes left over). The allocation counter counts `new` in all its forms and, on glibc, `malloc`, `calloc`, `realloc` and the aligned allocators, on the armed thread only, and checks itself at the start of each section that uses it. `Tools/host/check_h2.sh` builds everything (pinned with `taskset -c 0,1`) and prints one PASS or FAIL line per item: 0 the build and warnings, 1–4 the Release sections, 5 the lifecycle in a Debug build (`build-debug`, JUCE's leak detector, a 2560 × 1600 Xvfb screen), 6 pluginval at strictness 10 (set `PETRICHOR_JUCE_DIR` to a local JUCE checkout, and `PETRICHOR_PLUGINVAL` to a pluginval binary; without it item 6 is SKIP). `Tools/host/run_pluginval.sh [pluginval] [plug-in.vst3]` runs pluginval headless and keeps its log in `out/pluginval/`; nothing is downloaded by the repo.
+**Plug-in tests.** `-DPETRICHOR_PLUGIN_TESTS=ON` adds `PetrichorPluginTests` (`Tests/PluginTests.cpp`), which runs the real `PetrichorAudioProcessor` and editor the way a host does and must report `0 failures`. On Linux it needs a display, so run it under Xvfb: `xvfb-run -a build/PetrichorPluginTests_artefacts/Release/PetrichorPluginTests [state|hygiene|midi|automation|lifecycle]`. Its sections: **state** (versioning, the v0, v1 and v2 fixtures `Tests/fixtures/state_v0.bin`, `state_v1.bin` and `state_v2.bin`, v0 and v1 loading `storm_follow` 0, a newer version, missing ids, NaN, out-of-range, empty, truncated and random data, the 28-parameter round trip), **hygiene** (latency, `reset()`, the measured tail, 0 samples, more samples than prepared, a mono bus, no allocation in `processBlock`), **midi** (MidiBuffers on all 16 channels, V0, CC64/67/120/121/123, same-sample note pairs, 1000 events in one block, host MIDI with pending on-screen notes, the UI note queue's order, reserve, stale notes and a writer thread, the editor releasing held keys), **automation** (each of the 28 parameters jumped min ↔ max by `setValueNotifyingHost` on the message thread while an audio thread renders blocks of 32 and of 4096: once between the two blocks that meet at 1.0 s, judged by the engine tests' click metric and its hard-splice negative control (`Tests/ClickMetric.h`), and once racing `processBlock`, which must equal bit for bit the jump at the start of the block that took the value; no allocation on the audio thread; then every slider relay driven from the page as `frontend/src/juce.js` does, with the host seeing gesture begin, changes and end, and host changes reaching the page) and **lifecycle** (20 cycles of opening the editor in a window, sizing it 1120 × 740, 900 × 600, 2000 × 1400 and beyond the limits, and closing it: RSS growth, WebKit processes left over). The allocation counter counts `new` in all its forms and, on glibc, `malloc`, `calloc`, `realloc` and the aligned allocators, on the armed thread only, and checks itself at the start of each section that uses it. `Tools/host/check_h2.sh` builds everything (pinned with `taskset -c 0,1`) and prints one PASS or FAIL line per item: 0 the build and warnings, 1–4 the Release sections, 5 the lifecycle in a Debug build (`build-debug`, JUCE's leak detector, a 2560 × 1600 Xvfb screen), 6 pluginval at strictness 10 (set `PETRICHOR_JUCE_DIR` to a local JUCE checkout, and `PETRICHOR_PLUGINVAL` to a pluginval binary; without it item 6 is SKIP). `Tools/host/run_pluginval.sh [pluginval] [plug-in.vst3]` runs pluginval headless and keeps its log in `out/pluginval/`; nothing is downloaded by the repo.
 
-**Saved state.** The plug-in's state is the APVTS tree as XML in JUCE's binary wrapper: root `PETRICHOR` with `stateVersion="1"` and `pluginVersion`, and one `PARAM id value` per parameter (27). A state with no `stateVersion` is v0 (builds before versioning: the same ids) and loads as is. A newer version loads the ids this build knows and ignores the rest. Every id is then set explicitly: a missing id, or one whose value is not a finite number (NaN, inf, text), goes to its default, and a number outside its range is clamped. Empty, truncated, random or wrong-root data changes nothing.
+**Saved state.** The plug-in's state is the APVTS tree as XML in JUCE's binary wrapper: root `PETRICHOR` with `stateVersion="2"` and `pluginVersion`, and one `PARAM id value` per parameter (28). Version 2 added `storm_follow`; version 1 added the root's attributes. A state with no `stateVersion` (or one that is not a positive number) is v0 (builds before versioning: the same ids) and loads as is. A newer version loads the ids this build knows and ignores the rest. Every id is then set explicitly: a missing id, or one whose value is not a finite number (NaN, inf, text), goes to its starting value, and a number outside its range is clamped. The starting value is the default, except for a parameter added after the state's version (`params::kLegacyValues` in `Parameters.h`): v0 and v1 states load `storm_follow` as 0, so a song saved before it sounds as it did. Empty, truncated, random or wrong-root data changes nothing.
 
 **Latency and tail.** The plug-in reports a latency of 0 (the engine has no look-ahead). It reports a tail of $\max(66,\ 58\,s) + T_r$ seconds for Sustain $s$ and Rumble Decay $T_r$: measured, A0 at V127 with the pedal down and no weather takes 59.5 s (Sustain 0.3 to 0.5), 64 s (1), 115 s (2) and 170 s (3) to fall below −90 dBFS after its note-off. `reset()` may be called from any thread, so it only raises a flag; the next `processBlock` silences every voice, the body and the combs at once, before it handles MIDI (the weather goes on).
 
@@ -776,10 +808,10 @@ The editor (`Source/Plugin/PluginEditor.*`) is a single `juce::WebBrowserCompone
 
 | Field | Unit | Meaning |
 |-------|------|---------|
-| `windSpeed` | m/s | Instantaneous $U(t)$ |
+| `windSpeed` | m/s | Instantaneous $U(t)$, including Storm Follow |
 | `windGust` | — | $G(t)$, unit-variance turbulence |
 | `gustFactor` | — | $1 + I\,G(t)$, at least 0 |
-| `rainRate` | mm/h | Wind-coupled $R(t)$ |
+| `rainRate` | mm/h | Wind-coupled $R(t)$, including Storm Follow |
 | `lambda` | 1/mm | Marshall-Palmer slope $\Lambda$ |
 | `grainRate` | 1/s | Drop arrival rate |
 | `meanDropMM` | mm | Mean landing diameter ($0.1 + 1.25/\Lambda$) |

@@ -165,8 +165,10 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     /** Version of the saved state. 1: root PETRICHOR with stateVersion and pluginVersion attributes. A state with no
-        stateVersion is v0 (the bare APVTS tree of builds before versioning; same parameter ids). */
-    static constexpr int kStateVersion = 1;
+        stateVersion is v0 (the bare APVTS tree of builds before versioning; same parameter ids). 2: adds
+        `storm_follow`; states before 2 load it as 0 (the storm did not follow the playing then;
+        params::kLegacyValues). */
+    static constexpr int kStateVersion = 2;
 
     /** The tail: how long the piano rings after its last note at the current Sustain, in seconds. */
     static double tailSeconds (double sustain, double rumbleDecaySeconds) noexcept;

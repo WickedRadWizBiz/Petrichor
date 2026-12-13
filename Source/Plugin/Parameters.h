@@ -22,9 +22,9 @@ struct Spec
 };
 
 // Keep in sync with frontend/src/params.js (ids, ranges and defaults).
-inline const std::array<Spec, 27>& all()
+inline const std::array<Spec, 28>& all()
 {
-    static const std::array<Spec, 27> specs { {
+    static const std::array<Spec, 28> specs { {
         // Piano
         { "hammer_hardness", "Hammer Hardness", "",     0.0f,    1.0f,    0.5f,   0.0f,   &EngineParams::hammerHardness },
         { "sustain",         "Sustain",         "x",    0.3f,    3.0f,    1.0f,   1.0f,   &EngineParams::sustain },
@@ -61,9 +61,24 @@ inline const std::array<Spec, 27>& all()
 
         // Master
         { "master",          "Master",          "dB",  -24.0f,   6.0f,   -2.0f, -100.0f,   &EngineParams::masterDb },
+
+        // Storm (appended in state v2, so the earlier parameters keep their index)
+        { "storm_follow",    "Storm Follow",    "",      0.0f,    1.0f,    0.5f,   0.0f,   &EngineParams::stormFollow },
     } };
     return specs;
 }
+
+/** A parameter added after state version 0: a saved state older than `sinceVersion` loads it as `before` (the
+    value that reproduces how that state sounded), not as its default. */
+struct LegacyValue
+{
+    const char* id;
+    int sinceVersion;
+    float before;
+};
+inline constexpr LegacyValue kLegacyValues[] = {
+    { "storm_follow", 2, 0.0f },   // before v2 the storm did not follow the playing
+};
 
 #if ! defined (PETRICHOR_SPECS_ONLY)
 inline juce::NormalisableRange<float> rangeFor (const Spec& s)

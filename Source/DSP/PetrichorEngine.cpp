@@ -57,6 +57,7 @@ void PetrichorEngine::prepare (double newSampleRate, int /*maxBlockSize*/)
     followEnergy = followSlopeEnergy = 0.0;
     followSamples = 0;
     followPrevious = 0.0f;
+    activityPending = noteRate = activity = 0.0f;
 
     samplesUntilControl = 0;
     // The power-on state: no pedal, no fade, no queued drops, the strike and drop counters at their seeds.
@@ -113,6 +114,7 @@ PetrichorEngine::SmoothedParams PetrichorEngine::smoothedFrom (const EngineParam
     s.turbulence   = p.turbulence;
     s.pianoLevelDb = p.pianoLevelDb;
     s.masterDb     = p.masterDb;
+    s.stormFollow  = p.stormFollow;
     return s;
 }
 
@@ -144,6 +146,7 @@ void PetrichorEngine::advanceSmoothing (float dt) noexcept
         glide (live.turbulence,   target.turbulence,   1.0e-6f);
         glide (live.pianoLevelDb, target.pianoLevelDb, 1.0e-5f);
         glide (live.masterDb,     target.masterDb,     1.0e-5f);
+        glide (live.stormFollow,  target.stormFollow,  1.0e-6f);
     }
 
     // The gains' one-pole, once per tick; the tick's samples ramp from its start to its end.
@@ -367,9 +370,11 @@ void PetrichorEngine::noteOn (int midiKey, int midiVelocity) noexcept
         return;
     }
 
+    const float velocity01 = clampf ((float) midiVelocity / 127.0f, 0.0f, 1.0f);
+    // The storm follows the playing: one deposit per note-on event (never per strike), consumed by the next tick.
+    activityPending += atmos::playingWeight (velocity01) / atmos::kFollowRateSeconds;
     if (fadeLeft > 0)
         allSoundOff();   // a new note ends a fade-out at once
-    const float velocity01 = clampf ((float) midiVelocity / 127.0f, 0.0f, 1.0f);
     if (midiKey >= 0 && midiKey < (int) keyRelease.size())
     {
         keyRelease[(size_t) midiKey].held = true;
@@ -565,10 +570,29 @@ void PetrichorEngine::allSoundOff() noexcept
 }
 
 //==============================================================================
+void PetrichorEngine::updateActivity (float dt) noexcept
+{
+    if (! (activityPending > 0.0f) && ! (noteRate > 0.0f) && ! (activity > 0.0f))
+        return;   // at rest (nothing played, or calmed to exactly 0)
+    // rho <- rho e^(-dt/tau_rho) + P; A -> 1 - e^(-rho/rho_0), rising with tau_up, falling with tau_down.
+    noteRate = noteRate * std::exp (-dt / atmos::kFollowRateSeconds) + activityPending;
+    activityPending = 0.0f;
+    const float target = atmos::playingActivityTarget (noteRate);
+    const float tau = target > activity ? atmos::kFollowRiseSeconds : atmos::kFollowFallSeconds;
+    activity += (target - activity) * (1.0f - std::exp (-dt / tau));
+    // No denormal tail: below 1e-7 both land exactly on 0.
+    if (noteRate < 1.0e-7f)
+        noteRate = 0.0f;
+    if (activity < 1.0e-7f)
+        activity = 0.0f;
+}
+
 void PetrichorEngine::controlTick (float dt) noexcept
 {
     advanceSmoothing (dt);
-    wind.setParameters (params.windSpeedMs, live.turbulence, params.gustLengthM);
+    updateActivity (dt);
+    wind.setParameters (atmos::stormFollowWind (params.windSpeedMs, live.stormFollow, activity), live.turbulence,
+                        params.gustLengthM);
     const WindState& ws = wind.tick (dt);
 
     // What the rain hears of the piano: envelope (fast attack, slow release) and spectral centre.
@@ -590,7 +614,7 @@ void PetrichorEngine::controlTick (float dt) noexcept
     }
 
     RainSettings rs;
-    rs.baseRateMMh = params.rainRateMMh;
+    rs.baseRateMMh = atmos::stormFollowRain (params.rainRateMMh, live.stormFollow, activity);
     rs.coupling    = params.rainCoupling;
     rs.level       = live.rainLevel;
     rs.surface     = params.rainSurface;

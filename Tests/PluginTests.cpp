@@ -519,12 +519,25 @@ juce::XmlElement* findParam (juce::XmlElement& xml, const char* id)
 float fixtureNormalised (size_t i) { return std::fmod (0.137f + 0.311f * (float) i, 1.0f); }
 /** The v1 fixture's values (Tests/fixtures/state_v1.bin, saved by stateVersion 1's processor): fmod (0.531 + 0.217 i, 1). */
 float fixtureV1Normalised (size_t i) { return std::fmod (0.531f + 0.217f * (float) i, 1.0f); }
+/** The v2 fixture's values (Tests/fixtures/state_v2.bin, saved by stateVersion 2's processor): fmod (0.613 + 0.191 i, 1). */
+float fixtureV2Normalised (size_t i) { return std::fmod (0.613f + 0.191f * (float) i, 1.0f); }
+
+/** The parameters the v0 and v1 fixtures hold: every id before storm_follow (added in v2, appended last), so an id's
+    index among them is its index in all(). */
+constexpr size_t kLegacyParams = 27;
+size_t legacyIndex (const char* id)
+{
+    for (size_t i = 0; i < kLegacyParams; ++i)
+        if (std::strcmp (all()[i].id, id) == 0)
+            return i;
+    return (size_t) -1;
+}
 
 void runState()
 {
     std::printf ("State\n");
 
-    // 27 parameters at seeded random values (and the extremes) round-trip to 1e-6 (normalised).
+    // 28 parameters at seeded random values (and the extremes) round-trip to 1e-6 (normalised).
     {
         std::mt19937 rng (20261212u);
         std::uniform_real_distribution<float> u (0.0f, 1.0f);
@@ -544,7 +557,9 @@ void runState()
                 worst = std::max (worst, (double) std::abs (getNormalised (a, s.id) - getNormalised (b, s.id)));
         }
         std::printf ("  %zu parameters, 40 patches: worst round-trip error %.2e (normalised)\n", all().size(), worst);
-        CHECK (all().size() == 27, "27 parameters (%zu)", all().size());
+        CHECK (all().size() == 28, "28 parameters (%zu)", all().size());
+        CHECK (std::strcmp (all().back().id, "storm_follow") == 0 && legacyIndex ("master") == 26,
+               "storm_follow is appended last: the 27 earlier ids keep their index");
         CHECK (worst <= 1.0e-6, "round-trip error %.2e", worst);
     }
 
@@ -557,15 +572,16 @@ void runState()
         CHECK (xml != nullptr && xml->hasTagName ("PETRICHOR"), "root PETRICHOR");
         if (xml != nullptr)
         {
-            CHECK (xml->getIntAttribute ("stateVersion", -1) == 1 && Proc::kStateVersion == 1, "stateVersion 1 (%d)", xml->getIntAttribute ("stateVersion", -1));
+            CHECK (xml->getIntAttribute ("stateVersion", -1) == 2 && Proc::kStateVersion == 2, "stateVersion 2 (%d)", xml->getIntAttribute ("stateVersion", -1));
             CHECK (xml->getStringAttribute ("pluginVersion").isNotEmpty(), "pluginVersion present (\"%s\")", xml->getStringAttribute ("pluginVersion").toRawUTF8());
             int params = 0;
             for (auto* c : xml->getChildIterator())
                 params += c->hasTagName ("PARAM") ? 1 : 0;
-            CHECK (params == 27, "27 PARAM children (%d)", params);
+            CHECK (params == 28, "28 PARAM children (%d)", params);
             std::printf ("  state: stateVersion %d, pluginVersion %s, %d params\n", xml->getIntAttribute ("stateVersion"),
                          xml->getStringAttribute ("pluginVersion").toRawUTF8(), params);
         }
+        CHECK (std::abs (getPlain (p, "storm_follow") - 0.5f) < 1.0e-6f, "a fresh instance: storm_follow 0.5 (%.4f)", getPlain (p, "storm_follow"));
     }
 
     // v0: the fixture saved by the code before versioning (no stateVersion).
@@ -577,15 +593,16 @@ void runState()
         Proc p;
         p.setStateInformation (v0.getData(), (int) v0.getSize());
         double worst = 0.0;
-        for (size_t i = 0; i < all().size(); ++i)
+        for (size_t i = 0; i < kLegacyParams; ++i)
             worst = std::max (worst, (double) std::abs (getNormalised (p, all()[i].id) - fixtureNormalised (i)));
-        std::printf ("  v0 fixture: all 27 ids loaded, worst error %.2e\n", worst);
+        std::printf ("  v0 fixture: all 27 ids loaded, worst error %.2e; storm_follow %.3f\n", worst, getPlain (p, "storm_follow"));
         CHECK (worst <= 1.0e-6, "v0 loads (worst %.2e)", worst);
-        // ... and saves as v1.
+        CHECK (std::abs (getPlain (p, "storm_follow")) < 1.0e-7f, "a v0 state loads storm_follow 0 (%.4f)", getPlain (p, "storm_follow"));
+        // ... and saves as v2.
         juce::MemoryBlock mb;
         p.getStateInformation (mb);
         auto saved = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
-        CHECK (saved != nullptr && saved->getIntAttribute ("stateVersion") == 1, "a v0 state is saved as v1");
+        CHECK (saved != nullptr && saved->getIntAttribute ("stateVersion") == 2, "a v0 state is saved as v2");
     }
 
     // v1: the fixture saved by this format's processor (H1e). PETRICHOR_WRITE_STATE_V1=<path> writes it (once, when the
@@ -605,21 +622,55 @@ void runState()
         auto xml = juce::AudioProcessor::getXmlFromBinary (v1Fixture.getData(), (int) v1Fixture.getSize());
         CHECK (xml != nullptr && xml->getIntAttribute ("stateVersion", -1) == 1, "the v1 fixture says stateVersion 1");
         Proc p;
+        setParam (p, "storm_follow", 0.7f);   // the processor held another value before loading
         p.setStateInformation (v1Fixture.getData(), (int) v1Fixture.getSize());
         double worst = 0.0;
-        for (size_t i = 0; i < all().size(); ++i)
+        for (size_t i = 0; i < kLegacyParams; ++i)
             worst = std::max (worst, (double) std::abs (getNormalised (p, all()[i].id) - fixtureV1Normalised (i)));
-        std::printf ("  v1 fixture: all 27 ids loaded, worst error %.2e\n", worst);
+        std::printf ("  v1 fixture: all 27 ids loaded, worst error %.2e; storm_follow %.3f\n", worst, getPlain (p, "storm_follow"));
         CHECK (worst <= 1.0e-6, "v1 loads (worst %.2e)", worst);
+        CHECK (std::abs (getPlain (p, "storm_follow")) < 1.0e-7f, "a v1 state loads storm_follow 0 (%.4f)", getPlain (p, "storm_follow"));
         // ... and saves the same values again.
         juce::MemoryBlock mb;
         p.getStateInformation (mb);
         Proc q;
         q.setStateInformation (mb.getData(), (int) mb.getSize());
         double again = 0.0;
-        for (size_t i = 0; i < all().size(); ++i)
+        for (size_t i = 0; i < kLegacyParams; ++i)
             again = std::max (again, (double) std::abs (getNormalised (q, all()[i].id) - fixtureV1Normalised (i)));
-        CHECK (again <= 1.0e-6, "v1 saves and loads again (worst %.2e)", again);
+        CHECK (again <= 1.0e-6 && std::abs (getPlain (q, "storm_follow")) < 1.0e-7f, "v1 saves and loads again (worst %.2e)", again);
+    }
+
+    // v2: the fixture saved by this format's processor (S1). PETRICHOR_WRITE_STATE_V2=<path> writes it (once).
+    if (const char* out = std::getenv ("PETRICHOR_WRITE_STATE_V2"))
+    {
+        Proc p;
+        for (size_t i = 0; i < all().size(); ++i)
+            p.apvts.getParameter (all()[i].id)->setValueNotifyingHost (fixtureV2Normalised (i));
+        juce::MemoryBlock mb;
+        p.getStateInformation (mb);
+        CHECK (juce::File (out).replaceWithData (mb.getData(), mb.getSize()), "wrote %s", out);
+    }
+    const auto v2Fixture = loadFixture ("state_v2.bin");
+    CHECK (v2Fixture.getSize() > 0, "Tests/fixtures/state_v2.bin is present");
+    {
+        auto xml = juce::AudioProcessor::getXmlFromBinary (v2Fixture.getData(), (int) v2Fixture.getSize());
+        CHECK (xml != nullptr && xml->getIntAttribute ("stateVersion", -1) == 2, "the v2 fixture says stateVersion 2");
+        Proc p;
+        p.setStateInformation (v2Fixture.getData(), (int) v2Fixture.getSize());
+        double worst = 0.0;
+        for (size_t i = 0; i < all().size(); ++i)
+            worst = std::max (worst, (double) std::abs (getNormalised (p, all()[i].id) - fixtureV2Normalised (i)));
+        std::printf ("  v2 fixture: all 28 ids loaded, worst error %.2e\n", worst);
+        CHECK (worst <= 1.0e-6, "v2 loads (worst %.2e)", worst);
+        juce::MemoryBlock mb;
+        p.getStateInformation (mb);
+        Proc q;
+        q.setStateInformation (mb.getData(), (int) mb.getSize());
+        double again = 0.0;
+        for (size_t i = 0; i < all().size(); ++i)
+            again = std::max (again, (double) std::abs (getNormalised (q, all()[i].id) - fixtureV2Normalised (i)));
+        CHECK (again <= 1.0e-6, "v2 saves and loads again (worst %.2e)", again);
     }
 
     // A newer version: the ids this build knows load, the unknown ones (a parameter, a child, an attribute) are ignored.
@@ -637,9 +688,12 @@ void runState()
         Proc p;
         p.setStateInformation (v99.getData(), (int) v99.getSize());
         double worst = 0.0;
-        for (size_t i = 0; i < all().size(); ++i)
+        for (size_t i = 0; i < kLegacyParams; ++i)
             worst = std::max (worst, (double) std::abs (getNormalised (p, all()[i].id) - fixtureNormalised (i)));
         CHECK (worst <= 1.0e-6, "v99 loads the ids it knows (worst %.2e)", worst);
+        // A newer state without storm_follow: the id is missing, so its default (not the legacy 0).
+        CHECK (std::abs (getPlain (p, "storm_follow") - 0.5f) < 1.0e-6f, "v99 without storm_follow loads its default (%.4f)",
+               getPlain (p, "storm_follow"));
         std::printf ("  v99 with an unknown id: known ids loaded, worst error %.2e\n", worst);
         // Garbage version numbers are treated as v0 and still load.
         for (const char* odd : { "abc", "-3", "0", "" })
@@ -647,7 +701,8 @@ void runState()
             const auto s = makeState ([odd] (juce::XmlElement& x) { x.setAttribute ("stateVersion", odd); }, v0);
             Proc q;
             q.setStateInformation (s.getData(), (int) s.getSize());
-            CHECK (std::abs (getNormalised (q, "master") - fixtureNormalised (all().size() - 1)) <= 1.0e-6, "stateVersion \"%s\" loads", odd);
+            CHECK (std::abs (getNormalised (q, "master") - fixtureNormalised (legacyIndex ("master"))) <= 1.0e-6, "stateVersion \"%s\" loads", odd);
+            CHECK (std::abs (getPlain (q, "storm_follow")) < 1.0e-7f, "stateVersion \"%s\" is v0: storm_follow 0 (%.4f)", odd, getPlain (q, "storm_follow"));
         }
     }
 
@@ -667,7 +722,7 @@ void runState()
             for (const auto& s : specs)
                 if (std::strcmp (s.id, id) == 0)
                     CHECK (std::abs (getPlain (p, id) - s.defaultValue) < 1.0e-5f, "%s defaults when missing (%.4f)", id, getPlain (p, id));
-        CHECK (std::abs (getNormalised (p, "master") - fixtureNormalised (all().size() - 1)) <= 1.0e-6, "the other ids load");
+        CHECK (std::abs (getNormalised (p, "master") - fixtureNormalised (legacyIndex ("master"))) <= 1.0e-6, "the other ids load");
         // A PARAM with no value attribute is a missing id too.
         const auto noValue = makeState ([] (juce::XmlElement& x) { findParam (x, "resonance")->removeAttribute ("value"); }, v0);
         Proc q;
@@ -676,12 +731,15 @@ void runState()
         CHECK (std::abs (getPlain (q, "resonance") - 0.5f) < 1.0e-5f, "a PARAM without a value is a missing id (%.4f)", getPlain (q, "resonance"));
     }
 
-    // NaN, inf and text go to the default; out of range is clamped.
+    // NaN, inf and text go to the default; out of range is clamped. The base is a v2 state with every PARAM (a fresh
+    // processor's), so every id of this build is checked against its own default.
     {
         const auto& specs = all();
+        juce::MemoryBlock current;
+        Proc().getStateInformation (current);
         auto withValue = [&] (const char* id, const char* text)
         {
-            const auto s = makeState ([=] (juce::XmlElement& x) { findParam (x, id)->setAttribute ("value", text); }, v0);
+            const auto s = makeState ([=] (juce::XmlElement& x) { findParam (x, id)->setAttribute ("value", text); }, current);
             auto p = std::make_unique<Proc>();
             p->setStateInformation (s.getData(), (int) s.getSize());
             return p;
@@ -713,6 +771,16 @@ void runState()
         }
         CHECK (clamped, "out-of-range values are clamped to [min, max], for every parameter");
         std::printf ("  NaN / inf / text -> default, out of range -> clamped: checked for all %zu parameters\n", specs.size());
+        // A v0 state with a storm_follow that is not a number: the v0 starting value, 0.
+        const auto v0Nan = makeState ([] (juce::XmlElement& x)
+        {
+            auto* child = x.createNewChildElement ("PARAM");
+            child->setAttribute ("id", "storm_follow");
+            child->setAttribute ("value", "nan");
+        }, v0);
+        Proc q;
+        q.setStateInformation (v0Nan.getData(), (int) v0Nan.getSize());
+        CHECK (std::abs (getPlain (q, "storm_follow")) < 1.0e-7f, "a v0 state's storm_follow \"nan\" loads 0 (%.4f)", getPlain (q, "storm_follow"));
     }
 
     // Empty, truncated, random, wrong-root data changes nothing.
@@ -1783,6 +1851,9 @@ std::vector<Event> heldChord()
 std::unique_ptr<Proc> preparedWith (const char* id, float value, int block)
 {
     auto p = std::make_unique<Proc>();
+    // Storm Follow 0 (but for its own jump): the weather's own level beside the chord is measured on the
+    // weather-alone renders, where no note raises the storm, so the chord's storm must not be raised either.
+    setParam (*p, "storm_follow", 0.0f);
     setParam (*p, id, value);
     p->setPlayConfigDetails (0, 2, kFs, block);
     p->prepareToPlay (kFs, block);

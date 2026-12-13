@@ -69,10 +69,10 @@ section() { # item, section, text
     fi
     report "$1" $ok "$3 ($(grep -E '[0-9]+ checks' "$log" | tail -1))"
 }
-section 1 state      "state versioning (v0 and v1 fixtures, v99, missing, NaN, range, bad data, 27-parameter round trip)"
+section 1 state      "state versioning (v0, v1 and v2 fixtures, v99, missing, NaN, range, bad data, 28-parameter round trip)"
 section 2 hygiene    "processor hygiene (latency, reset, tail, 0 / 8192 samples, mono, no allocation, counter self-check)"
 section 3 midi       "MIDI through the processor (channels, V0, CC64/67/120/121/123, 1000 events, UI note queue, editor)"
-section 4 automation "automation (27 parameters min <-> max from the message thread at blocks 32 / 4096, click metric + negative control; slider relays, gestures)"
+section 4 automation "automation (28 parameters min <-> max from the message thread at blocks 32 / 4096, click metric + negative control; slider relays, gestures)"
 
 # Item 5: the editor's lifecycle in a Debug build (JUCE's leak detector), 20 open / resize / close cycles.
 DEBUG_TESTS="$DEBUG_BUILD/PetrichorPluginTests_artefacts/Debug/PetrichorPluginTests"

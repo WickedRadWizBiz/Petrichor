@@ -45,6 +45,42 @@ export function sampleDiameter(lambda, u = Math.random()) {
   return D_MIN - Math.log(1 - u * tail) / lambda;
 }
 
+// Storm follows the playing (mirror of Atmosphere.h's "Storm follows the playing"): an activity A (0..1) from the
+// note-ons alone raises the mean wind and the rain rate.
+export const FOLLOW_RATE_SECONDS = 1.0; // s, the note-rate counter's leak
+export const FOLLOW_RATE_REF = 2.3; // weighted notes/s for A = 1 - 1/e
+export const FOLLOW_RISE_SECONDS = 0.5; // s
+export const FOLLOW_FALL_SECONDS = 3.0; // s
+export const FOLLOW_WIND_GAIN = 1.0;
+export const FOLLOW_RAIN_GAIN = 9.0;
+export const FOLLOW_MAX_WIND_MS = 30.0; // m/s
+export const FOLLOW_MAX_RAIN_MMH = 150.0; // mm/h
+
+/** One note-on's weight w = v^2, v = velocity / 127 (0..1). */
+export function playingWeight(velocity01) {
+  const v = Math.min(Math.max(velocity01, 0), 1);
+  return v * v;
+}
+
+/** Target activity 1 - e^(-rate / 2.3) for a velocity-weighted note rate (weighted notes/s). */
+export function playingActivityTarget(rate) {
+  return 1 - Math.exp(-Math.max(rate, 0) / FOLLOW_RATE_REF);
+}
+
+/** min (U (1 + follow A), max (U, 30 m/s)) */
+export function stormFollowWind(meanMs, follow, activity) {
+  const raise = follow * FOLLOW_WIND_GAIN * activity;
+  if (!(raise > 0)) return meanMs;
+  return Math.min(meanMs * (1 + raise), Math.max(meanMs, FOLLOW_MAX_WIND_MS));
+}
+
+/** min (R (1 + 9 follow A), max (R, 150 mm/h)) */
+export function stormFollowRain(rateMMh, follow, activity) {
+  const raise = follow * FOLLOW_RAIN_GAIN * activity;
+  if (!(raise > 0)) return rateMMh;
+  return Math.min(rateMMh * (1 + raise), Math.max(rateMMh, FOLLOW_MAX_RAIN_MMH));
+}
+
 /** Strouhal shedding / breathing rate f = St U / L, with L = c / f0 for a key. */
 export function keyBreathHz(midiKey, windSpeed) {
   const f0 = 440 * Math.pow(2, (midiKey - 69) / 12);

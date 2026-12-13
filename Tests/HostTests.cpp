@@ -217,6 +217,85 @@ std::vector<HostEvent> sceneS (double fs)
 }
 
 //==============================================================================
+// S1: the storm follows the playing. The activity is deposited per note-on and updated once per control tick, so it
+// (and the raised wind and rain) must not depend on the host's blocks.
+
+EngineParams stormFollowParams()
+{
+    EngineParams p;
+    p.stormFollow = 1.0f;
+    p.windSpeedMs = 12.0f;
+    p.rainRateMMh = 30.0f;
+    p.windBlend = 0.5f;
+    p.rainBlend = 0.5f;
+    p.turbulence = 0.5f;
+    return p;
+}
+
+/** 40 note-ons at samples 4000 + 1237 k (48 kHz, scaled to fs; off the tick boundaries, some two in one tick),
+    V40-V127, each released 0.3 s later. */
+std::vector<HostEvent> stormFollowEvents (double fs)
+{
+    std::vector<HostEvent> ev;
+    for (int k = 0; k < 40; ++k)
+    {
+        HostEvent on;
+        on.sample = at (4000.0 + 1237.0 * k, fs);
+        on.kind = HostEvent::NoteOn;
+        on.key = 36 + (k * 7) % 50;
+        on.velocity = 40 + (k * 37) % 88;
+        ev.push_back (on);
+        HostEvent off = on;
+        off.kind = HostEvent::NoteOff;
+        off.sample = on.sample + at (0.3 * 48000.0, fs);
+        ev.push_back (off);
+    }
+    std::stable_sort (ev.begin(), ev.end(), [] (const HostEvent& a, const HostEvent& b) { return a.sample < b.sample; });
+    return ev;
+}
+
+void runStormFollow()
+{
+    std::printf ("Host block sizes with the storm following the playing (follow 1, bit-identical to blocks of 32)\n");
+    const std::vector<BlockPattern> patterns { { 1 }, { 7 }, { 31, 33, 64 }, { 512 }, { 4096 } };
+    const char* names[] = { "1", "7", "31/33/64", "512", "4096" };
+    const EngineParams p = stormFollowParams();
+    for (double fs : { 44100.0, 48000.0, 96000.0 })
+    {
+        const auto events = stormFollowEvents (fs);
+        const size_t total = (size_t) std::llround (4.0 * fs);
+        std::vector<float> refL, refR;
+        float refActivity = 0.0f, refWind = 0.0f, refRain = 0.0f;
+        {
+            PetrichorEngine e;
+            e.setParams (p);
+            e.prepare (fs, 32);
+            renderHost (e, { 32 }, events, p, total, refL, refR);
+            refActivity = e.getPlayingActivity();
+            refWind = e.getTelemetry().windSpeed;
+            refRain = e.getTelemetry().rainRate;
+        }
+        HCHECK (refActivity > 0.3f && refWind > 12.0f && refRain > 30.0f,
+                "fs %.0f: the playing raises the storm (A %.3f, wind %.2f m/s, rain %.1f mm/h)", fs, refActivity, refWind, refRain);
+        int identical = 0;
+        for (size_t k = 0; k < patterns.size(); ++k)
+        {
+            PetrichorEngine e;
+            e.setParams (p);
+            e.prepare (fs, *std::max_element (patterns[k].begin(), patterns[k].end()));
+            std::vector<float> l, r;
+            renderHost (e, patterns[k], events, p, total, l, r);
+            const bool same = l == refL && r == refR && e.getPlayingActivity() == refActivity;
+            HCHECK (same, "fs %.0f, blocks %s: not bit-identical to blocks of 32 (null L %.1f dB, R %.1f dB; A %.6f vs %.6f)",
+                    fs, names[k], nullDb (l, refL), nullDb (r, refR), (double) e.getPlayingActivity(), (double) refActivity);
+            identical += same ? 1 : 0;
+        }
+        std::printf ("  %6.0f Hz: A %.3f at 4 s (wind %.2f m/s, rain %.1f mm/h); %d of %zu block patterns bit-identical\n",
+                     fs, refActivity, refWind, refRain, identical, patterns.size());
+    }
+}
+
+//==============================================================================
 void runBlockSizes()
 {
     std::printf ("Host block sizes (null against the 32-sample render, both channels)\n");
@@ -556,7 +635,9 @@ void runParamJumps()
                 const float values[2] = { spec.min, spec.max };
                 std::vector<float> constL[2], constR[2];
                 const auto base = contextEvents (context);
-                auto paramsWith = [&] (float v) { EngineParams p; p.*(spec.field) = v; return p; };
+                // Storm Follow 0 (but for its own jump): the weather's own level beside the chord is measured on the
+                // weather-alone renders, where no note raises the storm, so the chord's storm must not be raised either.
+                auto paramsWith = [&] (float v) { EngineParams p; p.stormFollow = 0.0f; p.*(spec.field) = v; return p; };
                 for (int v = 0; v < 2; ++v)
                 {
                     PetrichorEngine e;
@@ -1062,8 +1143,11 @@ void runMidi()
         HCHECK (r.levelDb (4.1, 4.3) > -70.0, "a note after CC120 plays (%.1f dB)", r.levelDb (4.1, 4.3));
         HCHECK (r.levelDb (6.2, 6.5) < r.levelDb (4.1, 4.3) - 30.0, "a note after CC120 is damped on its note-off: the pedal went up");
 
-        // Weather on: no click above the pre-event level + 6 dB, and the weather keeps sounding.
-        const EngineParams weather;
+        // Weather on: no click above the pre-event level + 6 dB, and the weather keeps sounding. (Storm Follow 0: the
+        // weather beside the chord is then the weather alone's, the level it is compared with; with the storm
+        // following, CC120 keeps the raised weather, checked below.)
+        EngineParams weather;
+        weather.stormFollow = 0.0f;
         Rig w (fs, weather);
         chordOn (w, true);
         w.e->noteOn (21, 127);
@@ -1094,6 +1178,19 @@ void runMidi()
         HCHECK (stepAfter <= stepBefore * 2.0, "no step above the pre-event step + 6 dB (%.2e against %.2e)", stepAfter, stepBefore);
         HCHECK (stepHard > stepBefore * 2.0, "negative control: a hard cut must exceed the step line (%.2e against %.2e)", stepHard, stepBefore);
         HCHECK (std::abs (sound - rain) < 6.0, "the weather keeps sounding (%.1f dB, alone %.1f dB)", sound, rain);
+        {
+            // The storm followed the chord (default Storm Follow): CC120 keeps the raised weather, not the calm one.
+            Rig f (fs, EngineParams{});
+            chordOn (f, true);
+            f.e->noteOn (21, 127);
+            f.advanceTo (1.003);
+            const float activity = f.e->getPlayingActivity();
+            handleCC (*f.e, 120, 0);
+            f.advanceTo (1.5);
+            const double raised = f.levelDb (1.1, 1.5);
+            std::printf ("  CC120 with the storm following (A %.3f): weather %.1f dB, weather alone %.1f dB\n", activity, raised, rain);
+            HCHECK (activity > 0.0f && raised > rain - 1.0, "CC120 keeps the storm the playing raised (%.1f dB, alone %.1f dB)", raised, rain);
+        }
 
         // A note-on inside the fade ends it at once and plays.
         Rig q (fs, quiet);
@@ -1388,6 +1485,35 @@ void runPrepareReset()
                      identical == 4 ? "bit-identical" : "DIFFER");
     }
 
+    // S1: the storm's activity is part of the power-on state: after a fast, hard run that raised it, a mid-run
+    // prepare() and the follow-1 scene render as a fresh engine.
+    {
+        const EngineParams params = stormFollowParams();
+        const size_t total = 4 * 48000;
+        std::vector<float> l1, r1;
+        {
+            PetrichorEngine e;
+            e.setParams (params);
+            e.prepare (48000.0, 512);
+            renderHost (e, { 512 }, stormFollowEvents (48000.0), params, total, l1, r1);
+        }
+        Rig r (96000.0, params, 256);
+        for (int k = 0; k < 24; ++k)
+        {
+            r.e->noteOn (48 + k, 120);
+            r.advanceTo (0.08 * (k + 1));
+        }
+        const float raised = r.e->getPlayingActivity();
+        r.e->prepare (48000.0, 512);
+        std::vector<float> l2, r2;
+        renderHost (*r.e, { 512 }, stormFollowEvents (48000.0), params, total, l2, r2);
+        HCHECK (raised > 0.5f && l1 == l2 && r1 == r2,
+                "follow 1: prepare() after a run that raised the storm (A %.3f) is not a fresh prepare (null %.1f dB)",
+                raised, nullDb (l2, l1));
+        std::printf ("  follow 1: prepare() after a run that raised the storm to A %.3f renders as a fresh engine: %s\n", raised,
+                     l1 == l2 && r1 == r2 ? "bit-identical" : "DIFFER");
+    }
+
     // The chain 192 k -> 44.1 k -> 96 k: finite, no allocation inside process().
     {
         std::unique_ptr<PetrichorEngine> e (new PetrichorEngine);
@@ -1617,7 +1743,7 @@ void runCpuSpikes()
 void setStrictTiming (bool strict) { gStrictTiming = strict; }
 void testHostCpuSpikes() { runCpuSpikes(); }
 void testHostStandIns() { runStandIns(); }
-void testHostBlockSizes() { runBlockSizes(); runPoolScenes(); }
+void testHostBlockSizes() { runBlockSizes(); runPoolScenes(); runStormFollow(); }
 void testHostParamJumps() { runParamJumps(); }
 void testHostDenormals() { runDenormals(); }
 void testHostMidi() { runMidi(); }

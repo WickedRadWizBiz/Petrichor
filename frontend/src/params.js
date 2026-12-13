@@ -82,6 +82,10 @@ export const PARAMS = [
   // Master
   { id: "master", name: "Master", short: "Master", unit: "dB", min: -24, max: 6, def: -2, centre: -100, origin: 0, group: "master",
     desc: "Output gain after the whole storm." },
+
+  // Storm (appended last, as in Parameters.h; shown in the Rain panel)
+  { id: "storm_follow", name: "Storm Follow", short: "Storm", unit: "", min: 0, max: 1, def: 0.5, centre: 0, group: "rain",
+    desc: "How much the storm follows your playing: harder and faster playing raises the wind (up to ×2) and the rain (up to ×10) over a second or two, and they calm over several seconds when you stop. Acts on Overlay and Fuse alike. 0: the storm ignores the playing." },
 ];
 
 export const PARAM_BY_ID = Object.fromEntries(PARAMS.map((p) => [p.id, p]));
@@ -96,7 +100,7 @@ export const GROUPS = [
     long: "Overlay: hear the wind itself. Fuse: Kolmogorov turbulence bends each note's pitch and timbre the way wind bends a whistle; each key moves at its Strouhal rate f = St U / L, low keys slowly, high keys fast." },
   { id: "rain", title: "Rain", accent: "rain", cols: 3,
     caption: "Gusts raise R; Λ = 4.1 R^−0.21",
-    long: "Marshall-Palmer rain driven by the wind's gusts. Overlay: a texture layer beside the piano that follows its playing. Fuse: rain inside the notes, a shimmer of the partials' pitch where the drops land." },
+    long: "Marshall-Palmer rain driven by the wind's gusts. Overlay: a texture layer beside the piano that follows its playing. Fuse: rain inside the notes, a shimmer of the partials' pitch where the drops land. Storm Follow raises the wind and rain with your playing." },
   { id: "piano", title: "Piano", accent: "earth", cols: 4,
     caption: "I: a real grand, resynthesised · II: a Rhodes-style tine",
     long: "The instrument itself. The I ↔ II slider morphs every partial from a real grand, resynthesised from a model fitted to its recordings (strings, soundboard body, hammer transients, release and pedal sounds, sympathetic resonance; no recording plays), to a Rhodes-style tine piano (harmonic, bell ping, bark when struck hard)." },

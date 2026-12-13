@@ -24,6 +24,8 @@
 //   PETRICHOR_RELEASE=off without Piano I's release noise            PETRICHOR_PEDAL=off    without its pedal sound
 //   PETRICHOR_HARM=off    without its release string resonance       PETRICHOR_DAMPBANK=off the dampers leave the body bank
 // (Tools/hybrid/null_test.py --classes strings uses the first two to isolate the strings).
+// The demos read one more: PETRICHOR_STORM_FOLLOW=<0..1> sets storm_follow in every demo (unset: each demo's own, the
+// factory 0.5 for 01-07); PETRICHOR_STORM_FOLLOW=0 renders the demos as before the storm followed the playing.
 
 #include <algorithm>
 #include <cmath>
@@ -80,9 +82,20 @@ struct Score
 
 using Automation = std::function<void (double, EngineParams&)>;
 
-void renderScore (const std::string& path, Score score, double seconds, const EngineParams& base, const Automation& automate = {})
+/** PETRICHOR_STORM_FOLLOW: storm_follow for every demo, or a negative value when unset. */
+float stormFollowOverride()
+{
+    const char* v = std::getenv ("PETRICHOR_STORM_FOLLOW");
+    return v != nullptr && *v != '\0' ? std::clamp ((float) std::atof (v), 0.0f, 1.0f) : -1.0f;
+}
+
+void renderScore (const std::string& path, Score score, double seconds, const EngineParams& demoBase, const Automation& automate = {})
 {
     std::stable_sort (score.events.begin(), score.events.end(), [] (const Event& a, const Event& b) { return a.time < b.time; });
+    const float follow = stormFollowOverride();
+    EngineParams base = demoBase;
+    if (follow >= 0.0f)
+        base.stormFollow = follow;
 
     PetrichorEngine engine;
     engine.prepare (kSampleRate, 256);
@@ -101,6 +114,8 @@ void renderScore (const std::string& path, Score score, double seconds, const En
         {
             EngineParams p = base;
             automate (now, p);
+            if (follow >= 0.0f)
+                p.stormFollow = follow;
             engine.setParams (p);
         }
 
@@ -384,6 +399,57 @@ void thunderStrike (const std::string& dir)
     });
 }
 
+// 8. The storm follows the playing (storm_follow 1): a calm phrase (2 notes/s, V50) keeps the weather near its
+//    settings (wind 8 m/s, rain 8 mm/h; activity A ~ 0.1), a run in D minor accelerating to 12 notes/s at V110 raises
+//    it within a second or two (A ~ 0.4 at 8 s, 0.98 at 12 s: wind ~ 16 m/s, rain ~ 78 mm/h), and in the silence
+//    after it the storm calms over several seconds (A ~ 0.6 at 16 s, where one soft chord barely stirs it; 0.1 at 22 s).
+void stormFollowsPlaying (const std::string& dir)
+{
+    Score s;
+    s.pedal (0.0, true);
+    // 0-6 s: calm, two notes a second.
+    const int calm[] = { 62, 65, 69, 67, 65, 64, 62, 64, 65, 69, 74, 69 };
+    for (int i = 0; i < 12; ++i)
+        s.note (0.25 + 0.5 * i, calm[i], 50, 0.9);
+    s.note (0.25, 38, 46, 5.8);
+    s.pedalChange (3.25);
+
+    // 6-12 s: runs up and down D harmonic minor, 2 -> 12 notes/s, V60 -> V110, octaves on the strong beats.
+    const int scale[] = { 50, 52, 53, 55, 57, 58, 61, 62, 64, 65, 67, 69, 70, 73, 74, 76, 77, 79, 81, 82, 85, 86 };
+    const int n = (int) (sizeof (scale) / sizeof (scale[0]));
+    s.pedalChange (6.0);
+    double t = 6.0;
+    int step = 0;
+    while (t < 12.0)
+    {
+        const double u = (t - 6.0) / 6.0;                  // 0..1 across the run
+        const double rate = 2.0 + 10.0 * std::min (1.0, u * 1.25);
+        const int velocity = (int) std::lround (60.0 + 50.0 * std::min (1.0, u * 1.2));
+        const int phase = step % (2 * (n - 1));
+        const int key = scale[phase < n ? phase : 2 * (n - 1) - phase];
+        s.note (t, key, velocity, 0.12);
+        if (step % 4 == 0)
+            s.note (t, key - 12, std::max (1, velocity - 8), 0.2);   // the octave below
+        if (step % 24 == 23)
+            s.pedalChange (t);
+        t += 1.0 / rate;
+        ++step;
+    }
+    s.chord (12.0, { 26, 38, 50, 62, 74 }, 112, 0.9, 0.0, 0);   // the run lands on Ds, ff
+    s.pedal (13.2, false);
+
+    // 12-22 s: silence, one soft chord at 16 s.
+    s.pedal (15.9, true);
+    s.chord (16.0, { 50, 57, 62, 65 }, 40, 3.0, 0.05, 3);
+    s.pedal (19.5, false);
+
+    EngineParams p;
+    p.windSpeedMs = 8.0f;
+    p.rainRateMMh = 8.0f;
+    p.stormFollow = 1.0f;
+    renderScore (dir + "/08_storm_follows_playing.wav", s, 22.0, p);
+}
+
 //==============================================================================
 void calibrate (float character, int step)
 {
@@ -579,5 +645,6 @@ int main (int argc, char** argv)
     dryPiano (arg);
     pianoCharacter (arg);
     thunderStrike (arg);
+    stormFollowsPlaying (arg);
     return 0;
 }
