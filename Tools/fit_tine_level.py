@@ -5,17 +5,20 @@ loudness equals Piano I's smoothed curve plus one global offset T (plan L1, amen
 
     python3 Tools/fit_tine_level.py --init [--write]        today's trims, Delta = 0 (the starting table)
     python3 Tools/fit_tine_level.py [--offset T] [--write]  refit from the current table (build the engine first)
-        [--every-key] [--renderer PATH] [--reference Tools/data/piano1_loudness.json] [--jobs N]
+        [--renderer PATH] [--reference Tools/data/piano1_loudness.json] [--jobs N]
 
-The table: L (k, V) = L80 (k) + Delta (k, V) dB. L80 is piecewise linear over keys 21, 24, ..., 108 (--every-key:
-every key); Delta bilinear over keys 21, 27, ..., 105, 108 and ln V at V 30 / 50 / 80 / 110 / 127, 0 at V80, held at
-its V30 value below V30. The fit renders II (character 1, `PetrichorRender --note k v 2.2 out.wav 1 0 0 1 -12`) at the
-L80 anchors at V80 and at keys 21, 24, ..., 108 at V30 / 50 / 110 / 127, solves each point's gain to the target exactly
-(II alone scales with its drive), adds it to the current table value (the L80 anchors take theirs directly, Delta by
-least squares over its piecewise-linear basis), caps II's V127 per-channel peak at width 0.7 at Piano I's loudest single
-note (lowering Delta (k, 127); "peak-limited" is printed with the residual), prints the table with its residuals and,
-with --write, rewrites the header. Without --offset the header's own offset is kept, so `--offset T --write` and a
-rebuild is the one step that moves II's overall level (the user's ear has the last word).
+The table: L (k, V) = L80 (k) + Delta (k, V) dB. L80 has one value per key (21 to 108); Delta is bilinear over keys
+21, 27, ..., 105, 108 and ln V at V 30 / 50 / 80 / 110 / 127, 0 at V80, held at its V30 value below V30. The fit
+renders II (character 1, `PetrichorRender --note k v 2.2 out.wav 1 0 0 1 -12`) at every key at V80 and at keys 21, 24,
+..., 108 at V30 / 50 / 110 / 127, and solves each point's gain to the target exactly (II alone scales with its drive).
+Those gains carry the loudness model's staircase (a near-sine fundamental crossing an ISO 532-1 third-octave band
+edge steps in the model, not in the ear), so they are smoothed across keys with the same local-linear smoother as
+Piano I's curve before they enter the table (L80: the smoothed gains; Delta: the smoothed V - V80 gain differences,
+by least squares over its piecewise-linear basis), then refined on the smoothed residual until it is within 0.1 phon.
+It caps II's V127 per-channel peak at width 0.7 at Piano I's loudest single note (lowering Delta (k, 127);
+"peak-limited" is printed), prints the table with its raw and smoothed residuals and, with --write, rewrites the
+header. Without --offset the header's own offset is kept, so `--offset T --write` and a rebuild is the one step that
+moves II's overall level (the user's ear has the last word).
 
 Metric and calibration: Tools/loudness.py. Piano I's reference: Tools/data/piano1_loudness.json (check_loudness.py
 --reference). Needs mosqito 1.2.1 (Tools/requirements-loudness.txt) except for --init; exit status 2 without it.
@@ -130,6 +133,9 @@ class Table:
             f.write("\n".join(lines) + "\n")
 
 
+HALF_FIT = 12.0   # keys: the table's smoothing window (twice Piano I's +-6), so that the law is smooth in the ear's sense
+
+
 def piecewise_basis(keys, anchors):
     import numpy as np
     A = np.zeros((len(keys), len(anchors)))
@@ -143,27 +149,6 @@ def piecewise_basis(keys, anchors):
     return A
 
 
-MAX_RESID80 = 0.7   # phon: how far an every-key L80 may sit from the exact solve (L1's limit is 1.0)
-MAX_STEP80 = 1.9    # dB: the largest change of L80 between adjacent keys (PetrichorTests testPianoIILevel: 2.0)
-
-
-def regularise(values, max_dev, max_step):
-    """The smoothest every-key L80 within max_dev of the exact per-key solution: II's own per-key loudness irregularity
-    (+-1.4 dB, a sawtooth of period 3-4 keys) is followed to within max_dev, not to the last 2.8 dB step. Projection
-    iteration: each value moves toward the mean of its neighbours, clipped to the band around the exact value."""
-    import numpy as np
-    exact = np.asarray(values, float)
-    x = exact.copy()
-    for _ in range(4000):
-        nb = x.copy()
-        nb[1:-1] = 0.5 * (x[:-2] + x[2:])
-        x = np.clip(0.5 * x + 0.5 * nb, exact - max_dev, exact + max_dev)
-        if np.abs(np.diff(x)).max() <= max_step - 0.05:
-            break
-    if np.abs(np.diff(x)).max() > max_step:
-        sys.stderr.write(f"fit_tine_level: L80 step {np.abs(np.diff(x)).max():.2f} dB still above {max_step} within +-{max_dev} phon\n")
-    return [float(v) for v in x]
-
 
 #==============================================================================
 
@@ -172,14 +157,13 @@ def main():
     ap.add_argument("--init", action="store_true", help="write the starting table: today's trims, Delta 0")
     ap.add_argument("--write", action="store_true", help="rewrite Source/DSP/TineLevelTable.h")
     ap.add_argument("--offset", type=float, default=None, help="global offset T (phon) on the target; default: the header's")
-    ap.add_argument("--every-key", action="store_true", help="L80 anchors at every key (88 values) instead of every 3rd")
     ap.add_argument("--renderer", default=None)
     ap.add_argument("--reference", default=REFERENCE)
     ap.add_argument("--jobs", type=int, default=1)
     args = ap.parse_args()
 
     if args.init:
-        step = 1 if args.every_key else 3
+        step = 3
         t = Table(step, [todays_trim_db(k) for k in range(21, 109, step)], [[0.0] * 5 for _ in VEL_KEYS],
                   args.offset or 0.0, ["Initial table (--init): II's trims before L1 (keyLoudnessTrim + the by-ear tine trim), Delta 0."])
         print("L80:", " ".join(f"{x:+.2f}" for x in t.level80))
@@ -194,20 +178,21 @@ def main():
 
     cur = Table.read()
     offset = cur.offset if args.offset is None else args.offset
-    step = 1 if args.every_key else cur.step
+    step = 1
     if not os.path.exists(args.reference):
         sys.stderr.write(f"fit_tine_level: no Piano I reference at {args.reference} (python3 Tools/check_loudness.py --reference)\n")
         return 2
     ref = json.load(open(args.reference))
     r = L.Renderer(args.renderer)
-    print(f"renderer {r.path} ({r.hash}); offset T = {offset:+.2f} phon; L80 anchors every {step} key(s)")
+    print(f"renderer {r.path} ({r.hash}); offset T = {offset:+.2f} phon; L80 at every key")
 
     def target(k, v):
         return ref["smoothed"][str(v)][ref["keys"].index(k)] + offset
 
-    # points: (key, velocity)
-    keys80 = list(range(21, 109, step))
-    pts = [(k, 80) for k in keys80] + [(k, v) for v in FIT_VELS for k in range(21, 109, 3)]
+    # points: (key, velocity): V80 at every key, the other velocities at every 3rd key
+    keys80 = list(range(21, 109))
+    fitkeys = list(range(21, 109, 3))
+    pts = [(k, 80) for k in keys80] + [(k, v) for v in FIT_VELS for k in fitkeys]
     powers = []
     for k, v in pts:
         powers.append(L.third_octave_power(L.mono(r.note(k, v, 1.0))[:L.FS]))
@@ -215,19 +200,50 @@ def main():
     gains, got = L.solve_gains(powers, targets)
     newL = {p: cur.level(p[0], p[1]) + g for p, g in zip(pts, gains)}
 
-    level80 = [newL[(k, 80)] for k in keys80]
-    if step == 1:
-        level80 = regularise(level80, MAX_RESID80, MAX_STEP80)
-    new = Table(step, level80, [[0.0] * 5 for _ in VEL_KEYS], offset)
-    fitkeys = list(range(21, 109, 3))
+    # The exact per-point gains carry the loudness model's staircase (a near-sine fundamental crossing a third-octave
+    # band edge steps in the model, not in the ear; measured: ISO 532-1 band edges at keys 65-66 and 88-90 made
+    # neighbouring keys uneven by up to 1.6 dB). Piano I's curve is smoothed over keys, so II's is: the gains are
+    # smoothed across keys (loudness.smooth_keys, +-6 keys) before they enter the table.
+    new = Table(1, L.smooth_keys(keys80, [newL[(k, 80)] for k in keys80], HALF_FIT), [[0.0] * 5 for _ in VEL_KEYS], offset)
     A = piecewise_basis(fitkeys, VEL_KEYS)
-    for vi, v in enumerate(VEL_ANCHORS):
-        if v == 80:
-            continue
-        d = np.array([newL[(k, v)] - new.level(k, 80) for k in fitkeys])
-        sol = np.linalg.lstsq(A, d, rcond=None)[0]
+
+    def set_delta(vi, d):
+        sol = np.linalg.lstsq(A, np.asarray(d, float), rcond=None)[0]
         for j in range(len(VEL_KEYS)):
-            new.delta[j][vi] = float(sol[j])
+            new.delta[j][vi] += float(sol[j])
+
+    for vi, v in enumerate(VEL_ANCHORS):
+        if v != 80:
+            set_delta(vi, L.smooth_keys(fitkeys, [newL[(k, v)] - newL[(k, 80)] for k in fitkeys], HALF_FIT))
+
+    def residuals():
+        gain = [new.level(k, v) - cur.level(k, v) for k, v in pts]
+        res = L.zwicker_many(powers, gain)
+        return {p: L.n5_phon(N) - t for p, N, t in zip(pts, res, targets)}
+
+    def smoothed(resid, half=6.0):
+        out = {80: dict(zip(keys80, L.smooth_keys(keys80, [resid[(k, 80)] for k in keys80], half)))}
+        for v in FIT_VELS:
+            out[v] = dict(zip(fitkeys, L.smooth_keys(fitkeys, [resid[(k, v)] for k in fitkeys], half)))
+        return out
+
+    # The table is a law in dB and the loudness is in phon (not one for one): refine on the smoothed residual
+    # (no new renders: the solve works on the third-octave powers) until it is within 0.1 phon everywhere.
+    prev = None
+    for it in range(6):
+        resid = residuals()
+        sm = smoothed(resid)               # what gate L1 / L2 measure (+-6 keys)
+        worst_sm = max(abs(x) for d in sm.values() for x in d.values())
+        print(f"refine {it}: largest |smoothed residual| {worst_sm:.3f} phon")
+        if worst_sm <= 0.1 or (prev is not None and prev - worst_sm < 0.01):
+            break
+        prev = worst_sm
+        corr = smoothed(resid, HALF_FIT)   # the correction itself is as smooth as the table
+        for i, k in enumerate(keys80):
+            new.level80[i] -= corr[80][k]
+        for vi, v in enumerate(VEL_ANCHORS):
+            if v != 80:
+                set_delta(vi, [-corr[v][k] + corr[80][k] for k in fitkeys])
 
     # Peak cap: II's V127 per-channel peak at width 0.7 <= Piano I's loudest V127 single note
     cap = ref["peak127_w07_max"]
@@ -249,10 +265,8 @@ def main():
                 new.delta[jj][4] += db
             limited[k] = limited.get(k, 0.0) + db
 
-    # residuals of the new table at every fit point (exact: the gain is the table's change)
-    resid_gain = [new.level(k, v) - cur.level(k, v) for k, v in pts]
-    res = L.zwicker_many(powers, resid_gain)
-    resid = {p: L.n5_phon(N) - t for p, N, t in zip(pts, res, targets)}
+    resid = residuals()
+    sm = smoothed(resid)
 
     print("\nkey   " + "".join(f"  V{v:<3d} dB  res" for v in VEL_ANCHORS))
     for k in range(21, 109, 3):
@@ -264,15 +278,21 @@ def main():
                 row += " " * 14
         print(row)
     worst = {v: max(abs(resid[p]) for p in resid if p[1] == v) for v in VEL_ANCHORS}
-    print("max |residual| (phon): " + ", ".join(f"V{v} {worst[v]:.2f}" for v in VEL_ANCHORS))
+    worst_s = {v: max(abs(x) for x in sm[v].values()) for v in VEL_ANCHORS}
+    print("max |raw residual| (phon): " + ", ".join(f"V{v} {worst[v]:.2f}" for v in VEL_ANCHORS))
+    print("max |smoothed residual| (phon): " + ", ".join(f"V{v} {worst_s[v]:.2f}" for v in VEL_ANCHORS))
+    import math
+    d2 = np.diff(new.level80, 2)
+    print(f"L80: largest adjacent step {np.abs(np.diff(new.level80)).max():.2f} dB, rms second difference {math.sqrt((d2 ** 2).mean()):.3f} dB")
     for k, db in sorted(limited.items()):
         print(f"peak-limited: key {k} ({L.name(k)}) V127 lowered {db:+.2f} dB, residual {resid.get((k, 127), float('nan')):+.2f} phon")
     if not limited:
         print(f"peak cap {cap:.3f} (Piano I's loudest V127 single note, per channel at width 0.7): no key limited")
 
     new.notes = [f"Fitted {datetime.date.today().isoformat()} against Tools/data/piano1_loudness.json; offset T = {offset:+.2f} phon.",
-                 "Residuals at the fit points (phon, the table's own interpolation): "
-                 + ", ".join(f"V{v} {worst[v]:.2f}" for v in VEL_ANCHORS) + "."]
+                 "Residuals at the fit points (phon): raw (the loudness model's staircase) "
+                 + ", ".join(f"V{v} {worst[v]:.2f}" for v in VEL_ANCHORS) + "; smoothed "
+                 + ", ".join(f"V{v} {worst_s[v]:.2f}" for v in VEL_ANCHORS) + "."]
     if limited:
         new.notes.append("Peak-limited at V127 (II's per-channel peak at width 0.7 <= Piano I's loudest single note): keys "
                          + ", ".join(str(k) for k in sorted(limited)) + ".")

@@ -2011,11 +2011,23 @@ void testPianoIILevel()
         for (int k = 0; k <= 127; ++k)
             for (int v = 1; v <= 127; ++v)
                 finite = finite && std::isfinite (PianoVoice::tineLevelDb (k, (float) v / 127.0f));
-        for (int k = 21; k < 108; ++k)
-            step = std::max (step, (double) std::abs (PianoVoice::tineLevelDb (k + 1, 80.0f / 127.0f) - PianoVoice::tineLevelDb (k, 80.0f / 127.0f)));
-        std::printf ("  tineLevelDb: finite %d, largest step between adjacent keys at V80 %.2f dB\n", finite ? 1 : 0, step);
+        // adjacent keys at every anchor velocity differ by at most 1 dB, and the V80 curve is smooth (rms second difference)
+        for (int v : { 30, 50, 80, 110, 127 })
+            for (int k = 21; k < 108; ++k)
+                step = std::max (step, (double) std::abs (PianoVoice::tineLevelDb (k + 1, (float) v / 127.0f) - PianoVoice::tineLevelDb (k, (float) v / 127.0f)));
+        double sum2 = 0.0;
+        for (int k = 21; k + 2 <= 108; ++k)
+        {
+            const double d2 = PianoVoice::tineLevelDb (k + 2, 80.0f / 127.0f) - 2.0 * PianoVoice::tineLevelDb (k + 1, 80.0f / 127.0f)
+                            + PianoVoice::tineLevelDb (k, 80.0f / 127.0f);
+            sum2 += d2 * d2;
+        }
+        const double rms2 = std::sqrt (sum2 / 86.0);
+        std::printf ("  tineLevelDb: finite %d, largest step between adjacent keys %.2f dB, V80 rms second difference %.3f dB\n", finite ? 1 : 0, step, rms2);
         CHECK (finite, "tineLevelDb is finite at every key and velocity");
-        CHECK (step <= 2.0, "tineLevelDb at V80 changes by at most 2 dB between adjacent keys");
+        // the table is smoothed across keys like Piano I's curve: no copy of the loudness model's band-edge staircase
+        CHECK (step <= 1.0, "tineLevelDb changes by at most 1 dB between adjacent keys at V30/50/80/110/127");
+        CHECK (rms2 <= 0.2, "tineLevelDb at V80 has an rms second difference of at most 0.2 dB");
     }
 
     // (c) dynamics: the level rises with velocity at every pinned key
