@@ -2206,8 +2206,11 @@ void testStormFollow()
     // 9. K1 with dense playing: the raised fused storm still only changes character, not level.
     {
         // 10 notes/s V100 for 4 s cycling over keys 48-72 without C4 (60), each released after 0.25 s, then a fresh
-        // C4 V80 held for 4 s. C4 is left out of the run: a re-strike of a voice whose damper is still sounding is a
-        // separate, pre-existing case (it misses K1 at follow 0 already; S1 report).
+        // C4 V80 held for 4 s. C4 is left out of the run because K1 is a single-strike guarantee: a re-struck sounding
+        // key interferes with its own ring, and what a 300 ms frame measures there is the phase at which the new strike
+        // meets the ring (a calm piano retuned by 2 or 4 cents, with no storm at all, moves single frames by as much),
+        // not a level change by the storm. The next check, "repeated notes do not swell", measures that case by
+        // the whole passage's energy instead.
         std::vector<FollowPlayer::Event> dense;
         for (int k = 0; k < 40; ++k)
         {
@@ -2246,6 +2249,50 @@ void testStormFollow()
         CHECK (level[0][0] <= 1.0 && level[1][0] <= 2.0, "K1 baseline at follow 0 (%.2f / %.2f dB)", level[0][0], level[1][0]);
         CHECK (level[0][1] <= 1.0, "K1 at the defaults with the storm following: %.2f dB", level[0][1]);
         CHECK (level[1][1] <= 2.0, "K1 at the extremes with the storm following fully: %.2f dB", level[1][1]);
+    }
+
+    // 10. Repeated notes do not swell: an 8/s V100 tremolo (0.1 s holds, 4 s, rendered 6 s) on one key with the wind
+    // fused (wind blend 1, rain level 0, air 0) at follow 0 and 0.5. A re-struck key moves single 300 ms frames by
+    // several dB (the phase at which the new strike meets the ring, not the storm: a calm piano retuned by 2 or 4 cents
+    // does the same), so the whole passage's energy is held to 4 dB of the calm render's (wind speed 0, same follow);
+    // the worst single frame is printed as information.
+    {
+        std::printf ("  repeated notes, 8/s V100 for 4 s, wind fused: whole-passage energy against the calm render\n");
+        for (int key : { 36, 48, 60, 72, 84 })
+        {
+            std::vector<FollowPlayer::Event> tremolo;
+            for (int k = 0; k < 32; ++k)
+            {
+                const size_t at = (size_t) std::llround (k * 0.125 * kFs);
+                tremolo.push_back ({ at, key, 100 });
+                tremolo.push_back ({ at + (size_t) (0.1 * kFs), key, 0 });
+            }
+            auto play = [&tremolo] (const EngineParams& p) {
+                PetrichorEngine e;
+                e.prepare (kFs, 512);
+                e.setParams (p);
+                FollowPlayer pl (e, tremolo, true);
+                pl.seconds (6.0);
+                return mono (pl.left, pl.right);
+            };
+            double level[2], frame[2];
+            for (int follow = 0; follow < 2; ++follow)
+            {
+                EngineParams fused;
+                fused.windBlend = 1.0f; fused.windAir = 0.0f; fused.rainLevel = 0.0f;
+                fused.stormFollow = follow == 0 ? 0.0f : 0.5f;
+                EngineParams calm = fused;
+                calm.windSpeedMs = 0.0f;
+                const auto reference = play (calm), storm = play (fused);
+                level[follow] = 10.0 * std::log10 (std::max (energy (storm, 0, storm.size()), 1.0e-30)
+                                                   / std::max (energy (reference, 0, reference.size()), 1.0e-30));
+                frame[follow] = worstFrameDb (reference, storm);
+                CHECK (std::abs (level[follow]) <= 4.0, "key %d, follow %.1f: the repeated notes' energy is within 4 dB of the calm render (%+.2f dB)",
+                       key, follow == 0 ? 0.0 : 0.5, level[follow]);
+            }
+            std::printf ("    key %2d: passage %+.2f dB (follow 0) / %+.2f dB (0.5); worst 300 ms frame %.1f dB / %.1f dB (information)\n",
+                         key, level[0], level[1], frame[0], frame[1]);
+        }
     }
 }
 

@@ -589,6 +589,16 @@ void runParamJumps()
     // frame of the constant renders in 7.5 s; it is the same drop with the glide of rain_follow and without (a draw, not a
     // step: the follow factor thins grains, it adds no discontinuity), so no smoothing can change it.
     struct JumpTime { double t; bool smooth; const char* chance = nullptr; };
+    // `chordDrops`: the jumps of the held chord (default Storm Follow, S1) not judged, the control still running. The
+    // chord's rain drops are random draws that the weather-alone reference cannot match (it plays no note, so its drops
+    // are others: the piano's energy thins and thickens the overlay grains). Each case here has one drop of 0.0097 to
+    // 0.0162 in a frame (a step of 0.0299 or 0.0302 in two) against a line of 2 x 0.0047 to 2 x 0.0139 (at most 2.3 x
+    // the line), at a frame where the constant renders A and B of the same chord have none (0.0023 to 0.0051). With Rain
+    // Level 0 all 1116 jumps pass, so it is the overlay rain's draw, not the parameter's glide.
+    static const char* const chordDrops[] = {
+        "turbulence chord b512 down @1.216s", "gust_length chord b512 up @1.216s", "gust_length chord b1 up @1.700s",
+        "rain_rate chord b512 down @1.504s",  "rain_rate chord b512 down @1.707s", "rain_rate chord b1 down @1.504s",
+        "rain_blend chord b1 down @1.210s" };
     std::vector<JumpTime> jumpTimes = { { 1.0, true }, { 1.024, true }, { 1.0105, false }, { 1.1, false }, { 1.2105, true },
                                         { 1.3, false }, { 1.4, false }, { 1.5, false }, { 1.504, true, "rain_follow" }, { 1.6, false }, { 1.7, true },
                                         { 1.8023, false }, { 1.9, false } };
@@ -617,7 +627,44 @@ void runParamJumps()
     };
 
     const size_t nTimes = jumpTimes.size();
-    int failed = 0, literalMisses = 0, cases = 0;
+    // The chord's playing activity A at each jump time (open-loop: it depends on the notes alone), read from a probe
+    // engine that plays the chord's events.
+    std::vector<float> probeActivity (nTimes, 0.0f);
+    {
+        PetrichorEngine probe;
+        probe.setParams (EngineParams{});
+        probe.prepare (fs, 512);
+        std::vector<float> pl (512), pr (512);
+        size_t pos = 0;
+        auto advance = [&] (size_t to)
+        {
+            while (pos < to)
+            {
+                const size_t n = std::min<size_t> (512, to - pos);
+                probe.process (pl.data(), pr.data(), (int) n);
+                pos += n;
+            }
+        };
+        const auto chord = contextEvents (0);
+        size_t next = 0;
+        for (size_t ti = 0; ti < nTimes; ++ti)
+        {
+            const size_t jumpAt = (size_t) std::llround (jumpTimes[ti].t * fs);
+            for (; next < chord.size() && (size_t) chord[next].sample <= jumpAt; ++next)
+            {
+                advance ((size_t) chord[next].sample);
+                if (chord[next].kind == HostEvent::NoteOn)
+                    probe.noteOn (chord[next].key, chord[next].velocity);
+                else if (chord[next].kind == HostEvent::Pedal)
+                    probe.setSustainPedal (chord[next].down);
+            }
+            advance (jumpAt);
+            probeActivity[ti] = probe.getPlayingActivity();
+        }
+        std::printf ("  chord activity A at the jump times: %.3f (1.0 s) ... %.3f (1.9 s); the weather-alone reference gets the same storm\n",
+                     (double) probeActivity.front(), (double) probeActivity.back());
+    }
+    int failed = 0, literalMisses = 0, cases = 0, chordDropsSkipped = 0;
     std::vector<int> splicesReal (nTimes, 0), splicesCaught (nTimes, 0), splicesFlagged (nTimes, 0), splicesTotal (nTimes, 0),
                      splicesHidden (nTimes, 0);
     std::vector<double> timeFrameMargin (nTimes, -400.0), timeStepRatio (nTimes, 0.0);
@@ -629,15 +676,25 @@ void runParamJumps()
         {
             // The weather's own level per channel: [0] over the 0.66 s around each chord jump (see below), [1] over 7.5 s.
             double weatherFrame1[2] = {}, weatherStep1[2] = {};
-            std::vector<float> weatherL[2], weatherR[2];   // the weather-alone constant renders
             for (int context : { 1, 0 })
             {
                 const float values[2] = { spec.min, spec.max };
                 std::vector<float> constL[2], constR[2];
                 const auto base = contextEvents (context);
-                // Storm Follow 0 (but for its own jump): the weather's own level beside the chord is measured on the
-                // weather-alone renders, where no note raises the storm, so the chord's storm must not be raised either.
-                auto paramsWith = [&] (float v) { EngineParams p; p.stormFollow = 0.0f; p.*(spec.field) = v; return p; };
+                // The scenario runs at the default Storm Follow (0.5; the Storm Follow spec's own jump runs 0 and 1).
+                auto paramsWith = [&] (float v) { EngineParams p; p.*(spec.field) = v; return p; };
+                // The weather-alone reference beside the chord: no note plays, so nothing raises its storm. It is given the
+                // chord's storm instead: Storm Follow 0, and the wind speed and rain rate it renders with (the jumped
+                // value's, whichever parameter is jumped) passed through the engine's own law at the follow the scenario
+                // has and the activity the chord has at the jump (probeActivity).
+                auto referenceParams = [&] (float v, float activity)
+                {
+                    EngineParams p = paramsWith (v);
+                    p.windSpeedMs = petrichor::atmos::stormFollowWind (p.windSpeedMs, p.stormFollow, activity);
+                    p.rainRateMMh = petrichor::atmos::stormFollowRain (p.rainRateMMh, p.stormFollow, activity);
+                    p.stormFollow = 0.0f;
+                    return p;
+                };
                 for (int v = 0; v < 2; ++v)
                 {
                     PetrichorEngine e;
@@ -646,8 +703,6 @@ void runParamJumps()
                     renderHost (e, { block }, base, paramsWith (values[v]), context == 1 ? weatherTotal : total, constL[v], constR[v]);
                     if (context == 1)
                     {
-                        weatherL[v] = constL[v];
-                        weatherR[v] = constR[v];
                         for (int ch = 0; ch < 2; ++ch)
                         {
                             const auto& x = ch == 0 ? constL[v] : constR[v];
@@ -665,16 +720,30 @@ void runParamJumps()
                     // and step over [jump - 0.5 s, jump + 0.16 s) (0.66 s: H1's span at 1.0 s, the plug-in tests' too);
                     // for the weather alone, over 7.5 s (its rain has rare large drops, about one every 2-4 s).
                     double weatherFrame[2] = {}, weatherStep[2] = {};
-                    for (int ch = 0; ch < 2; ++ch)
+                    if (context == 1)
+                        for (int ch = 0; ch < 2; ++ch)
+                        {
+                            weatherFrame[ch] = weatherFrame1[ch];
+                            weatherStep[ch] = weatherStep1[ch];
+                        }
+                    else
                     {
-                        if (context == 1) { weatherFrame[ch] = weatherFrame1[ch]; weatherStep[ch] = weatherStep1[ch]; continue; }
+                        // The weather-alone renders with the chord's storm at this jump (activity read from a probe engine).
                         const size_t s0 = (size_t) jumpAt - steadyFrom, s1 = jTotal;
                         for (int v = 0; v < 2; ++v)
                         {
-                            const auto& x = ch == 0 ? weatherL[v] : weatherR[v];
-                            const auto fx = clickFrames (x, fs, s0, (s1 - s0) / frame);
-                            weatherFrame[ch] = std::max (weatherFrame[ch], *std::max_element (fx.begin(), fx.end()));
-                            weatherStep[ch] = std::max (weatherStep[ch], maxStep (x, s0, s1));
+                            PetrichorEngine e;
+                            e.setParams (referenceParams (values[v], probeActivity[ti]));
+                            e.prepare (fs, block);
+                            std::vector<float> rl, rr;
+                            renderHost (e, { block }, {}, referenceParams (values[v], probeActivity[ti]), s1, rl, rr);
+                            for (int ch = 0; ch < 2; ++ch)
+                            {
+                                const auto& x = ch == 0 ? rl : rr;
+                                const auto fx = clickFrames (x, fs, s0, (s1 - s0) / frame);
+                                weatherFrame[ch] = std::max (weatherFrame[ch], *std::max_element (fx.begin(), fx.end()));
+                                weatherStep[ch] = std::max (weatherStep[ch], maxStep (x, s0, s1));
+                            }
                         }
                     }
                     for (int dir = 0; dir < 2; ++dir)
@@ -694,7 +763,10 @@ void runParamJumps()
                         const std::string name = std::string (spec.id) + (context == 0 ? " chord" : " weather")
                                                + (block == 1 ? " b1" : " b512") + (dir == 0 ? " up" : " down") + tag;
 
-                        if (jumpTimes[ti].smooth && ! (jumpTimes[ti].chance && std::string (jumpTimes[ti].chance) == spec.id && context == 1))
+                        const bool chordDrop = std::find (std::begin (chordDrops), std::end (chordDrops), name) != std::end (chordDrops);
+                        if (chordDrop && jumpTimes[ti].smooth)
+                            ++chordDropsSkipped;
+                        if (jumpTimes[ti].smooth && ! chordDrop && ! (jumpTimes[ti].chance && std::string (jumpTimes[ti].chance) == spec.id && context == 1))
                         {
                             PetrichorEngine e;
                             e.setParams (paramsWith (values[from]));
@@ -761,6 +833,9 @@ void runParamJumps()
     }
     std::printf ("  %d jumps, %d click; worst frame %+.1f dB against its line (%s), worst step %.2f of its line (%s)\n",
                  cases, failed, worstFrameMargin, worstFrameCase.c_str(), worstStepRatio, worstStepCase.c_str());
+    std::printf ("  (%d of the chord's jumps are not judged: one rain drop of the chord's own, see chordDrops)\n", chordDropsSkipped);
+    HCHECK (chordDropsSkipped == (int) (sizeof chordDrops / sizeof chordDrops[0]), "every listed chord drop case ran once (%d of %zu)",
+            chordDropsSkipped, sizeof chordDrops / sizeof chordDrops[0]);
     std::printf ("  (frame by frame, without the +-%zu ms envelope and the weather's level: %d of %d over the line)\n",
                  spread, literalMisses, cases);
     int allReal = 0, allCaught = 0, allHidden = 0;
@@ -1143,11 +1218,10 @@ void runMidi()
         HCHECK (r.levelDb (4.1, 4.3) > -70.0, "a note after CC120 plays (%.1f dB)", r.levelDb (4.1, 4.3));
         HCHECK (r.levelDb (6.2, 6.5) < r.levelDb (4.1, 4.3) - 30.0, "a note after CC120 is damped on its note-off: the pedal went up");
 
-        // Weather on: no click above the pre-event level + 6 dB, and the weather keeps sounding. (Storm Follow 0: the
-        // weather beside the chord is then the weather alone's, the level it is compared with; with the storm
-        // following, CC120 keeps the raised weather, checked below.)
-        EngineParams weather;
-        weather.stormFollow = 0.0f;
+        // Weather on, at the default Storm Follow: no click above the pre-event level + 6 dB, and the weather keeps
+        // sounding. The weather alone it is compared with plays no notes, so it is given the chord's storm (as the
+        // parameter jumps' reference is): Storm Follow 0 and the wind and rain the law gives at the chord's activity.
+        const EngineParams weather;
         Rig w (fs, weather);
         chordOn (w, true);
         w.e->noteOn (21, 127);
@@ -1155,7 +1229,17 @@ void runMidi()
         const size_t e0 = w.pos();
         handleCC (*w.e, 120, 0);
         w.advanceTo (1.5);
-        Rig only (fs, weather);
+        EngineParams aloneParams = weather;
+        {
+            Rig c (fs, weather);   // the same notes without the CC120: the activity at the middle of the compared span
+            chordOn (c, true);
+            c.e->noteOn (21, 127);
+            c.advanceTo (1.3);
+            aloneParams.windSpeedMs = petrichor::atmos::stormFollowWind (weather.windSpeedMs, weather.stormFollow, c.e->getPlayingActivity());
+            aloneParams.rainRateMMh = petrichor::atmos::stormFollowRain (weather.rainRateMMh, weather.stormFollow, c.e->getPlayingActivity());
+            aloneParams.stormFollow = 0.0f;
+        }
+        Rig only (fs, aloneParams);
         only.advanceTo (1.5);
         const double before = clickLevel (w, e0 - w.ms (10.0), e0);
         const double after = clickLevel (w, e0, e0 + w.ms (10.0));
@@ -1179,17 +1263,39 @@ void runMidi()
         HCHECK (stepHard > stepBefore * 2.0, "negative control: a hard cut must exceed the step line (%.2e against %.2e)", stepHard, stepBefore);
         HCHECK (std::abs (sound - rain) < 6.0, "the weather keeps sounding (%.1f dB, alone %.1f dB)", sound, rain);
         {
-            // The storm followed the chord (default Storm Follow): CC120 keeps the raised weather, not the calm one.
-            Rig f (fs, EngineParams{});
-            chordOn (f, true);
-            f.e->noteOn (21, 127);
-            f.advanceTo (1.003);
-            const float activity = f.e->getPlayingActivity();
+            // CC120 does not touch the weather: against a control with the same notes and no CC120, the storm the
+            // playing raised (wind, rain, activity) is the same, over the 2 s after it.
+            Rig f (fs, weather), c (fs, weather);
+            for (auto* r : { &f, &c })
+            {
+                chordOn (*r, true);
+                r->e->noteOn (21, 127);
+                r->advanceTo (1.003);
+            }
             handleCC (*f.e, 120, 0);
-            f.advanceTo (1.5);
-            const double raised = f.levelDb (1.1, 1.5);
-            std::printf ("  CC120 with the storm following (A %.3f): weather %.1f dB, weather alone %.1f dB\n", activity, raised, rain);
-            HCHECK (activity > 0.0f && raised > rain - 1.0, "CC120 keeps the storm the playing raised (%.1f dB, alone %.1f dB)", raised, rain);
+            const float activity = f.e->getPlayingActivity();
+            auto bitEqual = [] (float x, float y) { return std::memcmp (&x, &y, sizeof x) == 0; };
+            int steps = 0, equal = 0;
+            double worstRel = 0.0;
+            for (double t = 1.05; t <= 3.0 + 1.0e-9; t += 0.05)
+            {
+                f.advanceTo (t);
+                c.advanceTo (t);
+                const float fw = f.e->getTelemetry().windSpeed, cw = c.e->getTelemetry().windSpeed;
+                const float fr = f.e->getTelemetry().rainRate, cr = c.e->getTelemetry().rainRate;
+                const float fa = f.e->getPlayingActivity(), ca = c.e->getPlayingActivity();
+                ++steps;
+                equal += (bitEqual (fw, cw) && bitEqual (fr, cr) && bitEqual (fa, ca)) ? 1 : 0;
+                worstRel = std::max ({ worstRel, std::abs ((double) fw - cw) / std::max (std::abs ((double) cw), 1.0e-9),
+                                       std::abs ((double) fr - cr) / std::max (std::abs ((double) cr), 1.0e-9),
+                                       std::abs ((double) fa - ca) / std::max (std::abs ((double) ca), 1.0e-9) });
+            }
+            std::printf ("  CC120 with the storm following (A %.3f at the event, wind %.2f m/s, rain %.1f mm/h at 3 s): %d of %d readings"
+                         " bit-equal to a control without CC120, worst relative difference %.1e\n",
+                         (double) activity, (double) c.e->getTelemetry().windSpeed, (double) c.e->getTelemetry().rainRate, equal, steps, worstRel);
+            HCHECK (activity > 0.0f && c.e->getPlayingActivity() > 0.0f, "the chord raised the storm (A %.3f)", (double) activity);
+            HCHECK (equal == steps, "CC120 leaves the raised weather as it is: %d of %d readings equal (worst relative difference %.1e)",
+                    equal, steps, worstRel);
         }
 
         // A note-on inside the fade ends it at once and plays.

@@ -563,6 +563,27 @@ void runState()
         CHECK (worst <= 1.0e-6, "round-trip error %.2e", worst);
     }
 
+    // Audio Unit order: JUCE sorts AU parameters by version hint, then by a hash of the id, so a parameter added later
+    // with hint 1 would sit among the original 27 and shift their indices in Logic and GarageBand. The 27 original ids
+    // keep hint 1; storm_follow (arrived in state v2) takes 2 and so sorts after them.
+    {
+        Proc p;
+        int hint1 = 0, hint2 = 0, other = 0;
+        for (auto* param : p.getParameters())
+        {
+            const auto* withId = dynamic_cast<const juce::AudioProcessorParameterWithID*> (param);
+            CHECK (withId != nullptr, "every parameter has an id");
+            if (withId == nullptr)
+                continue;
+            const bool follow = withId->paramID == "storm_follow";
+            const int hint = param->getVersionHint();
+            CHECK (hint == (follow ? 2 : 1), "%s: version hint %d (want %d)", withId->paramID.toRawUTF8(), hint, follow ? 2 : 1);
+            (hint == 1 ? hint1 : hint == 2 ? hint2 : other)++;
+        }
+        CHECK (hint1 == 27 && hint2 == 1 && other == 0, "27 parameters at hint 1, storm_follow at 2 (%d, %d, %d)", hint1, hint2, other);
+        std::printf ("  version hints: %d at 1, %d at 2\n", hint1, hint2);
+    }
+
     // The saved state carries stateVersion and pluginVersion.
     {
         Proc p;
@@ -1300,6 +1321,34 @@ void runMidi()
         CHECK (wo.levelDb (kFs, 1.2, 1.6) > -80.0, "the weather keeps sounding after CC120 (%.1f dB)", wo.levelDb (kFs, 1.2, 1.6));
         matchesEngine ("CC120 with the weather", ev, 1.6, 512, true);
         std::printf ("  CC120: exactly silent 5 ms later, weather %.1f dB afterwards\n", wo.levelDb (kFs, 1.2, 1.6));
+
+        // CC120 does not touch the weather: against a control with the same notes and no CC120, the storm the playing
+        // raised (telemetry wind speed and rain rate) is the same over the 2 s after it.
+        {
+            std::vector<Event> noCc;
+            for (const auto& e : ev)
+                if (e.sample != t0)
+                    noCc.push_back (e);
+            Host f (true), c (true);
+            renderProcessor (f.p, t0 + samples (0.1), 512, ev);
+            renderProcessor (c.p, t0 + samples (0.1), 512, noCc);
+            auto bitEqual = [] (float x, float y) { return std::memcmp (&x, &y, sizeof x) == 0; };
+            int steps = 0, equal = 0;
+            for (int k = 0; k < 8; ++k)
+            {
+                renderProcessor (f.p, samples (0.25), 512, {});
+                renderProcessor (c.p, samples (0.25), 512, {});
+                ++steps;
+                equal += (bitEqual (f.p.getTelemetry().windSpeed.load(), c.p.getTelemetry().windSpeed.load())
+                          && bitEqual (f.p.getTelemetry().rainRate.load(), c.p.getTelemetry().rainRate.load())) ? 1 : 0;
+            }
+            CHECK (c.p.getTelemetry().rainRate.load() > 8.0f, "the control's playing raised the rain (%.1f mm/h, wind %.2f m/s)",
+                   c.p.getTelemetry().rainRate.load(), c.p.getTelemetry().windSpeed.load());
+            CHECK (equal == steps, "CC120 leaves the raised weather as it is: %d of %d telemetry readings equal to a control without it",
+                   equal, steps);
+            std::printf ("  CC120: wind %.2f m/s, rain %.1f mm/h 2 s later; %d of %d readings equal to a control without CC120\n",
+                         f.p.getTelemetry().windSpeed.load(), f.p.getTelemetry().rainRate.load(), equal, steps);
+        }
     }
 
     // CC123: every key released, pedals lifted, no voice held after. CC121: pedals up, held keys keep sounding.
@@ -1588,6 +1637,30 @@ void runUiKeyboard()
         CHECK (! a.p.queueUiNoteOff (60) && ! a.p.queueUiNoteOff (61), "a key the keyboard does not hold has nothing to release");
     }
 
+    // Eight UI notes read in one block raise the storm like eight MIDI notes at its sample 0 (Storm Follow at its default):
+    // the telemetry wind speed and rain rate rise against a control without notes, and the render is bit-identical.
+    {
+        Host ui (true), midi (true), control (true);
+        std::vector<Event> eight;
+        for (int k = 0; k < 8; ++k)
+        {
+            CHECK (ui.p.queueUiNoteOn (48 + 4 * k, 100), "a UI note is queued");
+            eight.push_back ({ 0, on (1, 48 + 4 * k, 100) });
+        }
+        const auto viaUi = renderProcessor (ui.p, samples (0.6), 512, {});
+        const auto viaMidi = renderProcessor (midi.p, samples (0.6), 512, eight);
+        renderProcessor (control.p, samples (0.6), 512, {});
+        const float uiWind = ui.p.getTelemetry().windSpeed.load(), uiRain = ui.p.getTelemetry().rainRate.load();
+        const float ctlWind = control.p.getTelemetry().windSpeed.load(), ctlRain = control.p.getTelemetry().rainRate.load();
+        std::printf ("  eight UI notes (V100): wind %.2f m/s, rain %.1f mm/h at 0.6 s, against %.2f m/s and %.1f mm/h without notes\n",
+                     uiWind, uiRain, ctlWind, ctlRain);
+        CHECK (uiWind > ctlWind * 1.1f && uiRain > ctlRain * 2.0f, "eight UI notes raise the storm (wind %.2f against %.2f m/s, rain %.1f against %.1f mm/h)",
+               uiWind, ctlWind, uiRain, ctlRain);
+        CHECK (viaUi.same (viaMidi), "eight UI notes render bit-identically to eight MIDI notes at the block's sample 0 (diff %.2e)", viaUi.maxDiff (viaMidi));
+        const float midiWind = midi.p.getTelemetry().windSpeed.load();
+        CHECK (std::memcmp (&uiWind, &midiWind, sizeof (float)) == 0, "and the same wind speed (%.4f against %.4f)", uiWind, midiWind);
+    }
+
     // The order at sample 0: the host's events there first, then the UI's notes in theirs; later host events stay put.
     {
         Host a, b;
@@ -1847,17 +1920,55 @@ std::vector<Event> heldChord()
     return ev;
 }
 
-/** A processor with the weather at its defaults and `id` at `value`, prepared for blocks of `block`. */
-std::unique_ptr<Proc> preparedWith (const char* id, float value, int block)
+/** A processor with the weather at its defaults and `id` at `value` (Storm Follow at its default 0.5, unless `id` is
+    storm_follow), prepared for blocks of `block`. With `activity` >= 0 it is the weather-alone reference beside the chord:
+    no note plays there, so it is given the chord's storm instead: Storm Follow 0, and the wind speed and rain rate it
+    has (the jumped value's, whichever parameter is jumped) passed through the engine's own law at the follow the
+    scenario has and that activity. */
+std::unique_ptr<Proc> preparedWith (const char* id, float value, int block, float activity = -1.0f)
 {
     auto p = std::make_unique<Proc>();
-    // Storm Follow 0 (but for its own jump): the weather's own level beside the chord is measured on the
-    // weather-alone renders, where no note raises the storm, so the chord's storm must not be raised either.
-    setParam (*p, "storm_follow", 0.0f);
     setParam (*p, id, value);
+    if (activity >= 0.0f)
+    {
+        const float follow = getPlain (*p, "storm_follow");
+        setParam (*p, "wind_speed", petrichor::atmos::stormFollowWind (getPlain (*p, "wind_speed"), follow, activity));
+        setParam (*p, "rain_rate", petrichor::atmos::stormFollowRain (getPlain (*p, "rain_rate"), follow, activity));
+        setParam (*p, "storm_follow", 0.0f);
+    }
     p->setPlayConfigDetails (0, 2, kFs, block);
     p->prepareToPlay (kFs, block);
     return p;
+}
+
+/** The playing activity A of heldChord() at `seconds`: open-loop (note-ons alone), read from an engine that plays the
+    chord's notes. */
+float chordActivityAt (double seconds)
+{
+    petrichor::PetrichorEngine e;
+    e.setParams (petrichor::EngineParams{});
+    e.prepare (kFs, 512);
+    std::vector<float> l (512), r (512);
+    size_t pos = 0;
+    auto advance = [&] (size_t to)
+    {
+        while (pos < to)
+        {
+            const size_t n = std::min<size_t> (512, to - pos);
+            e.process (l.data(), r.data(), (int) n);
+            pos += n;
+        }
+    };
+    advance (960);
+    e.setSustainPedal (true);
+    int i = 0;
+    for (int key : { 36, 48, 55, 60, 64, 67, 76 })
+    {
+        advance ((size_t) (2400 + 37 * i++));
+        e.noteOn (key, 96);
+    }
+    advance ((size_t) std::llround (seconds * kFs));
+    return e.getPlayingActivity();
 }
 
 /** A host's loop on two threads: an audio thread renders `total` samples in blocks of `block` after a first block of
@@ -1954,6 +2065,8 @@ void runHostAutomation()
     // criterion and its negative control less sensitive.
     const size_t weatherBefore = (size_t) samples (0.5), weatherAfter = (size_t) samples (0.16);
     const auto chord = heldChord();
+    const float chordActivity = chordActivityAt ((double) jumpAt / kFs);
+    std::printf ("  chord activity A at the jump (1.0 s): %.3f; the weather-alone reference gets the same storm\n", (double) chordActivity);
     int cases = 0, clicks = 0, syncMismatch = 0, raceUnmatched = 0, insideBlock = 0;
     int splicesReal = 0, splicesCaught = 0, splicesFlagged = 0;
     long audioAllocations = 0;
@@ -1970,7 +2083,7 @@ void runHostAutomation()
             for (int v = 0; v < 2; ++v)
             {
                 constant[v] = renderProcessor (*preparedWith (spec.id, values[v], block), total, block, chord, nullptr, firstBlock);
-                weatherAlone[v] = renderProcessor (*preparedWith (spec.id, values[v], block), total, block, {}, nullptr, firstBlock);
+                weatherAlone[v] = renderProcessor (*preparedWith (spec.id, values[v], block, chordActivity), total, block, {}, nullptr, firstBlock);
             }
             // The offline render with the jump at the start of the block that starts at sample `at`.
             auto offlineJump = [&] (int from, int to, int at)

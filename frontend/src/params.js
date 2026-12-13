@@ -84,8 +84,8 @@ export const PARAMS = [
     desc: "Output gain after the whole storm." },
 
   // Storm (appended last, as in Parameters.h; shown in the Rain panel)
-  { id: "storm_follow", name: "Storm Follow", short: "Storm", unit: "", min: 0, max: 1, def: 0.5, centre: 0, group: "rain",
-    desc: "How much the storm follows your playing: harder and faster playing raises the wind (up to ×2) and the rain (up to ×10) over a second or two, and they calm over several seconds when you stop. Acts on Overlay and Fuse alike. 0: the storm ignores the playing." },
+  { id: "storm_follow", name: "Storm Follow", short: "Storm Follow", unit: "", min: 0, max: 1, def: 0.5, centre: 0, group: "rain",
+    desc: "How much the storm follows your playing: at full, harder and faster playing raises the wind (up to ×2) and the rain (up to ×10) over a second or two, and they calm over several seconds when you stop. Acts on Overlay and Fuse alike. 0: the storm ignores the playing." },
 ];
 
 export const PARAM_BY_ID = Object.fromEntries(PARAMS.map((p) => [p.id, p]));
@@ -97,7 +97,7 @@ export const GROUPS = [
     long: "Velocity is distance, x ∝ (127 − V): hard hits are a bright overhead crack, soft hits arrive darker. Below middle C the thunder's rumble then rolls through the string for a few seconds: its pitch sags and its tone darkens with each swell, with no sound of its own." },
   { id: "wind", title: "Wind", accent: "mist", cols: 3,
     caption: "Fused notes bend like wind pitch, f ∝ U",
-    long: "Overlay: hear the wind itself. Fuse: Kolmogorov turbulence bends each note's pitch and timbre the way wind bends a whistle; each key moves at its Strouhal rate f = St U / L, low keys slowly, high keys fast." },
+    long: "Overlay: hear the wind itself. Fuse: Kolmogorov turbulence bends each note's pitch and timbre the way wind bends a whistle; each key moves at its Strouhal rate f = St U / L, low keys slowly, high keys fast. Storm Follow (in the Rain panel) raises the wind with your playing." },
   { id: "rain", title: "Rain", accent: "rain", cols: 3,
     caption: "Gusts raise R; Λ = 4.1 R^−0.21",
     long: "Marshall-Palmer rain driven by the wind's gusts. Overlay: a texture layer beside the piano that follows its playing. Fuse: rain inside the notes, a shimmer of the partials' pitch where the drops land. Storm Follow raises the wind and rain with your playing." },

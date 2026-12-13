@@ -5,6 +5,7 @@
  #include <JuceHeader.h>
 #endif
 #include <array>
+#include <string_view>
 #include "PetrichorEngine.h"
 
 namespace petrichor::params
@@ -80,6 +81,18 @@ inline constexpr LegacyValue kLegacyValues[] = {
     { "storm_follow", 2, 0.0f },   // before v2 the storm did not follow the playing
 };
 
+/** The version hint of a parameter's `ParameterID`. JUCE sorts Audio Unit parameters by version hint, then by a hash of
+    the id (juce_AudioProcessorParameter.h), so a parameter added with hint 1 would land among the original 27 and shift
+    their indices in Logic and GarageBand. The original 27 keep hint 1; a later one takes the state version it arrived in
+    (kLegacyValues[].sinceVersion), which sorts it after them. The one place that decides it. */
+inline int versionHintFor (std::string_view id)
+{
+    for (const auto& legacy : kLegacyValues)
+        if (id == legacy.id)
+            return legacy.sinceVersion;
+    return 1;
+}
+
 #if ! defined (PETRICHOR_SPECS_ONLY)
 inline juce::NormalisableRange<float> rangeFor (const Spec& s)
 {
@@ -112,7 +125,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
         };
 
         layout.add (std::make_unique<juce::AudioParameterFloat> (
-            juce::ParameterID { s.id, 1 }, s.name, rangeFor (s), s.defaultValue,
+            juce::ParameterID { s.id, versionHintFor (s.id) }, s.name, rangeFor (s), s.defaultValue,
             juce::AudioParameterFloatAttributes().withLabel (unit)
                                                  .withStringFromValueFunction (toText)
                                                  .withValueFromStringFunction (fromText)));
