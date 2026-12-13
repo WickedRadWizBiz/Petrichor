@@ -3,7 +3,8 @@
 // Fitted so that II's ISO 532-1 loudness (Zwicker, mosqito 1.2.1, N5 over the first 1 s, mono sum at width 0,
 // 0 dBFS RMS = 100 dB SPL, bare notes) equals Piano I's (smoothed over keys, local-linear, +-6 keys) plus kOffsetPhon,
 // the one global offset set from played passages (Tools/check_loudness.py, gate L6; README).
-// Initial table (--init): II's trims before L1 (keyLoudnessTrim + the by-ear tine trim), Delta 0.
+// Fitted 2026-12-13 against Tools/data/piano1_loudness.json; offset T = +0.00 phon.
+// Residuals at the fit points (phon, the table's own interpolation): V30 0.90, V50 0.24, V80 0.00, V110 0.19, V127 0.52.
 #pragma once
 
 namespace petrichor
@@ -14,31 +15,31 @@ constexpr float kOffsetPhon = +0.00f;   // the target is Piano I's smoothed loud
 constexpr int kKeyStep80 = 3;               // L80 anchors: keys 21, 21 + step, ..., 108
 constexpr int kKeyAnchors80 = 30;
 constexpr float kLevel80Db[kKeyAnchors80] = {
-    +9.000f, +8.310f, +7.621f, +6.931f, +6.241f, +5.552f, +4.862f, +4.172f, +3.483f, +2.793f,
-    +2.103f, +1.678f, +1.298f, +0.919f, +0.599f, +0.283f, -0.034f, -0.351f, -0.667f, -0.984f,
-    -1.300f, -1.617f, -1.934f, -2.250f, -2.567f, -2.884f, -3.200f, -3.517f, -3.833f, -4.150f,
+    +11.639f, +11.285f, +10.287f, +10.236f, +10.772f, +10.603f, +10.693f, +10.781f, +12.274f, +12.162f,
+    +11.287f, +10.719f, +12.680f, +13.004f, +13.040f, +10.360f, +10.234f, +8.022f, +6.524f, +5.021f,
+    +7.113f, +7.844f, +6.973f, +2.825f, +1.801f, +2.135f, +1.156f, -1.571f, -1.050f, -0.705f,
 };
 constexpr int kVelKeyAnchors = 16;
 constexpr int kVelKeys[kVelKeyAnchors] = { 21, 27, 33, 39, 45, 51, 57, 63, 69, 75, 81, 87, 93, 99, 105, 108 };
 constexpr int kVelAnchorCount = 5;
 constexpr float kVelAnchors[kVelAnchorCount] = { 30.0f, 50.0f, 80.0f, 110.0f, 127.0f };
 constexpr float kDeltaDb[kVelKeyAnchors][kVelAnchorCount] = {   // V30, V50, V80 (0), V110, V127
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 21
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 27
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 33
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 39
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 45
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 51
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 57
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 63
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 69
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 75
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 81
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 87
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 93
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 99
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 105
-    { +0.000f, +0.000f, +0.000f, +0.000f, +0.000f },   // key 108
+    { -1.044f, +1.838f, +0.000f, -1.060f, -1.091f },   // key 21
+    { +0.453f, +1.689f, +0.000f, -0.516f, -0.680f },   // key 27
+    { -1.432f, +2.116f, +0.000f, -0.051f, -0.078f },   // key 33
+    { -1.222f, +2.078f, +0.000f, +0.238f, +0.503f },   // key 39
+    { -0.809f, +1.699f, +0.000f, +0.372f, +0.861f },   // key 45
+    { -2.008f, +1.482f, +0.000f, +0.073f, +1.246f },   // key 51
+    { -5.188f, -0.208f, +0.000f, +1.041f, +1.333f },   // key 57
+    { -3.752f, +0.465f, +0.000f, +0.492f, +0.278f },   // key 63
+    { -5.484f, +1.162f, +0.000f, +0.867f, +1.701f },   // key 69
+    { -2.290f, +0.723f, +0.000f, +1.547f, +2.986f },   // key 75
+    { -4.358f, -0.693f, +0.000f, +0.894f, +2.068f },   // key 81
+    { -3.240f, +0.144f, +0.000f, +0.617f, +1.206f },   // key 87
+    { -1.464f, +0.553f, +0.000f, +1.410f, +2.413f },   // key 93
+    { -0.684f, +0.538f, +0.000f, +0.442f, +1.394f },   // key 99
+    { -0.734f, +1.076f, +0.000f, +1.180f, +2.813f },   // key 105
+    { +1.593f, +2.197f, +0.000f, +0.857f, +1.624f },   // key 108
 };
 } // namespace tine
 } // namespace petrichor
