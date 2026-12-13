@@ -6,6 +6,7 @@
 #include "PianoBody.h"
 #include "PianoModel.h"
 #include "StormWind.h"
+#include "TineLevelTable.h"
 
 namespace petrichor
 {
@@ -191,6 +192,11 @@ public:
     static float stretchCents (int midiKey) noexcept;
     static float promptT60 (int midiKey) noexcept;
 
+    /** Piano II's level (dB) for a key and velocity, applied to its drive (prompt, aftersound, bell, crack, knock): a
+        table fitted by Tools/fit_tine_level.py so that II's ISO 532-1 loudness follows Piano I's smoothed curve plus
+        one global offset (TineLevelTable.h, generated). */
+    static float tineLevelDb (int midiKey, float velocity01) noexcept;
+
     /** Piano I's one global gain from the model's recording units to the output (dB); see PianoVoice.cpp. */
     static float modelGainDb() noexcept;
 
@@ -218,6 +224,7 @@ private:
     {
         float corner = 0, cornerMeasured = 0, cornerRef = 0, order = 2.0f, orderRef = 2.0f;
         float impulse = 0, impulseMeasured = 0, feltRef = 0, strikePoint = 0.12f, kNorm = 0;
+        float tineLevelDb = 0, tineGain = 1.0f;   // II's level (tineLevelDb()), in its drive
     };
 
     void  strikeLegacy (int midiKey, int k, float v, float c, const HammerSetup& h, const StrikeSettings& s,

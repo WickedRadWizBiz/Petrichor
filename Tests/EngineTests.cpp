@@ -2362,6 +2362,181 @@ void testPianoCharacter()
     CHECK (ringing > 1.05 * dry, "free strings ring along");
 }
 
+/** Piano II's level (L1): II matches Piano I's smoothed ISO 532-1 loudness (Tools/check_loudness.py, README "Loudness
+    calibration"); here the engine-side facts that stay checkable without mosqito. */
+void testPianoIILevel()
+{
+    std::printf ("Piano II level (tineLevelDb): pinned curve, dynamics, headroom, bass spectrum\n");
+    // The --calibrate meter (2 x one-pole HP at 100 Hz, RMS of 0.5 s, mono, width 0): dB.
+    auto meter = [] (int key, int vel, float character) {
+        PetrichorEngine e;
+        e.prepare (kFs, 256);
+        EngineParams p = dryParams();
+        p.resonance = 0.0f;
+        p.character = character;
+        e.setParams (p);
+        std::vector<float> l, r;
+        render (e, 0.5, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, vel); });
+        OnePoleHP h1, h2;
+        h1.setCutoff (100.0f, (float) kFs);
+        h2.setCutoff (100.0f, (float) kFs);
+        double sum = 0.0;
+        for (size_t i = 0; i < l.size(); ++i)
+        {
+            const float y = h2.process (h1.process (0.5f * (l[i] + r[i])));
+            sum += (double) y * y;
+        }
+        return 10.0 * std::log10 (sum / (double) l.size() + 1e-20);
+    };
+
+    // (a) the pinned curve: the values this engine gave after L1 (the ISO 532-1 match is Tools/check_loudness.py's)
+    {
+        struct Pin { int key, vel; double db; };
+        static const Pin pins[] = {
+            { 21, 80, -29.97 },
+            { 27, 80, -30.81 },
+            { 33, 80, -30.88 },
+            { 39, 80, -29.88 },
+            { 45, 80, -29.03 },
+            { 51, 80, -28.23 },
+            { 57, 80, -26.75 },
+            { 63, 80, -24.88 },
+            { 69, 80, -28.47 },
+            { 75, 80, -31.68 },
+            { 81, 80, -31.12 },
+            { 87, 80, -31.39 },
+            { 93, 80, -36.77 },
+            { 99, 80, -38.81 },
+            { 105, 80, -40.08 },
+            { 108, 80, -40.89 },
+            { 21, 30, -39.80 },
+            { 45, 30, -38.61 },
+            { 60, 30, -37.90 },
+            { 84, 30, -44.27 },
+            { 108, 30, -51.87 },
+            { 21, 127, -26.08 },
+            { 45, 127, -24.03 },
+            { 60, 127, -21.16 },
+            { 84, 127, -24.34 },
+            { 108, 127, -31.06 },
+        };
+        double worst = 0.0;
+        for (const auto& pin : pins)
+            worst = std::max (worst, std::abs (meter (pin.key, pin.vel, 1.0f) - pin.db));
+        std::printf ("  pinned --calibrate 1 curve: worst deviation %.3f dB over %d points\n", worst, (int) (sizeof (pins) / sizeof (pins[0])));
+        CHECK (worst <= 0.3, "II's level curve moved (re-run Tools/check_loudness.py, then re-pin)");
+    }
+
+    // (b) tineLevelDb is finite and smooth
+    {
+        bool finite = true;
+        double step = 0.0;
+        for (int k = 0; k <= 127; ++k)
+            for (int v = 1; v <= 127; ++v)
+                finite = finite && std::isfinite (PianoVoice::tineLevelDb (k, (float) v / 127.0f));
+        // adjacent keys at every anchor velocity differ by at most 1 dB, and the V80 curve is smooth (rms second difference)
+        for (int v : { 30, 50, 80, 110, 127 })
+            for (int k = 21; k < 108; ++k)
+                step = std::max (step, (double) std::abs (PianoVoice::tineLevelDb (k + 1, (float) v / 127.0f) - PianoVoice::tineLevelDb (k, (float) v / 127.0f)));
+        double sum2 = 0.0;
+        for (int k = 21; k + 2 <= 108; ++k)
+        {
+            const double d2 = PianoVoice::tineLevelDb (k + 2, 80.0f / 127.0f) - 2.0 * PianoVoice::tineLevelDb (k + 1, 80.0f / 127.0f)
+                            + PianoVoice::tineLevelDb (k, 80.0f / 127.0f);
+            sum2 += d2 * d2;
+        }
+        const double rms2 = std::sqrt (sum2 / 86.0);
+        std::printf ("  tineLevelDb: finite %d, largest step between adjacent keys %.2f dB, V80 rms second difference %.3f dB\n", finite ? 1 : 0, step, rms2);
+        CHECK (finite, "tineLevelDb is finite at every key and velocity");
+        // the table is smoothed across keys like Piano I's curve: no copy of the loudness model's band-edge staircase
+        CHECK (step <= 1.0, "tineLevelDb changes by at most 1 dB between adjacent keys at V30/50/80/110/127");
+        CHECK (rms2 <= 0.2, "tineLevelDb at V80 has an rms second difference of at most 0.2 dB");
+    }
+
+    // (c) dynamics: the level rises with velocity at every pinned key
+    {
+        bool monotone = true;
+        for (int k : { 21, 45, 60, 84, 108 })
+        {
+            const double a = meter (k, 30, 1.0f), b = meter (k, 80, 1.0f), c = meter (k, 127, 1.0f);
+            std::printf ("  key %3d: V30 %.1f, V80 %.1f, V127 %.1f dB\n", k, a, b, c);
+            monotone = monotone && a < b && b < c;
+        }
+        CHECK (monotone, "II's level rises with velocity");
+    }
+
+    // (d) headroom: II's V127 per-channel peak at the factory width is no higher than Piano I's loudest
+    {
+        auto peak = [] (int key, float character) {
+            PetrichorEngine e;
+            EngineParams p = dryParams();
+            p.resonance = 0.0f;
+            p.stereoWidth = 0.7f;
+            p.masterDb = -12.0f;
+            p.character = character;
+            e.setParams (p);   // before prepare(): the smoothed gains start settled at these values
+            e.prepare (kFs, 256);
+            e.setParams (p);
+            std::vector<float> l, r;
+            render (e, 1.0, l, r, [&] (size_t pos) { if (pos == 0) e.noteOn (key, 127); });
+            float m = 0.0f;
+            for (size_t i = 0; i < l.size(); ++i)
+                m = std::max ({ m, std::abs (l[i]), std::abs (r[i]) });
+            return (double) m * 3.98107;   // back to master 0 dB (below the knee the master is linear)
+        };
+        double capI = 0.0, worstII = 0.0;
+        for (int k = 83; k <= 88; ++k)
+            capI = std::max (capI, peak (k, 0.0f));
+        int kWorst = 0;
+        for (int k = 21; k <= 108; k += 3)
+        {
+            const double pk = peak (k, 1.0f);
+            if (pk > worstII) { worstII = pk; kWorst = k; }
+        }
+        std::printf ("  V127 peak per channel at width 0.7: II %.3f (key %d), Piano I's loudest region %.3f\n", worstII, kWorst, capI);
+        CHECK (worstII <= capI, "II's loudest single note peaks no higher than Piano I's");
+    }
+
+    // (e) the bass spectrum: below C4 the bark counts in frequency, so A0's 4th partial stands well above its
+    //     (cabinet-filtered) fundamental; from C4 up the law is the per-partial one it always was
+    {
+        auto partials = [] (int key, double f1, int n) {
+            PianoVoice v;
+            v.prepare (kFs, 3);
+            StrikeSettings s;
+            s.character = 1.0f;
+            s.crackLevel = 0.0f;
+            s.multipath = 0.0f;
+            s.absorption = 0.0f;
+            v.strike (key, 80.0f / 127.0f, s);
+            std::vector<float> out ((size_t) (1.5 * kFs));
+            WindState calm;
+            VoiceWindSettings ws;
+            for (size_t pos = 0; pos < out.size(); pos += 32)
+            {
+                v.controlTick (calm, ws, 0.0f, 32.0f / (float) kFs);
+                v.render (out.data() + pos, (int) std::min<size_t> (32, out.size() - pos));
+            }
+            const size_t nfft = 1 << 16;
+            const auto m = magnitudeSpectrum (out, 500, nfft);
+            std::vector<double> a;
+            for (int i = 1; i <= n; ++i)
+            {
+                const double fi = peakHz (m, kFs, nfft, i * f1 * 0.97, i * f1 * 1.03);
+                a.push_back (m[(size_t) std::lround (fi * (double) nfft / kFs)]);
+            }
+            return a;
+        };
+        const auto bass = partials (21, 27.5, 4);
+        const double fourth = 20.0 * std::log10 (bass[3] / bass[0]);
+        const auto mid = partials (60, 261.63, 2);
+        const double second = 20.0 * std::log10 (mid[1] / mid[0]);
+        std::printf ("  A0 V80: 4th partial %.1f dB re the fundamental; C4: 2nd/1st %.1f dB\n", fourth, second);
+        CHECK (fourth >= 8.0, "II's low notes carry their upper partials (A0: the 4th stands 8 dB above the fundamental)");
+        CHECK (std::abs (second - (-18.4)) <= 0.7, "C4's 2nd partial keeps the bark law it had (-18.4 dB re the fundamental)");
+    }
+}
+
 void testStabilityAndSilence()
 {
     std::printf ("Engine stability\n");
@@ -3259,6 +3434,7 @@ int main (int argc, char** argv)
     RUN (testRainOverlayAndFuse);
     RUN (testStormFollow);
     RUN (testPianoCharacter);
+    RUN (testPianoIILevel);
     RUN (testPianoModelRoundTrip);
     RUN (testPianoModelCorrupt);
     RUN (testPianoModelHelpers);

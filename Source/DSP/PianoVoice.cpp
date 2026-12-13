@@ -126,6 +126,56 @@ namespace
         return dbToGain (9.0f * std::max (0.0f, kNorm - 0.35f));
     }
 
+    /** Mid-morph lift: halfway between I and II the unpaired parts of each (I's body bank and strike modes at 1 - c,
+        II's extra partials at c) add as two uncorrelated halves and sag under the straight line between the ends
+        (Tools/check_loudness.py L3: median deviation at c = 0.5 over V30/80/127, -1.97 phon with mu = 0 at T = 0).
+        mu centres it (+0.10 phon at T = -5.6). Both shares are scaled by 1 + mu 4c (1 - c): exactly 1 at c = 0 and
+        c = 1, so Piano I and the pure tine are untouched. */
+    constexpr float kMorphLift = 0.144f;
+    inline float morphWeight (float c) noexcept
+    {
+        return 1.0f + kMorphLift * 4.0f * c * (1.0f - c);
+    }
+
+    /** II's spectral law (strikeLegacy and strikeModel share it). Below C4 a tine's pickup bark and its partials'
+        decay count in frequency, not in partial number: e_k = min (1, 2^((k - 60) / 12)) (0.105 at A0), so a low
+        tine's bark reaches the frequencies C4's does (a Rhodes bass growl). From C4 up e_k is exactly 1: the law
+        is the per-partial one II always had. */
+    inline float tineExponent (int key) noexcept
+    {
+        return std::min (1.0f, std::exp2 ((float) (key - 60) / 12.0f));
+    }
+
+    /** A speaker cabinet's low cut on II's partials: second-order high-pass at 100 Hz, |H| = (f/100)^2 / sqrt (1 + (f/100)^4)
+        (-26 dB at A0's fundamental, -0.09 dB at C4). It keeps the bass's growl out of the sub-audio. */
+    inline float tineCabinet (float hz) noexcept
+    {
+        const float r = (hz / 100.0f) * (hz / 100.0f);
+        return r / std::sqrt (1.0f + r * r);
+    }
+
+    /** II's partial n (frequency fHz) before normalisation: the bark b^((n-1) e_k) / sqrt (n), the pickup's warm 2 kHz
+        roll-off and the cabinet. */
+    inline float tinePartialShape (int n, float bark, float e, float fHz) noexcept
+    {
+        return (n == 1 ? 1.0f : std::pow (bark, (float) (n - 1) * e) / std::sqrt ((float) n))
+             / std::sqrt (1.0f + (fHz / 2000.0f) * (fHz / 2000.0f)) * tineCabinet (fHz);
+    }
+
+    /** II's prompt decay rate of partial n: sigma_1 (1 + 0.9 (n - 1) e_k) (below C4 in frequency, like the bark). */
+    inline float tineSigma (float sigma1, int n, float e) noexcept
+    {
+        return sigma1 * (1.0f + 0.9f * (float) (n - 1) * e);
+    }
+
+    /** II's partial phase: 0 for the fundamental, hashed per key above (salt 700 + n; 7, 100 + n and 300 + n are taken).
+        A phase-aligned harmonic series is a pulse train: with the bass growl it peaked twice as high at the same
+        loudness. Phase is not heard on resolved partials. */
+    inline float tinePhase (int key, int n) noexcept
+    {
+        return n == 1 ? 0.0f : kTwoPi * hash01 ((uint32_t) key, 700u + (uint32_t) n);
+    }
+
     /** Magnitude of a second-order band-pass centred on centreHz. */
     inline float bandPassMagnitude (float hz, float centreHz, float q) noexcept
     {
@@ -176,6 +226,31 @@ float PianoVoice::promptT60 (int midiKey) noexcept
 float PianoVoice::modelGainDb() noexcept
 {
     return kModelGainDb;
+}
+
+float PianoVoice::tineLevelDb (int midiKey, float velocity01) noexcept
+{
+    // L (k, V) = L80 (k) + Delta (k, V): L80 piecewise linear over keys, Delta bilinear over its key anchors and ln V
+    // (0 at V80, held at its V30 value below V30). The tables are generated (TineLevelTable.h).
+    using namespace tine;
+    const int k = std::clamp (midiKey, kLowestKey, kHighestKey);
+    const float pos = (float) (k - kLowestKey) / (float) kKeyStep80;
+    const int i = std::min ((int) pos, kKeyAnchors80 - 2);
+    const float level80 = lerpf (kLevel80Db[i], kLevel80Db[i + 1], pos - (float) i);
+
+    int j = 0;
+    while (j < kVelKeyAnchors - 2 && k > kVelKeys[j + 1])
+        ++j;
+    const float kt = (float) (k - kVelKeys[j]) / (float) (kVelKeys[j + 1] - kVelKeys[j]);
+
+    const float vel = clampf (velocity01 * 127.0f, kVelAnchors[0], kVelAnchors[kVelAnchorCount - 1]);
+    int q = 0;
+    while (q < kVelAnchorCount - 2 && vel > kVelAnchors[q + 1])
+        ++q;
+    const float vt = std::log (vel / kVelAnchors[q]) / std::log (kVelAnchors[q + 1] / kVelAnchors[q]);
+    const float d0 = lerpf (kDeltaDb[j][q], kDeltaDb[j + 1][q], kt);
+    const float d1 = lerpf (kDeltaDb[j][q + 1], kDeltaDb[j + 1][q + 1], kt);
+    return level80 + lerpf (d0, d1, vt);
 }
 
 //==============================================================================
@@ -301,23 +376,23 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
     h.orderRef = lerpf (2.6f - 0.9f * 0.63f, 2.4f, c);
     h.impulse = v * (s.softPedal ? 0.75f : 1.0f);
     h.impulseMeasured = v;
+    // II's level is in its drive (velocity-dependent, so a re-strike never rescales the old ring), fitted to Piano I's
+    // ISO 532-1 loudness (tineLevelDb(), Tools/fit_tine_level.py).
+    h.tineLevelDb = tineLevelDb (midiKey, v);
+    h.tineGain = dbToGain (h.tineLevelDb);
 
     const float previousCentre = lastCentre, previousEmphasis = lastEmphasis, previousTilt = lastTilt;
 
-    // II's own balance: a tine's bass lives in its fundamental, and its treble is a near-sine at
-    // 2-4 kHz where the ear is most sensitive - level-matched by meter it sounds piercing, so the
-    // top is trimmed by ear (about the ISO 226 equal-loudness difference) rather than by RMS.
-    const float tineTrimDb = 9.0f * std::max (0.0f, 0.45f - kNorm) / 0.45f
-                           - 10.0f * clampf ((kNorm - 0.45f) / 0.55f, 0.0f, 1.0f);
+    // II's level is in its drive (h.tineGain: tineLevelDb(), fitted to Piano I's ISO 532-1 loudness), not here.
     if (modelStrike)
     {
-        // I's level is the model's absolute one (x the global gain, folded into its amplitudes); II keeps its trims.
-        outputGain = 0.1f * dbToGain (c * (gainToDb (keyLoudnessTrim (kNorm)) + tineTrimDb));
+        // I's level is the model's absolute one (x the global gain, folded into its amplitudes).
+        outputGain = 0.1f;
     }
     else
     {
-        const float trimI = gainToDb (keyLoudnessTrim (kNorm));
-        outputGain = 0.1f * dbToGain ((1.0f - c) * trimI + c * (gainToDb (keyLoudnessTrim (kNorm)) + tineTrimDb));
+        // The analytic fallback I keeps its by-meter key trim.
+        outputGain = 0.1f * dbToGain ((1.0f - c) * gainToDb (keyLoudnessTrim (kNorm)));
     }
 
     //==========================================================================
@@ -372,7 +447,9 @@ void PianoVoice::strike (int midiKey, float velocity01, const StrikeSettings& s)
 
     // II's soundboard knock.
     {
-        const float knock = std::max (s.crackLevel, 0.0f) * h.impulse * 0.3f * (1.0f - 0.6f * c) * (modelStrike ? c : 1.0f);
+        // at II's level (in the drive), so the knock-to-note balance is II's own
+        const float knock = std::max (s.crackLevel, 0.0f) * h.impulse * 0.3f * (1.0f - 0.6f * c)
+                          * (modelStrike ? c * h.tineGain : dbToGain (c * h.tineLevelDb));
         const float tauThump = 0.035f * (1.0f - 0.5f * kNorm);
         const float thumpHz = 70.0f + 90.0f * kNorm;
         const float rho = std::exp (-1.0f / (tauThump * fs));
@@ -434,6 +511,8 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
                           / std::sqrt (1.0f + (bellHzNominal / 3500.0f) * (bellHzNominal / 3500.0f));
     constexpr float tineAfterLevel = 0.18f, tineAfterDecay = 0.75f;
     const float stereoPair = 0.22f + 0.33f * c; // side of the mode pair: a little for the grand, more for the tine
+    const float tineE = tineExponent (k);
+    const float tineGain = h.tineGain;
 
     // Unit-energy references for the synthetic spectra (the tine, and I's fallback), normalised
     // against the mezzo-forte hammer spectrum of this key.
@@ -447,7 +526,7 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
         const float a = comb * (r2 / (1.0f + r2)) / std::sqrt (1.0f + (fn / 6000.0f) * (fn / 6000.0f))
                       * std::pow (1.0f + (fn / feltRef) * (fn / feltRef), -0.5f * (2.6f - 0.9f * 0.63f));
         const float ft = (float) n * midiToHz ((float) midiKey, s.a4Hz);
-        const float t = (n == 1 ? 1.0f : std::pow (bark, (float) (n - 1)) / std::sqrt ((float) n)) / std::sqrt (1.0f + (ft / 2000.0f) * (ft / 2000.0f));
+        const float t = tinePartialShape (n, bark, tineE, ft);
         acousticEnergy += a * a;
         tineEnergy += t * t;
     }
@@ -464,8 +543,7 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
         const float r2 = (fn / 90.0f) * (fn / 90.0f);
         const float acoustic = comb * (r2 / (1.0f + r2)) / std::sqrt (1.0f + (fn / 6000.0f) * (fn / 6000.0f))
                              * (0.8f + 0.4f * hash01 ((uint32_t) k, 100u + (uint32_t) n)) * acousticNorm;
-        const float tineTone = 1.0f / std::sqrt (1.0f + (fTine / 2000.0f) * (fTine / 2000.0f));
-        const float tine = (n == 1 ? 1.0f : std::pow (bark, (float) (n - 1)) / std::sqrt ((float) n)) * tineTone * tineNorm;
+        const float tine = tinePartialShape (n, bark, tineE, fTine) * tineNorm;
         const float ra = acoustic * std::pow (1.0f + (fn / cornerRef) * (fn / cornerRef), -0.5f * orderRef);
         const float rt = tine * std::pow (1.0f + (fTine / cornerRef) * (fTine / cornerRef), -0.5f * orderRef)
                        + (n == 7 ? bellLevel * tineNorm : 0.0f);
@@ -495,8 +573,7 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
         const float radiation = (r2 / (1.0f + r2)) / std::sqrt (1.0f + (fSynth / 6000.0f) * (fSynth / 6000.0f));
         const float soundboard = 0.8f + 0.4f * hash01 ((uint32_t) k, 100u + (uint32_t) n);
         const float acousticShape = comb * radiation * soundboard * acousticNorm;
-        const float tineTone = 1.0f / std::sqrt (1.0f + (fTine / 2000.0f) * (fTine / 2000.0f)); // the pickup's warm roll-off
-        const float tineShape = (n == 1 ? 1.0f : std::pow (bark, (float) (n - 1)) / std::sqrt ((float) n)) * tineTone * tineNorm;
+        const float tineShape = tinePartialShape (n, bark, tineE, fTine) * tineNorm; // pickup roll-off and cabinet in it
         const float participation = (1.0f - c) * acousticShape + c * tineShape;
 
         // I (fallback): prompt amplitude, aftersound, decays and frequencies.
@@ -511,9 +588,11 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
         if (n == 1)
             fundamentalAfterSigma = sigmaIa * std::pow ((tineSigma1 * tineAfterDecay) / sigmaIa, c);
 
-        // II: the tine.
-        const float aII = tineShape * normTine * impulse * pulseShape (fTine, corner);
-        const float sigmaII = tineSigma1 * (1.0f + 0.9f * (float) (n - 1));
+        // II: the tine, at its level, in the partial's phase.
+        const float aII = tineShape * normTine * impulse * pulseShape (fTine, corner) * tineGain;
+        const float sigmaII = tineSigma (tineSigma1, n, tineE);
+        const float phiII = tinePhase (k, n);
+        const float cosII = std::cos (phiII), sinII = std::sin (phiII);
         const float centsII = 0.35f * (0.75f + 0.5f * hash01 ((uint32_t) k, 300u + (uint32_t) n));
 
         // Morph: amplitudes linearly (the aftersound as a complex amplitude), frequencies and decay
@@ -522,9 +601,9 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
                                fIa * std::pow (fTine * std::exp2 (-centsII / 2400.0f) / fIa, c) };
         float modeSigma[2] = { sigmaIp * std::pow (sigmaII / sigmaIp, c),
                                sigmaIa * std::pow (sigmaII * tineAfterDecay / sigmaIa, c) };
-        float ampRe[2] = { (1.0f - c) * aI, (1.0f - c) * aI * afterI * std::cos (phaseI) + c * aII * tineAfterLevel };
-        float ampIm[2] = { 0.0f, (1.0f - c) * aI * afterI * std::sin (phaseI) };
-        ampRe[0] += c * aII;
+        float ampRe[2] = { (1.0f - c) * aI, (1.0f - c) * aI * afterI * std::cos (phaseI) + c * aII * tineAfterLevel * cosII };
+        float ampIm[2] = { c * aII * sinII, (1.0f - c) * aI * afterI * std::sin (phaseI) + c * aII * tineAfterLevel * sinII };
+        ampRe[0] += c * aII * cosII;
 
         if (n == 7 && c > 0.0f)
         {
@@ -534,7 +613,9 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
             {
                 modeFreq[0]  = modeFreq[0] * std::pow (bellHz / modeFreq[0], c);
                 modeSigma[0] = modeSigma[0] * std::pow ((6.91f / 0.35f) / modeSigma[0], c);
-                ampRe[0] = (1.0f - c) * aI + c * bellLevel * tineNorm * normTine * impulse * pulseShape (bellHz, corner);
+                const float bellAmp = bellLevel * tineNorm * normTine * impulse * pulseShape (bellHz, corner) * tineGain;
+                ampRe[0] = (1.0f - c) * aI + c * bellAmp * cosII;
+                ampIm[0] = c * bellAmp * sinII;
             }
         }
 
@@ -587,8 +668,8 @@ void PianoVoice::strikeLegacy (int midiKey, int k, float v, float c, const Hamme
     }
 
     // The crack excites the modes by their shape, at the level it always had against a mezzo-forte
-    // felt pulse (normalised like the synthetic spectra).
-    const float crackNorm = 1.0f / std::sqrt (std::max (crackRef, 1.0e-9f));
+    // felt pulse (normalised like the synthetic spectra), and at II's level (in its drive, as the knock).
+    const float crackNorm = 1.0f / std::sqrt (std::max (crackRef, 1.0e-9f)) * dbToGain (c * h.tineLevelDb);
     for (int i = 0; i < m; ++i)
         crackDrive[i] *= crackNorm;
 
@@ -680,7 +761,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     bodyStrike.onsetSample = onsetSamples;
     bodyStrike.delaySamples = std::max (stepAt, 0);
     bodyStrike.transpose = tr;
-    bodyStrike.gain = (1.0f - c) * dbToGain (kModelGainDb);
+    bodyStrike.gain = (1.0f - c) * morphWeight (c) * dbToGain (kModelGainDb);
     bodyStrike.absorbingDistance = absorbingDistance;
     bodyStrike.impulseRatio = h.impulse / std::max (h.impulseMeasured, 1.0e-6f);
     bodyStrike.thetaCur = 1.0f / (kTwoPi * h.corner);
@@ -844,6 +925,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     const float bellLevel = (0.10f + 0.22f * v) * (1.0f - 0.75f * kNorm) / std::sqrt (1.0f + (bellHz / 3500.0f) * (bellHz / 3500.0f));
     constexpr float tineAfterLevel = 0.18f, tineAfterDecay = 0.75f;
     const float stereoPair = 0.22f + 0.33f * c;
+    const float tineE = tineExponent (k);
     const float sigma1Synth = 6.91f / (promptT60 (k) * decayScale);
     const float b3Synth = 2.6e-7f / decayScale;
 
@@ -857,7 +939,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         const float an = comb * (r2 / (1.0f + r2)) / std::sqrt (1.0f + (fn / 6000.0f) * (fn / 6000.0f))
                        * std::pow (1.0f + (fn / h.feltRef) * (fn / h.feltRef), -0.5f * (2.6f - 0.9f * 0.63f));
         const float ft = (float) p * midiToHz ((float) midiKey, s.a4Hz);
-        const float t = (p == 1 ? 1.0f : std::pow (bark, (float) (p - 1)) / std::sqrt ((float) p)) / std::sqrt (1.0f + (ft / 2000.0f) * (ft / 2000.0f));
+        const float t = tinePartialShape (p, bark, tineE, ft);
         acousticEnergy += an * an;
         tineEnergy += t * t;
     }
@@ -865,9 +947,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     const float tineNorm = 1.0f / std::sqrt (std::max (tineEnergy + bellLevel * bellLevel, 1.0e-12f));
     auto tineShapeOf = [&] (int p) noexcept
     {
-        const float fT = (float) p * fTine1;
-        const float tineTone = 1.0f / std::sqrt (1.0f + (fT / 2000.0f) * (fT / 2000.0f));
-        return (p == 1 ? 1.0f : std::pow (bark, (float) (p - 1)) / std::sqrt ((float) p)) * tineTone * tineNorm;
+        return tinePartialShape (p, bark, tineE, (float) p * fTine1) * tineNorm;
     };
     for (int p = 1; p <= partialsII; ++p)
     {
@@ -894,23 +974,24 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         const double fI = src >= 0 ? ms.freq[src] : (double) fSynth;
         const float sigI = src >= 0 ? ms.sigma[src] : (sigma1Synth + b3Synth * fSynth * fSynth) * (slot == 1 ? 0.22f : 1.0f);
         double fModeD = fI;
-        float sigMode = sigI, ampII = 0.0f;
+        float sigMode = sigI, ampII = 0.0f, phiII = 0.0f;
         if (pII > 0)
         {
             const float fT = (float) pII * fTine1;
             const float centsII = 0.35f * (0.75f + 0.5f * hash01 ((uint32_t) k, 300u + (uint32_t) pII));
-            const float sigmaII = tineSigma1 * (1.0f + 0.9f * (float) (pII - 1));
-            const float aII = tineShapeOf (pII) * normTine * impulse * pulseShape (fT, h.corner);
+            const float sigmaII = tineSigma (tineSigma1, pII, tineE);
+            const float aII = tineShapeOf (pII) * normTine * impulse * pulseShape (fT, h.corner) * h.tineGain;
             float fTarget = fT * std::exp2 ((slot == 0 ? centsII : -centsII) / 2400.0f);
             float sTarget = slot == 0 ? sigmaII : sigmaII * tineAfterDecay;
-            ampII = c * (slot == 0 ? aII : aII * tineAfterLevel);
+            ampII = c * morphWeight (c) * (slot == 0 ? aII : aII * tineAfterLevel);
             if (pII == 7 && slot == 0 && bellHz < fMax)
             {
                 // The tine's own overtone: a short, slightly inharmonic bell at the attack.
                 fTarget = bellHz;
                 sTarget = 6.91f / 0.35f;
-                ampII = c * bellLevel * tineNorm * normTine * impulse * pulseShape (bellHz, h.corner);
+                ampII = c * morphWeight (c) * bellLevel * tineNorm * normTine * impulse * pulseShape (bellHz, h.corner) * h.tineGain;
             }
+            phiII = tinePhase (k, pII);   // the bell (partial 7's prompt) takes partial 7's phase
             fModeD = fI * std::pow ((double) fTarget / fI, (double) c);
             sigMode = sigI * std::pow (sTarget / std::max (sigI, 1.0e-6f), c);
         }
@@ -935,8 +1016,8 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         octaves[m] = std::log2 (fMode / fundamentalHz);
         weight[m]  = 1.0f;
         const float delivered = std::max (impulse * pulseShape (fMode, h.corner), 1.0e-6f);
-        dIIr[m] = ampII * absorption / delivered;
-        dIIi[m] = 0.0f;
+        dIIr[m] = ampII * std::cos (phiII) * absorption / delivered;
+        dIIi[m] = ampII * std::sin (phiII) * absorption / delivered;
 
         // Shares for the crack: I's analytic participation of partial p, split over its
         // components by amplitude; II's pickup shape.
@@ -957,7 +1038,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         }
         if (pII > 0)
             shareII = tineShapeOf (pII) * (slot == 0 ? 1.0f : tineAfterLevel);
-        const float share = (1.0f - c) * shareI + c * shareII;
+        const float share = ((1.0f - c) * shareI + c * shareII) * morphWeight (c);
         crackDrive[m] = share * absorption;
         const float crackReference = share * std::pow (1.0f + (fMode / h.cornerRef) * (fMode / h.cornerRef), -0.5f * h.orderRef);
         crackRef += crackReference * crackReference;
@@ -967,7 +1048,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         ms.iiSlot[m] = slot;
         ms.decay[m] = sigMode;
         ms.hz[m] = fModeD;
-        ms.gainI[m] = src >= 0 ? (1.0f - c) * unitsI * absorption * ms.scale[src] : 0.0f;
+        ms.gainI[m] = src >= 0 ? (1.0f - c) * morphWeight (c) * unitsI * absorption * ms.scale[src] : 0.0f;
         ++m;
     }
 
@@ -1001,7 +1082,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     {
         const int src = ms.source[i];
         const cfloat fMeas (ms.fmRe[i], ms.fmIm[i]);
-        const cfloat pII = (c > 0.0f && ms.iiPartial[i] > 0) ? cfloat (dIIr[i], 0.0f) * cfloat (ms.fcRe[i], ms.fcIm[i]) : cfloat (0.0f, 0.0f);
+        const cfloat pII = (c > 0.0f && ms.iiPartial[i] > 0) ? cfloat (dIIr[i], dIIi[i]) * cfloat (ms.fcRe[i], ms.fcIm[i]) : cfloat (0.0f, 0.0f);
         cfloat S (0.0f, 0.0f), mI (0.0f, 0.0f), sI (0.0f, 0.0f), mII (0.0f, 0.0f), sII (0.0f, 0.0f), D (0.0f, 0.0f);
         if (src >= 0)
         {
@@ -1123,7 +1204,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     // The crack drives the modes by their shape, relative to the strike: per unit impulse it delivers the
     // energy the synthetic spectra are normalised to, and I's state energy per unit impulse is the model's.
     const float crackNorm = 1.0f / std::sqrt (std::max (crackRef, 1.0e-9f));
-    const float crackUnits = std::sqrt (stateEnergyI) / std::max (impulse, 1.0e-3f) + c;
+    const float crackUnits = std::sqrt (stateEnergyI) / std::max (impulse, 1.0e-3f) + c * morphWeight (c) * h.tineGain;  // II's at its level
     for (int i = 0; i < m; ++i)
         crackDrive[i] *= crackNorm * crackUnits;
 
