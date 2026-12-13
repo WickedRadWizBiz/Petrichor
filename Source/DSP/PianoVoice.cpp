@@ -127,9 +127,10 @@ namespace
     }
 
     /** Mid-morph lift: halfway between I and II the unpaired parts of each (I's body bank and strike modes at 1 - c,
-        II's extra partials at c) add as two uncorrelated halves, about 2 dB under the straight line between the ends
-        (Tools/check_loudness.py L3: median deviation -1.97 phon at c = 0.5 over V30/80/127 at T = 0; +0.80 at 0.254 with T -5.8). Both shares are scaled
-        by 1 + mu 4c (1 - c): exactly 1 at c = 0 and c = 1, so Piano I and the pure tine are untouched. */
+        II's extra partials at c) add as two uncorrelated halves and sag under the straight line between the ends
+        (Tools/check_loudness.py L3: median deviation at c = 0.5 over V30/80/127, -1.97 phon with mu = 0 at T = 0).
+        mu centres it (+0.02 phon at T = -5.8). Both shares are scaled by 1 + mu 4c (1 - c): exactly 1 at c = 0 and
+        c = 1, so Piano I and the pure tine are untouched. */
     constexpr float kMorphLift = 0.144f;
     inline float morphWeight (float c) noexcept
     {
