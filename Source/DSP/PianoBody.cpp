@@ -126,6 +126,11 @@ void PianoBody::prepare (double sampleRate)
     for (auto& k : contactKey)
         k = ContactKey{};
     contactNext = 0;
+    pulseRe.assign (poleIndex.size(), 0.0);
+    pulseIm.assign (poleIndex.size(), 0.0);
+    pulseStamp.assign (poleIndex.size(), 0u);
+    pulseGeneration = 0;
+    std::fill (std::begin (pulseKey), std::end (pulseKey), 0.0f);
     pending.assign ((size_t) kMaxPending, Pending{});
 
     // Class K pool and the strike staging (one anchor's modes x the crossfade's two parts x the hammer's taps).
@@ -570,8 +575,15 @@ PianoBody::TapConstants PianoBody::tapConstants (const BodyStrike& s, int k) noe
     return c;
 }
 
+void PianoBody::tapPulse (const BodyStrike& s, const TapConstants& tc, double omega, double& re, double& im) noexcept
+{
+    const double xm = omega * (double) s.thetaMeas, xc = omega * (double) s.thetaCur, kappa = (double) s.order;
+    re = tc.ratioLog + 0.5 * kappa * (std::log1p (xm * xm) - std::log1p (xc * xc));
+    im = kappa * (std::atan (xm) - std::atan (xc));
+}
+
 void PianoBody::tapFactor (const BodyStrike& s, int k, const TapConstants& tc, double sigma, double omega, double& logRe,
-                           double& logIm, const std::complex<double>* zInvGiven) const noexcept
+                           double& logIm, const std::complex<double>* zInvGiven, const double* pulse) const noexcept
 {
     // g_k: the tap's share of the contact force (1 for a single contact).
     logRe = tc.gainLog;
@@ -586,11 +598,15 @@ void PianoBody::tapFactor (const BodyStrike& s, int k, const TapConstants& tc, d
         logIm += std::arg (h);
     }
     // F_cur / F_meas of the two gamma pulses at the mode's frequency: (imp_c / imp_m) ((1 + j w th_m) / (1 + j w th_c))^kappa.
-    if (s.impulseRatio != 1.0f || s.thetaCur != s.thetaMeas)
+    if (hasTapPulse (s))
     {
-        const double xm = omega * (double) s.thetaMeas, xc = omega * (double) s.thetaCur, kappa = (double) s.order;
-        logRe += tc.ratioLog + 0.5 * kappa * (std::log1p (xm * xm) - std::log1p (xc * xc));
-        logIm += kappa * (std::atan (xm) - std::atan (xc));
+        double re, im;
+        if (pulse != nullptr)
+            re = pulse[0], im = pulse[1];
+        else
+            tapPulse (s, tc, omega, re, im);
+        logRe += re;
+        logIm += im;
     }
 }
 
@@ -687,8 +703,12 @@ int PianoBody::stageStrike (const BodyStrike& s, Staged* out, int capacity) noex
     const double dist = (double) std::max (s.absorbingDistance, 0.0f);
     const double tr = s.transpose > 0.0 ? s.transpose : 1.0;
     TapConstants tc[BodyStrike::kMaxTaps];
+    bool onePoles = false;   // any tap with a re-contact's one-pole (tapFactor())
     for (int k = 0; k < taps; ++k)
+    {
         tc[k] = tapConstants (s, k);
+        onePoles = onePoles || (double) s.tapCoef[k] < 1.0;
+    }
     const int shifted = shiftedFirst (a, tr);   // the transposed poles' cache entry (-1: none)
     int count = 0;
     for (int q = 0; q < s.parts; ++q)
@@ -726,10 +746,16 @@ int PianoBody::stageStrike (const BodyStrike& s, Staged* out, int capacity) noex
             const Pole pole = r == 1.0 ? strikePole (a, i, r, sigma, omega)
                             : shifted >= 0 ? strikeShiftedPoles[(size_t) (shifted + i)] : strikePole (a, i, r, sigma, omega);
             const double baseLog = partLog - sigma * dt - (double) atmos::absorptionCoefficient ((float) f) * dist;
+            double pulse[2] { 0.0, 0.0 };   // the taps' common F_cur / F_meas term (tc[k].ratioLog is the strike's)
+            if (hasTapPulse (s))
+                tapPulse (s, tc[0], omega, pulse[0], pulse[1]);
+            std::complex<double> zInv;      // the mode's z^-1 for the taps' one-pole, as tapFactor() computes it
+            if (onePoles)
+                zInv = std::polar (std::exp (sigma / fs), -omega / fs);
             for (int k = 0; k < taps && count < capacity; ++k)
             {
                 double lr, li;
-                tapFactor (s, k, tc[k], sigma, omega, lr, li);
+                tapFactor (s, k, tc[k], sigma, omega, lr, li, onePoles ? &zInv : nullptr, pulse);
                 const std::complex<float> c = (std::complex<float>) std::polar (std::exp (baseLog + lr), std::fmod (omega * dt + li, kTwoPiD));
                 const std::complex<float> l = ampL * c, rr = ampR * c;
                 auto& st = out[count++];
@@ -1052,6 +1078,18 @@ void PianoBody::computeContactValues (const BodyStrike& s, int part, int tap, in
     const double dist = (double) std::max (s.absorbingDistance, 0.0f);
     const double gainLog = std::log ((double) std::max (s.gain, 1.0e-30f));
     const TapConstants tc = tapConstants (s, tap);
+    // The hammer pulses' term per pole, kept while the pulses stay the same (every contact of a strike shares it).
+    const bool pulsed = hasTapPulse (s);
+    if (pulsed && ! (pulseKey[0] == s.impulseRatio && pulseKey[1] == s.thetaCur && pulseKey[2] == s.thetaMeas
+                     && pulseKey[3] == s.order && pulseGeneration != 0))
+    {
+        if (++pulseGeneration == 0)
+        {
+            std::fill (pulseStamp.begin(), pulseStamp.end(), 0u);
+            pulseGeneration = 1;
+        }
+        pulseKey[0] = s.impulseRatio; pulseKey[1] = s.thetaCur; pulseKey[2] = s.thetaMeas; pulseKey[3] = s.order;
+    }
     double weightLog[BodyStrike::kBands];
     for (int b = 0; b < BodyStrike::kBands; ++b)
         weightLog[b] = s.partWeight[part][b] > 0.0f ? std::log ((double) s.partWeight[part][b]) : 0.0;
@@ -1070,7 +1108,18 @@ void PianoBody::computeContactValues (const BodyStrike& s, int part, int tap, in
         const double sigma = gSigma[(size_t) i], omega = gOmega[(size_t) i];
         double lr, li;
         const std::complex<double> zInv (gZinvRe[(size_t) i], gZinvIm[(size_t) i]);
-        tapFactor (s, tap, tc, sigma, omega, lr, li, &zInv);
+        double pulse[2] { 0.0, 0.0 };
+        if (pulsed)
+        {
+            if (pulseStamp[(size_t) i] != pulseGeneration)
+            {
+                tapPulse (s, tc, omega, pulseRe[(size_t) i], pulseIm[(size_t) i]);
+                pulseStamp[(size_t) i] = pulseGeneration;
+            }
+            pulse[0] = pulseRe[(size_t) i];
+            pulse[1] = pulseIm[(size_t) i];
+        }
+        tapFactor (s, tap, tc, sigma, omega, lr, li, &zInv, pulse);
         const double common = gainLog + weightLog[band] - sigma * tOn - (double) gAlpha[(size_t) i] * dist + lr;
         const double turn = std::fmod (omega * tOn + li, kTwoPiD);
         if (okL)

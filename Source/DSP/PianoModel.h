@@ -216,6 +216,7 @@ public:
         int   count = 1;
         int   index[2] { 0, 0 };
         float weight[2] { 1.0f, 0.0f };
+        int   centre = -1;           // H1e: the layer whose centre the velocity is (strikeAmplitudeAt's table), or -1
     };
     StrikeBlend strikeBlend (float velocity) const noexcept;
     std::complex<float> strikeAmplitudeAt (int a, int i, const StrikeBlend& b, int ch) const noexcept;
@@ -324,6 +325,7 @@ private:
         std::size_t strgOffset = 0;   // byte offset of the first mode record in `bytes`
         std::size_t strkOffset = 0;   // byte offset of the first strike-mode record
         std::size_t strikeIndex = 0;  // index of its first strike mode in `companions`
+        std::size_t modeIndex = 0;    // index of its first mode in `modeAmps`
     };
 
     static constexpr std::size_t kModeRecord = 10 + (std::size_t) kLayers * kChannels * 4;   // 138
@@ -412,12 +414,23 @@ private:
         every RELS / HARM atom and local mode and every PEDL mode decoded once (H1c: a release's set-up reads them as
         copies, the same values as decoding the bytes). */
     void derive();
+    // The uncached computations behind the H1e tables below (the tables hold their exact results).
+    std::complex<float> computeAmplitude (int a, int m, int layer, int channel) const noexcept;
+    std::complex<float> computeStrikeAmplitudeAt (int a, int i, const StrikeBlend& b, int ch) const noexcept;
+    Crossfade computeCrossfade (int a, float velocity) const noexcept;
 
     bool valid = false;
     std::vector<std::uint8_t> bytes;     // the whole blob (STRG, GLOB and STRK are decoded on lookup)
     std::vector<Anchor> anchors;
     std::vector<std::uint8_t> poleBands;   // bodyCrossfadeBand
     std::vector<std::uint8_t> companions;  // strikeFollowsBody, per strike mode of every anchor
+    // H1e: a strike's set-up reads these (derive(), once per process; ~3.3 MB with the embedded model), each the exact
+    // result of its computation for the same inputs: amplitude() per mode x layer x channel (1.65 MB), strikeAmplitudeAt()
+    // at each layer centre per strike mode x layer x channel (0.67 MB), and crossfade() per anchor x integer
+    // velocity 0..127 (0.95 MB).
+    static constexpr int kCrossfadeMemoVelocities = 128;
+    std::vector<std::complex<float>> modeAmps, strikeCentreAmps;
+    std::vector<Crossfade> crossfadeMemo;
     // The decoded release tables (derive()): each key's / table's entries from its base index.
     std::vector<ReleaseAtom> relAtomList, harmAtomList;
     std::vector<ReleaseMode> relLocalList, harmLocalList, pedalModeList;

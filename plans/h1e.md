@@ -159,3 +159,49 @@ Floor: per fade tick the set-up is now ~700-760 us over a ~380-400 us median (16
 carries ~450 us of the notes' own first samples). V40 cannot reach x3 with margin without changing the sound or the
 fade: what would be needed is a longer steal fade (8 ticks would give ~560 us a tick), or a cheaper strike or contact
 (their math is fixed by bit-identity to main here).
+
+## Round 3: a cheaper strike and staging
+
+Line-level profile (callgrind `--dump-instr`, the 16-steal event window, per stand-in) before this round: V80 strike
+1.06 M instructions, of which `PianoModel::crossfade` 258 k (`crossfadeArcWeight`: 27 bands x 65 `log10`), the strings'
+`amplitudeAt` 151 k (`pow` + `sincos` per mode, layer and channel), `startReference` 206 k (the crack's deposit),
+`buildForce` 74 k; `stageStrike` 403 k, half of it `strikeAmplitudeAt` (`pow` + `sincos` per stored layer, then `log`,
+`arg`, `exp`, `sincos` for the blend). V40 is not a crossfade; its cost is the contacts (2 per stand-in, the re-contact's
+one-pole per pole: complex division, `hypot`, `log`, `atan2`, besides 2 `exp` + 2 `sincos` + `fmod`).
+
+Changes (all bit-identical: each table holds what the code computed, from the same inputs):
+- `PianoModel` (built once per process in `derive()`, at the first `prepare()`; 3.3 MB with the embedded model):
+  `amplitude()` per mode x layer x channel (6456 modes: 1.65 MB), `strikeAmplitudeAt()` at each layer centre per strike
+  mode x layer x channel (2624 modes: 0.67 MB; a part of a crossfade, and every one-part velocity that is a centre,
+  plays at a centre: `StrikeBlend::centre`), and `crossfade()` per anchor x integer velocity 0-127 (30 x 128: 0.95 MB;
+  any other velocity is computed as before). Build time ~0.2 s once.
+- `PianoBody::tapPulse()`: the hammer pulses' F_cur / F_meas term, the same for every tap of a strike, computed once per
+  mode in `stageStrike()` and once per bank pole per pulse shape in `computeContactValues()` (`pulseRe/Im`, 16 KB);
+  `stageStrike()` computes a mode's z^-1 once for all its taps.
+
+One stand-in at 44.1 kHz (core 3, FTZ / DAZ on as in `process()`, best of 5, two runs each; round 2 -> round 3;
+round 2's own table was measured without FTZ, which inflated V40's strike by subnormals):
+
+| | V100 | V80 | V40 |
+|---|---|---|---|
+| strike | 69-74 -> 69-73 us (no crossfade) | 100 -> 76-80 us | 79-82 -> 73-82 us (no crossfade) |
+| prepareStrike | 19 -> 12-13 us | 37 -> 23-24 us | 30-31 -> 24-25 us |
+| contact (computed) | 36-38 us x 1 | 32-36 us x 2 | 70-76 us x 2 (unchanged) |
+
+Wall max / median at 16 steals, block 32, five consecutive `taskset -c 3 PetrichorTests cpu` runs:
+
+| run | V100 | V80 | V40 | failures |
+|---|---|---|---|---|
+| 1 | x2.24 | x2.65 | x2.96 | 0 |
+| 2 | x2.25 | x2.63 | x3.10 | 1 |
+| 3 | x2.29 | x2.65 | x3.00 | 0 |
+| 4 | x2.29 | x2.69 | x3.06 | 1 |
+| 5 | x2.30 | x2.67 | x2.99 | 0 |
+
+(The tables alone, before the pulse hoist, five runs: V100 x2.20-2.31, V80 x2.47-2.71, V40 x2.96-3.03.)
+
+V100 and V80 now pass with margin; V40 stays at the floor (x2.96-3.10, 2 of 5 runs over). A V40 stand-in is ~270 us of
+set-up (strike 80, staging 25, two contacts 150, copy 10) against its 255 units: 16 of them fill the fade's six ticks
+at ~700-800 us over a ~370-400 us median. What is left in a contact is per pole, per contact and fixed by bit-identity
+(each value is exp and sincos of a sum that differs per tap and channel; the re-contact's one-pole depends on the
+key's hammer corner, so it does not repeat between keys). Not changed, as asked: the gate, the 4 ms fade, the scenes.

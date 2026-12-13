@@ -337,7 +337,11 @@ private:
     static TapConstants tapConstants (const BodyStrike& s, int k) noexcept;
     /** (zInv, if given: e^(-lambda / fs) at this pole, as computed here: the bank's poles keep theirs, gZinvRe/Im.) */
     void tapFactor (const BodyStrike& s, int k, const TapConstants& tc, double sigma, double omega, double& logRe,
-                    double& logIm, const std::complex<double>* zInv = nullptr) const noexcept;
+                    double& logIm, const std::complex<double>* zInv = nullptr, const double* pulse = nullptr) const noexcept;
+    /** H1e: tapFactor()'s F_cur / F_meas term at omega (the same for every tap: tc.ratioLog is the strike's), into
+        re / im, as tapFactor() adds it (pulse, if given there: this pair); false when it adds none. */
+    static bool hasTapPulse (const BodyStrike& s) noexcept { return s.impulseRatio != 1.0f || s.thetaCur != s.thetaMeas; }
+    static void tapPulse (const BodyStrike& s, const TapConstants& tc, double omega, double& re, double& im) noexcept;
     /** The first of anchor a's strike poles transposed by r in strikeShiftedPoles (-1: not cached). */
     int shiftedFirst (int a, double r) const noexcept;
 
@@ -384,6 +388,11 @@ private:
     std::vector<float> cacheLr, cacheLi, cacheRr, cacheRi;   // kContactCache x padded
     std::vector<std::uint8_t> cacheOk;
     int contactNext = 0;
+    // H1e: each bank pole's tapPulse() for the hammer pulses' key below (pulseStamp[i] == pulseGeneration: current).
+    std::vector<double> pulseRe, pulseIm;
+    std::vector<std::uint32_t> pulseStamp;
+    std::uint32_t pulseGeneration = 0;
+    float pulseKey[4] {};   // impulseRatio, thetaCur, thetaMeas, order
     int ampAnchor[kAmpCache] { -1, -1, -1, -1 };
     float ampVelocity[kAmpCache] {};
     int ampNext = 0;
