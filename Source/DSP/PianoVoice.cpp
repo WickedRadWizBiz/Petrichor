@@ -126,6 +126,16 @@ namespace
         return dbToGain (9.0f * std::max (0.0f, kNorm - 0.35f));
     }
 
+    /** Mid-morph lift: halfway between I and II the unpaired parts of each (I's body bank and strike modes at 1 - c,
+        II's extra partials at c) add as two uncorrelated halves, about 2 dB under the straight line between the ends
+        (Tools/check_loudness.py L3: median deviation -1.97 phon at c = 0.5 over V30/80/127). Both shares are scaled
+        by 1 + mu 4c (1 - c): exactly 1 at c = 0 and c = 1, so Piano I and the pure tine are untouched. */
+    constexpr float kMorphLift = 0.254f;
+    inline float morphWeight (float c) noexcept
+    {
+        return 1.0f + kMorphLift * 4.0f * c * (1.0f - c);
+    }
+
     /** II's spectral law (strikeLegacy and strikeModel share it). Below C4 a tine's pickup bark and its partials'
         decay count in frequency, not in partial number: e_k = min (1, 2^((k - 60) / 12)) (0.105 at A0), so a low
         tine's bark reaches the frequencies C4's does (a Rhodes bass growl). From C4 up e_k is exactly 1: the law
@@ -750,7 +760,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     bodyStrike.onsetSample = onsetSamples;
     bodyStrike.delaySamples = std::max (stepAt, 0);
     bodyStrike.transpose = tr;
-    bodyStrike.gain = (1.0f - c) * dbToGain (kModelGainDb);
+    bodyStrike.gain = (1.0f - c) * morphWeight (c) * dbToGain (kModelGainDb);
     bodyStrike.absorbingDistance = absorbingDistance;
     bodyStrike.impulseRatio = h.impulse / std::max (h.impulseMeasured, 1.0e-6f);
     bodyStrike.thetaCur = 1.0f / (kTwoPi * h.corner);
@@ -972,13 +982,13 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
             const float aII = tineShapeOf (pII) * normTine * impulse * pulseShape (fT, h.corner) * h.tineGain;
             float fTarget = fT * std::exp2 ((slot == 0 ? centsII : -centsII) / 2400.0f);
             float sTarget = slot == 0 ? sigmaII : sigmaII * tineAfterDecay;
-            ampII = c * (slot == 0 ? aII : aII * tineAfterLevel);
+            ampII = c * morphWeight (c) * (slot == 0 ? aII : aII * tineAfterLevel);
             if (pII == 7 && slot == 0 && bellHz < fMax)
             {
                 // The tine's own overtone: a short, slightly inharmonic bell at the attack.
                 fTarget = bellHz;
                 sTarget = 6.91f / 0.35f;
-                ampII = c * bellLevel * tineNorm * normTine * impulse * pulseShape (bellHz, h.corner) * h.tineGain;
+                ampII = c * morphWeight (c) * bellLevel * tineNorm * normTine * impulse * pulseShape (bellHz, h.corner) * h.tineGain;
             }
             phiII = tinePhase (k, pII);   // the bell (partial 7's prompt) takes partial 7's phase
             fModeD = fI * std::pow ((double) fTarget / fI, (double) c);
@@ -1027,7 +1037,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         }
         if (pII > 0)
             shareII = tineShapeOf (pII) * (slot == 0 ? 1.0f : tineAfterLevel);
-        const float share = (1.0f - c) * shareI + c * shareII;
+        const float share = ((1.0f - c) * shareI + c * shareII) * morphWeight (c);
         crackDrive[m] = share * absorption;
         const float crackReference = share * std::pow (1.0f + (fMode / h.cornerRef) * (fMode / h.cornerRef), -0.5f * h.orderRef);
         crackRef += crackReference * crackReference;
@@ -1037,7 +1047,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
         ms.iiSlot[m] = slot;
         ms.decay[m] = sigMode;
         ms.hz[m] = fModeD;
-        ms.gainI[m] = src >= 0 ? (1.0f - c) * unitsI * absorption * ms.scale[src] : 0.0f;
+        ms.gainI[m] = src >= 0 ? (1.0f - c) * morphWeight (c) * unitsI * absorption * ms.scale[src] : 0.0f;
         ++m;
     }
 
@@ -1193,7 +1203,7 @@ void PianoVoice::strikeModel (int midiKey, int k, float v, float c, const Hammer
     // The crack drives the modes by their shape, relative to the strike: per unit impulse it delivers the
     // energy the synthetic spectra are normalised to, and I's state energy per unit impulse is the model's.
     const float crackNorm = 1.0f / std::sqrt (std::max (crackRef, 1.0e-9f));
-    const float crackUnits = std::sqrt (stateEnergyI) / std::max (impulse, 1.0e-3f) + c * h.tineGain;  // II's at its level
+    const float crackUnits = std::sqrt (stateEnergyI) / std::max (impulse, 1.0e-3f) + c * morphWeight (c) * h.tineGain;  // II's at its level
     for (int i = 0; i < m; ++i)
         crackDrive[i] *= crackNorm * crackUnits;
 

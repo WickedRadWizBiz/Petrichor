@@ -246,6 +246,26 @@ def main():
     if not ok5:
         fails.append("L5")
 
+    # L7 chord headroom
+    print(f"\nL7  chord {' '.join(L.name(k) for k in L.CHORD)} at the factory master ({FACTORY_MASTER_DB:+.0f} dB), width 0.7, "
+          f"before the knee: peak and time above {KNEE}")
+    ok7 = True
+    margins = []
+    rows7 = {}
+    for vel in (110, 127):
+        pI, tI = chord(r, 0.0, vel)
+        pII, tII = chord(r, 1.0, vel)
+        good = pII <= pI and tII <= max(tI, 0.030)
+        margins.append(pI / max(pII, 1e-9))
+        ok7 &= good
+        rows7[vel] = dict(peak_I=pI, peak_II=pII, above_I=tI, above_II=tII)
+        print(f"  V{vel}: peak I {pI:.3f} II {pII:.3f}; above {KNEE}: I {tI * 1000:.0f} ms, II {tII * 1000:.0f} ms"
+              f"  {'ok' if good else 'FAIL'}")
+    print(f"L7 {'PASS' if ok7 else 'FAIL'}")
+    report["L7"] = rows7
+    if not ok7:
+        fails.append("L7")
+
     # L6 passages
     zI, bI = passage_levels(r, 0.0)
     zII, bII = passage_levels(r, 1.0)
@@ -257,30 +277,19 @@ def main():
         print(f"  {name:10s}  Z I {zI[name]:6.2f} II {zII[name]:6.2f} gap {gz[-1]:+5.2f}   "
               f"B I {bI[name]:7.2f} II {bII[name]:7.2f} gap {gb[-1]:+5.2f}")
     mz, mb = float(np.mean(gz)), float(np.mean(gb))
-    ok6 = abs(mz + mb) <= 1.0
-    print(f"L6 {'PASS' if ok6 else 'FAIL'}: mean gaps Z {mz:+.2f} phon, B {mb:+.2f} LU; |sum| {abs(mz + mb):.2f}, limit 1.0 "
+    # Amendment A2: if the chord gate L7 binds (II's chord peak within 4 % of Piano I's), T was lowered below the midpoint
+    # until L7 held: "headroom-limited", with the residual printed. Otherwise T must be the models' midpoint.
+    headroom = (mz + mb) < -1.0 and min(margins) <= 1.04 and ok7
+    ok6 = abs(mz + mb) <= 1.0 or headroom
+    state = "PASS" if abs(mz + mb) <= 1.0 else ("PASS (headroom-limited)" if headroom else "FAIL")
+    print(f"L6 {state}: mean gaps Z {mz:+.2f} phon, B {mb:+.2f} LU; |sum| {abs(mz + mb):.2f}, limit 1.0 "
           f"(the models' disagreement +-{abs(mz - mb) / 2:.2f}; the midpoint offset would be T = {T - (mz + mb) / 2:+.2f})")
+    if headroom:
+        print(f"    headroom-limited: L7 (the chord's peak and time above the knee, II <= I) holds only up to T = {T:+.2f}; "
+              f"the midpoint of the two models would be {T - (mz + mb) / 2:+.2f}; the residual |Z gap + B gap| = {abs(mz + mb):.2f}")
     report["L6"] = {"Z_I": zI, "Z_II": zII, "B_I": bI, "B_II": bII, "mean_Z_gap": mz, "mean_B_gap": mb}
     if not ok6:
         fails.append("L6")
-
-    # L7 chord headroom
-    print(f"\nL7  chord {' '.join(L.name(k) for k in L.CHORD)} at the factory master ({FACTORY_MASTER_DB:+.0f} dB), width 0.7, "
-          f"before the knee: peak and time above {KNEE}")
-    ok7 = True
-    rows7 = {}
-    for vel in (110, 127):
-        pI, tI = chord(r, 0.0, vel)
-        pII, tII = chord(r, 1.0, vel)
-        good = pII <= pI and tII <= max(tI, 0.030)
-        ok7 &= good
-        rows7[vel] = dict(peak_I=pI, peak_II=pII, above_I=tI, above_II=tII)
-        print(f"  V{vel}: peak I {pI:.3f} II {pII:.3f}; above {KNEE}: I {tI * 1000:.0f} ms, II {tII * 1000:.0f} ms"
-              f"  {'ok' if good else 'FAIL'}")
-    print(f"L7 {'PASS' if ok7 else 'FAIL'}")
-    report["L7"] = rows7
-    if not ok7:
-        fails.append("L7")
 
     if args.json:
         with open(args.json, "w") as f:
