@@ -1,6 +1,7 @@
 // Offline renderer: plays scripted performances through the engine and writes WAV files.
 //   PetrichorRender <output-dir>            render the demo pieces
 //   PetrichorRender --calibrate [I/II] [step] print per-key loudness at a fixed velocity (0 = I, 1 = II), every step keys, and their mean
+//                                           (a crude RMS meter; Piano II's loudness is checked by Tools/check_loudness.py)
 //   PetrichorRender --note <key> <velocity> <seconds> <out.wav> [character] [resonance] [width] [settled] [masterDb]
 //                                           one bare note, for measurement (after 10 ms of silence, so the onset
 //                                           can be trimmed like a recording's): factory defaults with the weather off (wind,
@@ -9,11 +10,14 @@
 //                                           gliding from the factory master level (-2 dB) over the first ~50 ms (null
 //                                           tests); masterDb (default 0) leaves headroom under the master's soft knee
 //   PetrichorRender --model-gain            prints Piano I's global gain (dB) from the model's recording units
-//   PetrichorRender --events <events.txt> <seconds> <out.wav> [character]   a short passage with the same bare settings as
-//                                           --note; one event per line `time_s key velocity duration_s` (# comments allowed),
-//                                           note-on at time_s, note-off duration_s later, both sample-accurate
-//                                           (used by Tools/abtest for the blind A/B page); a line `pedal time_s 1|0`
-//                                           presses or lifts the sustain pedal at time_s
+//   PetrichorRender --events <events.txt> <seconds> <out.wav> [character] [masterDb] [width]   a short passage with the
+//                                           same bare settings as --note; one event per line `time_s key velocity duration_s`
+//                                           (# comments allowed), note-on at time_s, note-off duration_s later, both
+//                                           sample-accurate (used by Tools/abtest for the blind A/B page); a line
+//                                           `pedal time_s 1|0` presses or lifts the sustain pedal at time_s. Given masterDb
+//                                           (default 0) the engine starts settled at these settings (no glide from the
+//                                           factory master) and width (default: the factory 0.7) sets the stereo width:
+//                                           Tools/check_loudness.py renders its passages below the master's soft knee
 //   PetrichorRender --body-release <key> <seconds> <out.wav> [gain]   Piano I's release noise for <key> alone (PianoBody,
 //                                           gain 1: recording units, as recorded in rel<n>), starting at sample 0
 //   PetrichorRender --body-pedal <table> <seconds> <out.wav> [gain]   PEDL table <table> alone (recording units), from
@@ -494,7 +498,8 @@ int renderBareNote (int key, int velocity, double seconds, float character, floa
 
 // A short passage with the bare settings of renderBareNote. Events are applied at their exact sample
 // (process() is split at each event time), note-offs before note-ons that land on the same sample.
-int renderBareEvents (const std::string& eventsPath, double seconds, float character, const std::string& path)
+int renderBareEvents (const std::string& eventsPath, double seconds, float character, const std::string& path,
+                      bool settled = false, float masterDb = 0.0f, float width = EngineParams{}.stereoWidth)
 {
     struct Ev { long long sample; int order; int key, velocity; };   // order: 0 off, 1 on, 2 pedal (key 1 down, 0 up)
     std::vector<Ev> evs;
@@ -517,11 +522,13 @@ int renderBareEvents (const std::string& eventsPath, double seconds, float chara
     std::stable_sort (evs.begin(), evs.end(), [] (const Ev& a, const Ev& b) { return a.sample != b.sample ? a.sample < b.sample : a.order < b.order; });
 
     PetrichorEngine e;
-    e.prepare (kSampleRate, 256);
     EngineParams p;
     p.windSpeedMs = 0.0f; p.windAir = 0.0f; p.rainLevel = 0.0f; p.rumbleMix = 0.0f;
     p.crackLevel = 0.0f; p.airAbsorption = 0.0f; p.resonance = 0.0f;
-    p.masterDb = 0.0f; p.character = character;
+    p.masterDb = masterDb; p.character = character; p.stereoWidth = width;
+    if (settled)
+        e.setParams (p); // prepare() then starts its smoothed gains at these settings
+    e.prepare (kSampleRate, 256);
     e.setParams (p);
     applyClassSwitches (e);
 
@@ -565,7 +572,9 @@ int main (int argc, char** argv)
     if (arg == "--body-pedal" && argc >= 5)
         return renderBodyNoise (0, std::atoi (argv[2]), std::atof (argv[3]), argv[4], argc > 5 ? (float) std::atof (argv[5]) : 1.0f);
     if (arg == "--events" && argc >= 5)
-        return renderBareEvents (argv[2], std::atof (argv[3]), argc > 5 ? (float) std::atof (argv[5]) : 0.0f, argv[4]);
+        return renderBareEvents (argv[2], std::atof (argv[3]), argc > 5 ? (float) std::atof (argv[5]) : 0.0f, argv[4],
+                                 argc > 6, argc > 6 ? (float) std::atof (argv[6]) : 0.0f,
+                                 argc > 7 ? (float) std::atof (argv[7]) : EngineParams{}.stereoWidth);
     if (arg == "--calibrate")
     {
         calibrate (argc > 2 ? (float) std::atof (argv[2]) : 0.0f, argc > 3 ? std::atoi (argv[3]) : 3);
