@@ -591,6 +591,8 @@ first hammer hit plus a subtle rumble "aftertouch"; lightning visuals reworked.
 
 - H1e round 1 (Opus 5.5 high, a28247c): flushStaged at the end of controlTick (Blocker 1); the pool renders up to any mid-chunk event that acts on it (eventsTouchPool, Blocker 2); new host scenes failed on main (28 failures, -55 to -74 dB) and are bit-identical across blocks now; stand-ins budgeted at parts x taps, room checked before striking (no repeated strikes); minors 2-5 fixed, 1 and 6 documented; note grid + calibrate identical, demos -124 to -138 dB; 7664 / 0; check_h2 0-6 PASS. Open: 16 steals at V80 / V40 still x3.38 / x3.62 wall (gate 3, unchanged) -> cpu filter 3 failures. Round 2 (same builder): profile a steal (~330 us), make the stand-in copy an O(1) exchange, remove repeated work; if a floor stays, report it (no fade or limit change).
 
+- H1e round 2 (532d6a1): stand-in copy 32 -> 11 us (skips the strike's buffers), contact reuse on equal inputs, two per-pole values precomputed; wall max / median at block 32, 16 steals: V100 2.3-2.4, V80 2.96-3.00, V40 3.09-3.10 (block 256 all < 3); cpu filter 1-2 failures; bit-identical. Round 3 (last, same builder): line-level profile of the strike (~100 us) and staging (~38 us); target 5 consecutive cpu runs 0 failures; else stop and report the floor. Correctness critic (Sonnet 5.5 high, Opus made the work) on 532d6a1 in parallel: new block-size cases, reuse correctness, RT safety, bookkeeping, tests not weakened.
+
 ## Next action
 - B15 final stimuli (director, self-check: running the existing pipeline): build_abtest.py --inline (full, 8.78 MB,
   46 trials) and --lite with today's engine (build-engine at f4f4835; native, which nulls the Wasm engine at
