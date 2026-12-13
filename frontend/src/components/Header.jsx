@@ -107,13 +107,13 @@ export default function Header() {
     <header className="flex shrink-0 items-center justify-between gap-[1.2rem]">
       <Wordmark />
       <div className="flex shrink-0 items-stretch divide-x divide-mist-600/30" aria-label="Storm telemetry">
-        <Readout label="Wind" symbol="U" value={t.windSpeed.toFixed(1)} unit="m/s" testid="windSpeed" title="Instantaneous wind speed U(t) = U (1 + I G(t))">
+        <Readout label="Wind" symbol="U" value={t.windSpeed.toFixed(1)} unit="m/s" testid="windSpeed" title="Instantaneous wind speed U(t) = U (1 + I G(t)), raised by gusts and by your playing (Storm Follow)">
           <Sparkline values={h.U} color="#c5d4e2" />
         </Readout>
         <Readout label="Gust" symbol="G" value={`×${t.gustFactor.toFixed(2)}`} testid="gustFactor" title="Gust factor 1 + I G(t); bar shows the unit-variance gust G(t)">
           <GustBar g={t.windGust} />
         </Readout>
-        <Readout label="Rain" symbol="R" value={t.rainRate.toFixed(1)} unit="mm/h" testid="rainRate" title="Rainfall rate R(t), raised by gusts">
+        <Readout label="Rain" symbol="R" value={t.rainRate.toFixed(1)} unit="mm/h" testid="rainRate" title="Rainfall rate R(t), raised by gusts and by your playing (Storm Follow)">
           <Sparkline values={h.R} color="#7dd3e8" />
         </Readout>
         <Readout label="Slope" symbol={"Λ"} value={t.lambda.toFixed(2)} unit="/mm" testid="lambda" title="Marshall-Palmer slope Lambda = 4.1 R^-0.21 (smaller = bigger drops)">

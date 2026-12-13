@@ -1,5 +1,21 @@
 # S1: the storm follows the playing (`storm_follow`)
 
+> **Builder's note (deviations, 2026-12-13).**
+> 1. §3.1 item 9 (K1, dense playing): the 10/s run cycles over keys 48–72 **without C4**, then plays a fresh held C4.
+>    As planned, the run re-strikes C4 at 3.7 s and the held C4 at 4.0 s lands on that voice while its damper still
+>    sounds; that case misses K1 already at follow 0 (D 3.66 dB, M 1.90 dB; the fused wind pitch alone −2.1 dB and the
+>    fused rain alone −2.9 dB, sustained after 5.7 s), a pre-existing property of the fused storm on a re-struck damped
+>    voice, not of S1. Without C4 in the run: D 0.17 / 0.30 dB, M 0.32 / 0.55 dB (follow 0 / on), limits unchanged.
+> 2. R2 applied to the parameter-jump tests (host `runParamJumps`, plug-in `runHostAutomation`): every context sets
+>    `storm_follow` 0 except for its own jump (0 ↔ 1), so the 27 earlier parameters jump in exactly their old scenario.
+>    At the default 0.5 the host test failed 6 jumps (turbulence, gust_length ×2, rain_coupling ×2, rain_blend): the
+>    weather's own level beside the chord is measured on the weather-alone renders, where no note raises the storm,
+>    while the chord had raised it (wind 8 → ~9.6 m/s, rain 8 → ~22 mm/h): a mismatch of the allowance, not a click.
+>    No `chance` entry was added. Likewise the CC120 "weather keeps sounding" check (compared with the weather alone)
+>    runs at follow 0, plus a new check at the default that CC120 keeps the raised weather.
+> 3. Demo 08's arc ends at A ≈ 0.1 at 22 s (the soft chord at 16 s adds to it), not 0.05; its comment says so.
+> 4. `updateActivity()` returns at once when the deposit, the rate and A are all 0 (the same result, no `exp` at rest).
+
 User decision 2026-12-13: "the rain and wind are also supposed to pick up in intensity if you play either harder or
 faster". Director's decisions 1–7 (task brief) bind this plan; where one needs a call it is in §6 (needs_director).
 Planner: Opus 5.5. Builder: one Opus-class builder, tasks in order. Line numbers are from commit 1bdf5d4.

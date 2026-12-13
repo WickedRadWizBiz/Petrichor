@@ -10,7 +10,7 @@ Keeps the documentation honest (B16). Stdlib only; one PASS / FAIL line per chec
      build*/, out/ and node_modules/ are history and are not scanned). ALLOWLIST lists the places that say a thing was
      retired; each entry has its reason.
   b. frontend/src/params.js equals Source/Plugin/Parameters.h: id, name, unit, min, max, default and skew centre of
-     all 27 parameters, in order.
+     all 28 parameters, in order.
   c. the CC-BY 3.0 credit to Alexander Holm (Salamander Grand Piano V3) is in README.md and in the blob's META section
      (read with Tools/hybrid/resynth/blob.py's reader).
   d. README.md's parameter table has every parameter id, once, and the same count as Parameters.h.
@@ -121,8 +121,8 @@ def parse_js_params():
 def check_params():
     cpp, js = parse_cpp_params(), parse_js_params()
     bad = []
-    if len(cpp) != 27 or len(js) != 27:
-        bad.append(f"expected 27 parameters, Parameters.h has {len(cpp)}, params.js has {len(js)}")
+    if len(cpp) != 28 or len(js) != 28:
+        bad.append(f"expected 28 parameters, Parameters.h has {len(cpp)}, params.js has {len(js)}")
     for a, b in zip(cpp, js):
         for field, x, y in zip(("id", "name", "unit", "min", "max", "default", "centre"), a, b):
             if x != y:

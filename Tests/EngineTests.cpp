@@ -1873,6 +1873,429 @@ void testRainOverlayAndFuse()
     }
 }
 
+//==============================================================================
+// S1: the storm follows the playing (storm_follow; atmos::playingWeight/playingActivityTarget/stormFollowWind/Rain).
+
+/** Plays a list of events at their exact samples (velocity 0 = note-off) and renders in chunks between them. */
+struct FollowPlayer
+{
+    struct Event { size_t at; int key, velocity; };
+    PetrichorEngine& e;
+    std::vector<Event> events;
+    size_t pos = 0, next = 0;
+    std::vector<float> left, right;   // everything rendered so far (when capture is on)
+    bool capture = false;
+
+    FollowPlayer (PetrichorEngine& engine, std::vector<Event> list, bool keep = false)
+        : e (engine), events (std::move (list)), capture (keep)
+    {
+        std::stable_sort (events.begin(), events.end(), [] (const Event& a, const Event& b) { return a.at < b.at; });
+    }
+
+    /** Renders up to sample `end` (exclusive); the events at `end` are applied by the next call. */
+    void to (size_t end)
+    {
+        std::vector<float> l (512), r (512);
+        while (pos < end)
+        {
+            for (; next < events.size() && events[next].at <= pos; ++next)
+            {
+                if (events[next].velocity > 0) e.noteOn (events[next].key, events[next].velocity);
+                else e.noteOff (events[next].key);
+            }
+            size_t stop = std::min (end, pos + 512);
+            if (next < events.size()) stop = std::min (stop, events[next].at);
+            const int n = (int) (stop - pos);
+            e.process (l.data(), r.data(), n);
+            if (capture)
+            {
+                left.insert (left.end(), l.begin(), l.begin() + n);
+                right.insert (right.end(), r.begin(), r.begin() + n);
+            }
+            pos = stop;
+        }
+    }
+    void seconds (double t) { to ((size_t) std::llround (t * e.getSampleRate())); }
+};
+
+/** n notes per second at a velocity for `seconds`, from t = 0, cycling over keys lo..hi; each note-off after `hold` s
+    (0 = never released). */
+std::vector<FollowPlayer::Event> followRun (double rate, int velocity, double seconds, int lo = 48, int hi = 72,
+                                            double hold = 0.25, double fs = kFs)
+{
+    std::vector<FollowPlayer::Event> ev;
+    const int count = (int) std::llround (rate * seconds);
+    for (int k = 0; k < count; ++k)
+    {
+        const size_t at = (size_t) std::llround ((double) k / rate * fs);
+        const int key = lo + k % (hi - lo + 1);
+        ev.push_back ({ at, key, velocity });
+        if (hold > 0.0)
+            ev.push_back ({ at + (size_t) std::llround (hold * fs), key, 0 });
+    }
+    return ev;
+}
+
+EngineParams followParams (float follow)
+{
+    EngineParams p;
+    p.windSpeedMs = 8.0f;
+    p.turbulence = 0.0f;
+    p.rainRateMMh = 8.0f;
+    p.rainCoupling = 0.0f;
+    p.stormFollow = follow;
+    return p;
+}
+
+void testStormFollow()
+{
+    std::printf ("Storm follows the playing (storm_follow)\n");
+
+    // The law's functions: identity at follow 0 or activity 0, the caps at the parameters' maxima.
+    CHECK (atmos::stormFollowWind (8.0f, 0.0f, 1.0f) == 8.0f && atmos::stormFollowWind (8.0f, 1.0f, 0.0f) == 8.0f
+               && atmos::stormFollowRain (8.0f, 0.0f, 1.0f) == 8.0f && atmos::stormFollowRain (0.0f, 1.0f, 1.0f) == 0.0f
+               && atmos::stormFollowWind (0.0f, 1.0f, 1.0f) == 0.0f,
+           "follow 0, activity 0 or a calm knob leave the weather exactly as set");
+    CHECK (std::abs (atmos::stormFollowWind (8.0f, 1.0f, 1.0f) - 16.0f) < 1.0e-5f
+               && std::abs (atmos::stormFollowRain (8.0f, 1.0f, 1.0f) - 80.0f) < 1.0e-4f
+               && atmos::stormFollowWind (25.0f, 1.0f, 1.0f) == 30.0f && atmos::stormFollowRain (100.0f, 1.0f, 1.0f) == 150.0f
+               && atmos::stormFollowWind (30.0f, 1.0f, 1.0f) == 30.0f && atmos::stormFollowRain (150.0f, 1.0f, 1.0f) == 150.0f,
+           "full follow doubles the wind and multiplies the rain by 10, capped at 30 m/s and 150 mm/h");
+
+    // 1-3. The activity against the float64 simulation of the law (law.py; notes on tick boundaries at 48 kHz).
+    struct Mark { double t, a; };
+    struct Case { const char* name; std::vector<FollowPlayer::Event> events; std::vector<Mark> marks; };
+    std::vector<FollowPlayer::Event> chord;
+    for (int key : { 60, 64, 67, 72 }) chord.push_back ({ 0, key, 90 });
+    const std::vector<Case> cases {
+        { "single V40", { { 0, 60, 40 } }, { { 0.7, 0.0213 }, { 8.0, 0.0028 } } },
+        { "4/s V80 for 6 s", followRun (4.0, 80, 6.0), { { 1.0, 0.2564 }, { 2.0, 0.4062 }, { 6.0, 0.5094 }, { 10.0, 0.2001 }, { 15.0, 0.0388 } } },
+        { "12/s V110 for 4 s", followRun (12.0, 110, 4.0), { { 1.0, 0.7053 }, { 2.0, 0.9227 }, { 4.0, 0.9763 }, { 8.0, 0.5123 }, { 12.0, 0.1432 }, { 15.0, 0.0529 } } },
+        { "4-note chord V90, held", chord, { { 0.78, 0.3305 }, { 1.0, 0.3284 }, { 5.0, 0.1234 }, { 10.0, 0.0238 } } },
+    };
+    float singlePeak = 0.0f;
+    for (const auto& c : cases)
+    {
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        EngineParams p = followParams (1.0f);
+        p.rainLevel = 0.0f;   // any weather: the law reads the note-ons only
+        e.setParams (p);
+        FollowPlayer play (e, c.events);
+        double worst = 0.0;
+        std::string line;
+        const bool decay = std::string (c.name).rfind ("12/s", 0) == 0;
+        float atStop = 0.0f, after4 = 0.0f, previous = 0.0f;
+        bool monotone = true;
+        // 3. While silent (from the stop at 4 s) the activity only falls.
+        auto silentTo = [&] (double t)
+        {
+            const size_t stop = (size_t) (4.0 * kFs), end = (size_t) std::llround (t * kFs);
+            while (play.pos < end)
+            {
+                play.to (std::min (end, play.pos + 32));
+                if (play.pos == stop) atStop = previous = e.getPlayingActivity();
+                if (play.pos > stop)
+                {
+                    monotone &= e.getPlayingActivity() <= previous;
+                    previous = e.getPlayingActivity();
+                }
+            }
+        };
+        for (const auto& m : c.marks)
+        {
+            if (decay)
+            {
+                silentTo (m.t);
+                if (m.t == 8.0) after4 = e.getPlayingActivity();
+            }
+            else if (std::string (c.name).rfind ("single", 0) == 0)
+            {
+                while (play.pos < (size_t) std::llround (m.t * kFs))
+                {
+                    play.to (play.pos + 32);
+                    singlePeak = std::max (singlePeak, e.getPlayingActivity());
+                }
+            }
+            play.seconds (m.t);
+            const double a = e.getPlayingActivity();
+            worst = std::max (worst, std::abs (a - m.a));
+            char buf[64];
+            std::snprintf (buf, sizeof buf, " %.2fs %.4f (%.4f)", m.t, a, m.a);
+            line += buf;
+        }
+        std::printf ("  %s, A at:%s\n", c.name, line.c_str());
+        CHECK (worst <= 0.005, "%s: the activity follows the law (worst %.4f)", c.name, worst);
+        if (decay)
+        {
+            silentTo (19.0);
+            const float after15 = e.getPlayingActivity();
+            std::printf ("  decay: A %.4f at the stop, %.4f 4 s later, %.4f 15 s later\n", atStop, after4, after15);
+            CHECK (after4 < 0.6f * atStop && after15 < 0.03f && monotone,
+                   "the storm calms when the playing stops (%.4f -> %.4f -> %.4f, monotone %d)", atStop, after4, after15, (int) monotone);
+        }
+    }
+
+    // 2. Velocity and rate.
+    auto activityAfter = [] (double rate, int velocity, double seconds) {
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        EngineParams p = followParams (1.0f);
+        p.rainLevel = 0.0f;
+        e.setParams (p);
+        FollowPlayer play (e, followRun (rate, velocity, seconds));
+        play.seconds (seconds);
+        return e.getPlayingActivity();
+    };
+    const float v80 = activityAfter (4.0, 80, 4.0), v110 = activityAfter (4.0, 110, 4.0), fast = activityAfter (8.0, 80, 4.0);
+    std::printf ("  after 4 s: 4/s V80 %.3f, 4/s V110 %.3f, 8/s V80 %.3f; one V40 note peaks at %.4f\n", v80, v110, fast, singlePeak);
+    CHECK (v110 >= v80 + 0.15f, "harder playing raises the storm more (%.3f vs %.3f)", v110, v80);
+    CHECK (fast >= v80 + 0.2f, "faster playing raises the storm more (%.3f vs %.3f)", fast, v80);
+    CHECK (singlePeak > 0.0f && singlePeak < 0.03f, "one soft note barely moves it (%.4f)", singlePeak);
+    {
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        e.setParams (followParams (1.0f));
+        FollowPlayer play (e, { { 0, 60, 0 }, { 4800, 64, 0 } });
+        play.seconds (1.0);
+        CHECK (e.getPlayingActivity() == 0.0f, "a velocity-0 note-on is a note-off and deposits nothing");
+    }
+
+    // 4. Only prepare() calms the storm at once: CC120 (fadeSoundOff), allSoundOff and reset keep it.
+    {
+        auto fresh = [] (std::vector<float>& l, std::vector<float>& r, float& wind) {
+            PetrichorEngine e;
+            e.prepare (kFs, 512);
+            e.setParams (followParams (1.0f));
+            render (e, 1.0, l, r);
+            wind = e.getTelemetry().windSpeed;
+        };
+        std::vector<float> fl, fr, ml, mr;
+        float freshWind = 0.0f;
+        fresh (fl, fr, freshWind);
+        PetrichorEngine e;
+        e.prepare (kFs, 512);
+        e.setParams (followParams (1.0f));
+        FollowPlayer play (e, followRun (12.0, 110, 2.0, 48, 72, 0.0));
+        play.seconds (2.0);
+        const float before = e.getPlayingActivity();
+        e.prepare (kFs, 512);
+        const float after = e.getPlayingActivity();
+        render (e, 1.0, ml, mr);
+        CHECK (before > 0.5f && after == 0.0f && ml == fl && mr == fr && e.getTelemetry().windSpeed == freshWind,
+               "prepare() zeroes the activity (%.3f -> %.3f) and renders as a fresh engine", before, after);
+
+        auto trace = [] (int action) {
+            PetrichorEngine x;
+            x.prepare (kFs, 512);
+            x.setParams (followParams (1.0f));
+            FollowPlayer play (x, followRun (12.0, 110, 2.0, 48, 72, 0.0));
+            play.seconds (2.0);
+            if (action == 1) x.fadeSoundOff();
+            if (action == 2) x.allSoundOff();
+            if (action == 3) x.reset();
+            std::vector<float> a;
+            for (int t = 0; t < (int) (2.0 * kFs / 32); ++t)
+            {
+                play.to (play.pos + 32);
+                a.push_back (x.getPlayingActivity());
+            }
+            return a;
+        };
+        const auto plain = trace (0);
+        CHECK (trace (1) == plain && trace (2) == plain && trace (3) == plain,
+               "CC120, allSoundOff and reset() leave the activity alone (%.3f -> %.3f over 2 s)", plain.front(), plain.back());
+    }
+
+    // 5-6. The wind and rain the storm reports are the law's (turbulence 0: gust factor 1; coupling 0: R = base).
+    {
+        struct Seen { float wind, rain, grains, activity; EngineTelemetry t; };
+        auto run = [] (float follow, float windMs, float rainMMh, bool play, float& maxWind, float& maxRain) {
+            PetrichorEngine e;
+            e.prepare (kFs, 512);
+            EngineParams p = followParams (follow);
+            p.windSpeedMs = windMs;
+            p.rainRateMMh = rainMMh;
+            p.rainLevel = 0.35f;
+            e.setParams (p);
+            FollowPlayer pl (e, play ? followRun (16.0, 127, 6.0) : std::vector<FollowPlayer::Event> {});
+            maxWind = maxRain = 0.0f;
+            while (pl.pos < (size_t) (6.0 * kFs))
+            {
+                pl.to (pl.pos + 512);
+                maxWind = std::max (maxWind, e.getTelemetry().windSpeed);
+                maxRain = std::max (maxRain, e.getTelemetry().rainRate);
+            }
+            return Seen { e.getTelemetry().windSpeed, e.getTelemetry().rainRate, e.getTelemetry().grainRate,
+                          e.getPlayingActivity(), e.getTelemetry() };
+        };
+        float mw, mr;
+        for (float follow : { 0.5f, 1.0f })
+        {
+            const auto s = run (follow, 8.0f, 8.0f, true, mw, mr);
+            const float w = atmos::stormFollowWind (8.0f, follow, s.activity), r = atmos::stormFollowRain (8.0f, follow, s.activity);
+            std::printf ("  16/s V127, follow %.1f: A %.3f, wind %.2f m/s (law %.2f), rain %.1f mm/h (law %.1f)\n",
+                         follow, s.activity, s.wind, w, s.rain, r);
+            CHECK (std::abs (s.wind / w - 1.0f) <= 0.01f && std::abs (s.rain / r - 1.0f) <= 0.01f,
+                   "follow %.1f: the reported wind and rain are the law's", follow);
+        }
+        const auto quiet = run (0.0f, 8.0f, 8.0f, false, mw, mr), played = run (0.0f, 8.0f, 8.0f, true, mw, mr);
+        CHECK (quiet.wind == played.wind && quiet.rain == played.rain && quiet.grains == played.grains
+                   && quiet.t.windGust == played.t.windGust && quiet.t.lambda == played.t.lambda
+                   && quiet.t.meanDropMM == played.t.meanDropMM && quiet.t.impactSpeed == played.t.impactSpeed,
+               "follow 0: the playing leaves the weather exactly as without notes");
+
+        const auto capped = run (1.0f, 25.0f, 100.0f, true, mw, mr);
+        std::printf ("  caps (wind 25, rain 100, follow 1): wind max %.3f, %.3f at 6 s; rain max %.2f, %.2f at 6 s\n",
+                     mw, capped.wind, mr, capped.rain);
+        CHECK (mw <= 30.0f && capped.wind >= 29.5f && mr <= 150.0f && capped.rain >= 148.0f,
+               "the raised wind and rain stop at the parameters' maxima");
+    }
+
+    // 7. With the weather off the storm has nothing to raise: bit-identical at any follow (Piano I and II).
+    for (float character : { 0.0f, 1.0f })
+    {
+        Rng rng (77);
+        std::vector<FollowPlayer::Event> phrase;
+        for (int k = 0; k < 40; ++k)
+        {
+            const size_t at = (size_t) (k * 0.2 * kFs) + (size_t) (rng.uniform() * 300.0f);
+            const int key = 21 + (int) (rng.uniform() * 88.0f), velocity = 30 + (int) (rng.uniform() * 97.99f);
+            phrase.push_back ({ at, key, velocity });
+            phrase.push_back ({ at + (size_t) (0.5 * kFs), key, 0 });
+        }
+        auto play = [&] (float follow) {
+            PetrichorEngine e;
+            e.prepare (kFs, 512);
+            EngineParams p;
+            p.windSpeedMs = 0.0f;
+            p.rainLevel = 0.0f;
+            p.character = character;
+            p.stormFollow = follow;
+            e.setParams (p);
+            FollowPlayer pl (e, phrase, true);
+            pl.seconds (8.0);
+            return std::make_pair (pl.left, pl.right);
+        };
+        const auto off = play (0.0f), on = play (1.0f);
+        CHECK (off.first == on.first && off.second == on.second, "piano %s, weather off: follow 1 renders bit for bit as follow 0",
+               character > 0.5f ? "II" : "I");
+    }
+
+    // 8. The fused side follows too: more drops land on the strings, the wind that bends and tilts them blows harder.
+    {
+        auto fused = [] (float follow) {
+            PetrichorEngine e;
+            e.prepare (kFs, 512);
+            EngineParams p = followParams (follow);
+            p.rainBlend = 1.0f;
+            p.windBlend = 1.0f;
+            p.rainLevel = 0.35f;
+            e.setParams (p);
+            FollowPlayer pl (e, followRun (12.0, 110, 4.0));
+            pl.seconds (4.0);
+            return std::make_pair (e.getTelemetry().grainRate, e.getTelemetry().windSpeed);
+        };
+        const auto still = fused (0.0f), raised = fused (1.0f);
+        std::printf ("  fused, 12/s V110 for 4 s: drops on the strings %.1f -> %.1f /s (x%.2f), wind %.2f -> %.2f m/s (x%.2f)\n",
+                     still.first, raised.first, raised.first / still.first, still.second, raised.second, raised.second / still.second);
+        CHECK (raised.first >= 1.8f * still.first && raised.second >= 1.8f * still.second,
+               "fused rain and wind follow the playing");
+    }
+
+    // 9. K1 with dense playing: the raised fused storm still only changes character, not level.
+    {
+        // 10 notes/s V100 for 4 s cycling over keys 48-72 without C4 (60), each released after 0.25 s, then a fresh
+        // C4 V80 held for 4 s. C4 is left out of the run because K1 is a single-strike guarantee: a re-struck sounding
+        // key interferes with its own ring, and what a 300 ms frame measures there is the phase at which the new strike
+        // meets the ring (a calm piano retuned by 2 or 4 cents, with no storm at all, moves single frames by as much),
+        // not a level change by the storm. The next check, "repeated notes do not swell", measures that case by
+        // the whole passage's energy instead.
+        std::vector<FollowPlayer::Event> dense;
+        for (int k = 0; k < 40; ++k)
+        {
+            const size_t at = (size_t) std::llround (k * 0.1 * kFs);
+            const int key = 48 + k % 24 + (k % 24 >= 12 ? 1 : 0);
+            dense.push_back ({ at, key, 100 });
+            dense.push_back ({ at + (size_t) (0.25 * kFs), key, 0 });
+        }
+        dense.push_back ({ (size_t) (4.0 * kFs), 60, 80 });
+        auto play = [&dense] (const EngineParams& p) {
+            PetrichorEngine e;
+            e.prepare (kFs, 512);
+            e.setParams (p);
+            FollowPlayer pl (e, dense, true);
+            pl.seconds (8.0);
+            return mono (pl.left, pl.right);
+        };
+        EngineParams d;
+        d.windBlend = 1.0f; d.rainBlend = 1.0f; d.windAir = 0.0f;
+        EngineParams m = d;
+        m.windSpeedMs = 15.0f; m.turbulence = 1.0f; m.windTimbre = 1.0f; m.windPitch = 0.0f;
+        m.rainRateMMh = 150.0f; m.rainCoupling = 1.0f; m.rainLevel = 1.0f; m.rainSurface = 1.0f;
+        EngineParams off = d;
+        off.windSpeedMs = 0.0f; off.rainLevel = 0.0f;
+        const auto reference = play (off);
+        double level[2][2];
+        for (int variant = 0; variant < 2; ++variant)
+            for (int follow = 0; follow < 2; ++follow)
+            {
+                EngineParams p = variant == 0 ? d : m;
+                p.stormFollow = follow == 0 ? 0.0f : (variant == 0 ? 0.5f : 1.0f);
+                level[variant][follow] = worstFrameDb (reference, play (p));
+            }
+        std::printf ("  K1, 10/s V100 then a held C4: D %.2f dB (follow 0) / %.2f dB (0.5); M %.2f dB (0) / %.2f dB (1)\n",
+                     level[0][0], level[0][1], level[1][0], level[1][1]);
+        CHECK (level[0][0] <= 1.0 && level[1][0] <= 2.0, "K1 baseline at follow 0 (%.2f / %.2f dB)", level[0][0], level[1][0]);
+        CHECK (level[0][1] <= 1.0, "K1 at the defaults with the storm following: %.2f dB", level[0][1]);
+        CHECK (level[1][1] <= 2.0, "K1 at the extremes with the storm following fully: %.2f dB", level[1][1]);
+    }
+
+    // 10. Repeated notes do not swell: an 8/s V100 tremolo (0.1 s holds, 4 s, rendered 6 s) on one key with the wind
+    // fused (wind blend 1, rain level 0, air 0) at follow 0 and 0.5. A re-struck key moves single 300 ms frames by
+    // several dB (the phase at which the new strike meets the ring, not the storm: a calm piano retuned by 2 or 4 cents
+    // does the same), so the whole passage's energy is held to 4 dB of the calm render's (wind speed 0, same follow);
+    // the worst single frame is printed as information.
+    {
+        std::printf ("  repeated notes, 8/s V100 for 4 s, wind fused: whole-passage energy against the calm render\n");
+        for (int key : { 36, 48, 60, 72, 84 })
+        {
+            std::vector<FollowPlayer::Event> tremolo;
+            for (int k = 0; k < 32; ++k)
+            {
+                const size_t at = (size_t) std::llround (k * 0.125 * kFs);
+                tremolo.push_back ({ at, key, 100 });
+                tremolo.push_back ({ at + (size_t) (0.1 * kFs), key, 0 });
+            }
+            auto play = [&tremolo] (const EngineParams& p) {
+                PetrichorEngine e;
+                e.prepare (kFs, 512);
+                e.setParams (p);
+                FollowPlayer pl (e, tremolo, true);
+                pl.seconds (6.0);
+                return mono (pl.left, pl.right);
+            };
+            double level[2], frame[2];
+            for (int follow = 0; follow < 2; ++follow)
+            {
+                EngineParams fused;
+                fused.windBlend = 1.0f; fused.windAir = 0.0f; fused.rainLevel = 0.0f;
+                fused.stormFollow = follow == 0 ? 0.0f : 0.5f;
+                EngineParams calm = fused;
+                calm.windSpeedMs = 0.0f;
+                const auto reference = play (calm), storm = play (fused);
+                level[follow] = 10.0 * std::log10 (std::max (energy (storm, 0, storm.size()), 1.0e-30)
+                                                   / std::max (energy (reference, 0, reference.size()), 1.0e-30));
+                frame[follow] = worstFrameDb (reference, storm);
+                CHECK (std::abs (level[follow]) <= 4.0, "key %d, follow %.1f: the repeated notes' energy is within 4 dB of the calm render (%+.2f dB)",
+                       key, follow == 0 ? 0.0 : 0.5, level[follow]);
+            }
+            std::printf ("    key %2d: passage %+.2f dB (follow 0) / %+.2f dB (0.5); worst 300 ms frame %.1f dB / %.1f dB (information)\n",
+                         key, level[0], level[1], frame[0], frame[1]);
+        }
+    }
+}
+
 void testPianoCharacter()
 {
     std::printf ("Piano I <-> II: softened grand to Rhodes-style tine\n");
@@ -1961,6 +2384,7 @@ void testStabilityAndSilence()
         p.rainBlend = 0.5f; p.rainFollow = 1.0f; p.character = 0.5f; p.resonance = 1.0f;
         p.rainRateMMh = 150.0f; p.rainCoupling = 1.0f; p.rainLevel = 1.0f; p.rainSurface = 1.0f;
         p.rumbleMix = 1.0f; p.rumbleDecayS = 12.0f; p.crackLevel = 1.0f; p.sustain = 3.0f; p.hammerHardness = 1.0f;
+        p.stormFollow = 1.0f;
         e.setParams (p);
         Rng rng (3);
         std::vector<float> l, r;
@@ -2833,6 +3257,7 @@ int main (int argc, char** argv)
     RUN (testThunderIsTheHammer);
     RUN (testWindFuse);
     RUN (testRainOverlayAndFuse);
+    RUN (testStormFollow);
     RUN (testPianoCharacter);
     RUN (testPianoModelRoundTrip);
     RUN (testPianoModelCorrupt);

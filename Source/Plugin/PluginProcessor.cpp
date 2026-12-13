@@ -268,13 +268,21 @@ void PetrichorAudioProcessor::setStateInformation (const void* data, int sizeInB
     if (xml == nullptr || ! xml->hasTagName (apvts.state.getType()))
         return;
 
-    // No stateVersion: v0, the bare APVTS tree (same ids). A newer version loads the ids this build knows and
-    // ignores the rest. Every id of this build is then set explicitly: a missing one, or one whose value is not a
-    // number (NaN, inf, text), goes to its default; a number out of range is clamped.
+    // No stateVersion: v0, the bare APVTS tree (same ids); a stateVersion that is not a positive number counts as
+    // v0 too. A newer version loads the ids this build knows and ignores the rest. Every id of this build is then set
+    // explicitly: a missing one, or one whose value is not a number (NaN, inf, text), goes to its starting value (its
+    // default, or for a parameter added after the state's version the value that reproduces how that state sounded,
+    // params::kLegacyValues: v0 and v1 load storm_follow 0); a number out of range is clamped.
     const auto& specs = petrichor::params::all();
+    const int version = juce::jmax (0, xml->getIntAttribute ("stateVersion", 0));
     std::vector<float> values (specs.size());
     for (size_t i = 0; i < specs.size(); ++i)
+    {
         values[i] = specs[i].defaultValue;
+        for (const auto& legacy : petrichor::params::kLegacyValues)
+            if (version < legacy.sinceVersion && std::strcmp (legacy.id, specs[i].id) == 0)
+                values[i] = legacy.before;
+    }
 
     for (const auto* child : xml->getChildIterator())
     {
