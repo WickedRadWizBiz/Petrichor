@@ -1,4 +1,7 @@
-# Piano II loudness tools (Tools/check_loudness.py, Tools/fit_tine_level.py). mosqito imports matplotlib at import time;
+# Piano II loudness tools (Tools/check_loudness.py, Tools/fit_tine_level.py, Tools/loudness.py). mosqito imports matplotlib at
+# import time; numpy and scipy are imported directly (measured with numpy 2.5.3, scipy 1.18.1);
 # results are pinned to mosqito 1.2.1 (the tools exit 2 with any other version).
 mosqito==1.2.1
 matplotlib
+numpy
+scipy
